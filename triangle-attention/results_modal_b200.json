@@ -1,0 +1,301 @@
+{
+  "schema": "sleek.remote.verdict.v2",
+  "bundle_id": "b0d2812547b3e31466c06eee637d28e77b33e0f4cb0cd21b80a9a30a316d13d0",
+  "target": "sm_100f",
+  "status": "ok",
+  "hardware": {
+    "device_name": "NVIDIA B200",
+    "cc_major": 10,
+    "cc_minor": 0,
+    "num_sms": 148,
+    "l2_bytes": 132644864,
+    "driver_version": "13.5",
+    "nvidia_smi": "NVIDIA B200, 620.70.10, 183359 MiB",
+    "gpu_uuid": "GPU-c2b90cc3-ce8a-b68c-5072-d7992f28f45e",
+    "container_id": "ta-01MA9HP2687B7DBSKRZXT9FY0R",
+    "numpy_version": "2.5.5",
+    "modal_version": "1.5.3"
+  },
+  "stages_s": {
+    "unpack_s": 0.2598,
+    "driver_init_s": 0.3168,
+    "load_s": 0.0058,
+    "alloc_s": 1.0099,
+    "run_s": 1.113,
+    "digest_s": 0.0967,
+    "worker_respawns": 0.0,
+    "remote_wall_s": 2.2164,
+    "client_wall_s": 16.0543
+  },
+  "kernels": [
+    {
+      "name": "tri_attn_5d_km_dbias_d64",
+      "status": "ok",
+      "plan_hash": "d812b2eb85a66ee8",
+      "digest": "4a4dd157cd76118d",
+      "all_finite": true,
+      "median_us": 560.4,
+      "iqr_us": 0.475,
+      "noise_pct": null,
+      "regs": 128,
+      "lmem_bytes": 0,
+      "smem_bytes": 0,
+      "error": "",
+      "oracle_checked": true,
+      "oracle_pass": true,
+      "max_abs_err": 0.000488,
+      "rel_l2_err": 0.002566,
+      "mismatched_elems": 0,
+      "deterministic": true,
+      "input_digest": "98aa38bcd173948974d02e2b",
+      "ratio_to_ref": null,
+      "ci95_low_us": 560.326,
+      "ci95_high_us": 560.724,
+      "timing_mode": "cuda_graph",
+      "stage_metrics": {
+        "stages": {
+          "fwd": {
+            "regs": 128,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "preprocess": {
+            "regs": 26,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "main_bwd": {
+            "regs": 128,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "dq_postprocess": {
+            "regs": 30,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          }
+        },
+        "outputs": {
+          "o": {
+            "finite": true,
+            "digest": "3afd7a5c1fcccb64",
+            "max_abs": 0.000488,
+            "rel_l2": 0.002566
+          },
+          "lse": {
+            "finite": true,
+            "digest": "4bd0d3f57ecbb7a7",
+            "max_abs": 1e-06,
+            "rel_l2": 0.0
+          },
+          "dq": {
+            "finite": true,
+            "digest": "f3e379d8697d29a4",
+            "max_abs": 2.1e-05,
+            "rel_l2": 0.002354
+          },
+          "dk": {
+            "finite": true,
+            "digest": "81d35786883153ef",
+            "max_abs": 2.5e-05,
+            "rel_l2": 0.002352
+          },
+          "dv": {
+            "finite": true,
+            "digest": "61c7a307d1193595",
+            "max_abs": 0.00038,
+            "rel_l2": 0.002339
+          },
+          "d_score_bias": {
+            "finite": true,
+            "digest": "e9429837a2b85d86",
+            "max_abs": 1.2e-05,
+            "rel_l2": 0.000187
+          }
+        },
+        "phases_us": {
+          "fwd": 339.04,
+          "bwd": 229.696
+        }
+      }
+    },
+    {
+      "name": "tri_attn_5d_km_nobgrad_d64",
+      "status": "ok",
+      "plan_hash": "22b0c7154c2acf58",
+      "digest": "81dc580729eb0b14",
+      "all_finite": true,
+      "median_us": 515.328,
+      "iqr_us": 0.294,
+      "noise_pct": null,
+      "regs": 128,
+      "lmem_bytes": 0,
+      "smem_bytes": 0,
+      "error": "",
+      "oracle_checked": true,
+      "oracle_pass": true,
+      "max_abs_err": 0.000488,
+      "rel_l2_err": 0.002566,
+      "mismatched_elems": 0,
+      "deterministic": true,
+      "input_digest": "98aa38bcd173948974d02e2b",
+      "ratio_to_ref": null,
+      "ci95_low_us": 515.216,
+      "ci95_high_us": 515.395,
+      "timing_mode": "cuda_graph",
+      "stage_metrics": {
+        "stages": {
+          "fwd": {
+            "regs": 128,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "preprocess": {
+            "regs": 26,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "main_bwd": {
+            "regs": 128,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "dq_postprocess": {
+            "regs": 30,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          }
+        },
+        "outputs": {
+          "o": {
+            "finite": true,
+            "digest": "3afd7a5c1fcccb64",
+            "max_abs": 0.000488,
+            "rel_l2": 0.002566
+          },
+          "lse": {
+            "finite": true,
+            "digest": "4bd0d3f57ecbb7a7",
+            "max_abs": 1e-06,
+            "rel_l2": 0.0
+          },
+          "dq": {
+            "finite": true,
+            "digest": "f3e379d8697d29a4",
+            "max_abs": 2.1e-05,
+            "rel_l2": 0.002354
+          },
+          "dk": {
+            "finite": true,
+            "digest": "81d35786883153ef",
+            "max_abs": 2.5e-05,
+            "rel_l2": 0.002352
+          },
+          "dv": {
+            "finite": true,
+            "digest": "61c7a307d1193595",
+            "max_abs": 0.00038,
+            "rel_l2": 0.002339
+          }
+        },
+        "phases_us": {
+          "fwd": 339.744,
+          "bwd": 184.48
+        }
+      }
+    },
+    {
+      "name": "flex_d128_bm_sb_dbias_2cta",
+      "status": "ok",
+      "plan_hash": "735bb15f80d8f873",
+      "digest": "9ef6ecf3aa92a672",
+      "all_finite": true,
+      "median_us": 409.555,
+      "iqr_us": 0.509,
+      "noise_pct": null,
+      "regs": 128,
+      "lmem_bytes": 0,
+      "smem_bytes": 0,
+      "error": "",
+      "oracle_checked": true,
+      "oracle_pass": true,
+      "max_abs_err": 0.002802,
+      "rel_l2_err": 0.002537,
+      "mismatched_elems": 0,
+      "deterministic": true,
+      "input_digest": "1434c715489213d37592ec27",
+      "ratio_to_ref": null,
+      "ci95_low_us": 409.347,
+      "ci95_high_us": 409.754,
+      "timing_mode": "cuda_graph",
+      "stage_metrics": {
+        "stages": {
+          "fwd": {
+            "regs": 128,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "preprocess": {
+            "regs": 26,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "main_bwd": {
+            "regs": 128,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          },
+          "dq_postprocess": {
+            "regs": 32,
+            "lmem_bytes": 0,
+            "smem_bytes": 0
+          }
+        },
+        "outputs": {
+          "o": {
+            "finite": true,
+            "digest": "590abbdeeb25071b",
+            "max_abs": 0.001953,
+            "rel_l2": 0.002118
+          },
+          "lse": {
+            "finite": true,
+            "digest": "cf27023436b05ff0",
+            "max_abs": 1e-06,
+            "rel_l2": 0.0
+          },
+          "dq": {
+            "finite": true,
+            "digest": "6cbbb1d1ad4f409f",
+            "max_abs": 0.000136,
+            "rel_l2": 0.002537
+          },
+          "dk": {
+            "finite": true,
+            "digest": "827bb9c9d5809c7c",
+            "max_abs": 0.000209,
+            "rel_l2": 0.002526
+          },
+          "dv": {
+            "finite": true,
+            "digest": "95037ea50974e65f",
+            "max_abs": 0.002802,
+            "rel_l2": 0.00228
+          },
+          "d_score_bias": {
+            "finite": true,
+            "digest": "59bb888589a0e6d8",
+            "max_abs": 0.000866,
+            "rel_l2": 0.000665
+          }
+        },
+        "phases_us": {
+          "fwd": 222.752,
+          "bwd": 194.048
+        }
+      }
+    }
+  ],
+  "error": "",
+  "ref_kernel": ""
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.h
+*.pkl
+*.tar
+*.tar.gz
+.pytest_cache/
+.venv/
+*.jsonl
