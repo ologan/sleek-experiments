@@ -1,0 +1,1101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="only light">
+<title>Arithmetic Tensor Geometry — Interactive Intuition Lab</title>
+<style>
+  :root {
+    --bg: #F8F4EC;
+    --card: #FFFDF9;
+    --surface: rgba(26, 24, 22, 0.045);
+    --ink: #1A1816;
+    --muted: #635B50;
+    --border: rgba(26, 24, 22, 0.14);
+    --accent: #8B3A2B;
+    --accent-tint: rgba(139, 58, 43, 0.09);
+    --ok: #1F5A38;
+    --ok-tint: rgba(31, 90, 56, 0.10);
+    --slate: #264966;
+    --slate-tint: rgba(38, 73, 102, 0.10);
+    --warn: #8A5610;
+    --serif: Georgia, 'Times New Roman', serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--serif);
+    line-height: 1.55;
+    padding: 1.5rem 1rem 3rem;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header { border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.25rem; }
+  h1 { margin: 0 0 0.35rem; font-size: 1.85rem; font-weight: 600; letter-spacing: -0.01em; }
+  .lead { margin: 0; color: var(--muted); font-size: 1rem; max-width: 72ch; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 0.45rem; margin: 1.1rem 0 1rem; }
+  .tab-btn {
+    font-family: var(--mono); font-size: 0.82rem; padding: 0.5rem 0.9rem;
+    border: 1px solid var(--border); background: var(--card); color: var(--ink);
+    cursor: pointer; border-radius: 3px;
+  }
+  .tab-btn[aria-selected="true"] {
+    background: var(--accent); color: #FAF6EE; border-color: var(--accent);
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 1.1rem; align-items: start; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 4px;
+    padding: 1rem;
+  }
+  canvas {
+    width: 100%; height: auto; display: block;
+    background: #FCF9F2; border: 1px solid var(--border); border-radius: 3px;
+    touch-action: none;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.75rem; align-items: center; }
+  button.ctrl {
+    font-family: var(--mono); font-size: 0.75rem; padding: 0.35rem 0.6rem;
+    border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+    cursor: pointer; border-radius: 3px;
+  }
+  button.ctrl:hover { border-color: var(--accent); color: var(--accent); }
+  .slider-row { margin: 0.55rem 0; font-family: var(--mono); font-size: 0.78rem; }
+  .slider-row label { display: flex; justify-content: space-between; margin-bottom: 0.15rem; color: var(--muted); }
+  .slider-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem; margin: 0.75rem 0; }
+  .metric { background: var(--surface); border: 1px solid var(--border); padding: 0.55rem 0.7rem; border-radius: 3px; }
+  .metric-k { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .metric-v { font-family: var(--mono); font-size: 1.08rem; font-weight: 600; margin-top: 0.15rem; }
+  .v-accent { color: var(--accent); }
+  .v-ok { color: var(--ok); }
+  .v-slate { color: var(--slate); }
+  .note {
+    margin-top: 0.85rem; padding: 0.7rem 0.85rem; background: var(--surface);
+    border-left: 3px solid var(--slate); font-size: 0.9rem; color: var(--ink);
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 0.8rem; margin-top: 0.55rem; font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+  .swatch { display: inline-block; width: 11px; height: 11px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
+  table.mini { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 0.78rem; margin-top: 0.55rem; }
+  table.mini th, table.mini td { border-bottom: 1px solid var(--border); padding: 0.32rem 0.4rem; text-align: right; }
+  table.mini th:first-child, table.mini td:first-child { text-align: left; }
+  footer { margin-top: 1.75rem; padding-top: 0.85rem; border-top: 1px solid var(--border); font-size: 0.85rem; color: var(--muted); }
+  code { font-family: var(--mono); font-size: 0.86em; }
+  .tweet-box {
+    margin: 0 0 1rem; padding: 0.9rem 1.05rem; background: var(--card);
+    border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 3px;
+  }
+  .tweet-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem;
+    margin-bottom: 0.45rem; font-family: var(--mono); font-size: 0.76rem; color: var(--muted);
+  }
+  .tweet-author { font-weight: 600; color: var(--ink); text-decoration: none; border-bottom: 1px solid rgba(139,58,43,0.35); }
+  .tweet-author:hover { color: var(--accent); border-bottom-color: var(--accent); }
+  .tweet-quote { margin: 0; font-style: italic; font-size: 0.96rem; line-height: 1.55; }
+  .tweet-quote p { margin: 0 0 0.45rem; }
+  .tweet-quote p:last-child { margin-bottom: 0; }
+  .tweet-foot { margin: 0.55rem 0 0; font-size: 0.84rem; color: var(--muted); }
+  details.newcomer {
+    margin: 0 0 1.05rem; background: var(--surface); border: 1px solid var(--border); border-radius: 3px;
+  }
+  details.newcomer > summary {
+    cursor: pointer; list-style: none; padding: 0.72rem 0.95rem; font-weight: 600; font-size: 1.02rem;
+    display: flex; justify-content: space-between; align-items: center; gap: 0.6rem;
+  }
+  details.newcomer > summary::-webkit-details-marker { display: none; }
+  details.newcomer > summary::after { content: "+ Expand"; font-family: var(--mono); font-size: 0.72rem; color: var(--accent); font-weight: 500; }
+  details.newcomer[open] > summary { border-bottom: 1px solid var(--border); }
+  details.newcomer[open] > summary::after { content: "\2212 Collapse"; }
+  .newcomer-body { padding: 0.85rem 1rem 0.95rem; font-size: 0.93rem; line-height: 1.6; }
+  .newcomer-body p:first-child { margin-top: 0; }
+  .newcomer-body ul { margin: 0.5rem 0 0.65rem; padding-left: 1.2rem; }
+  .newcomer-body li { margin-bottom: 0.35rem; }
+  .tip-hint { margin: 0.55rem 0 0; font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+  .term-tip {
+    position: relative; display: inline; color: inherit; text-decoration: none;
+    border-bottom: 1px dotted var(--slate); cursor: pointer; padding-bottom: 1px;
+  }
+  .term-tip:hover, .term-tip:focus-visible { color: var(--accent); border-bottom-color: var(--accent); outline: none; }
+  .term-tip::before, .term-tip::after {
+    position: absolute; left: 50%; pointer-events: none; opacity: 0; visibility: hidden; z-index: 40;
+    transition: opacity 0.14s ease 0s, transform 0.14s ease 0s, visibility 0s linear 0.14s;
+  }
+  .term-tip::after {
+    content: attr(data-tip); bottom: calc(100% + 9px); transform: translate(-50%, 4px);
+    width: max-content; max-width: min(260px, 76vw); padding: 0.45rem 0.65rem; border-radius: 5px;
+    background: #1C1917; color: #F4EFE6; border: 1px solid rgba(255,248,236,0.12);
+    font-family: var(--serif); font-size: 0.8rem; font-weight: 400; font-style: normal;
+    line-height: 1.44; text-align: left; white-space: normal; box-shadow: 0 8px 22px -8px rgba(26,24,22,0.28);
+  }
+  .term-tip::before {
+    content: ""; bottom: calc(100% + 4px); transform: translate(-50%, 4px);
+    border: 5px solid transparent; border-top-color: #1C1917; border-bottom: 0;
+  }
+  .term-tip:hover::before, .term-tip:hover::after,
+  .term-tip:focus-visible::before, .term-tip:focus-visible::after {
+    opacity: 1; visibility: visible; transform: translate(-50%, 0);
+    transition: opacity 0.16s ease 0.2s, transform 0.16s ease 0.2s, visibility 0s linear 0.2s;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Arithmetic Tensor Geometry &mdash; Interactive Intuition Lab</h1>
+    <p class="lead">
+      Offline, zero-dependency sandbox for exploring spatial tensor wire costs, SwiGLU as a restricted unit 3-tensor,
+      and simultaneous Euclidean + 2<sup>k</sup> two-error rigidities. Companion to <code>sleek-experiments/atg-lab/</code>.
+    </p>
+  </header>
+
+  <aside class="tweet-box" aria-label="Inspiration post on X by Simon V">
+    <div class="tweet-head">
+      <span>Inspiration &middot; Holiday open-learning project</span>
+      <a class="tweet-author" href="https://x.com/Simon_Vt/status/2135011734863925424" target="_blank" rel="noopener noreferrer">Simon V (@Simon_Vt) on X &nearr;</a>
+    </div>
+    <blockquote class="tweet-quote">
+      <p>&ldquo;as a small fun project over the holidays maybe learning some intuitions about arithmetic tensor geometry. it seems to be a useful framework and maybe we can derive some useful facts about neural networks using it in the open.&rdquo;</p>
+      <p>&ldquo;sure will write some short blog post(s) on it if i have time and it turns out to be fun to share insights&rdquo;</p>
+    </blockquote>
+    <p class="tweet-foot">An open-source offline assist for anyone building intuitions for that idea over the holidays.</p>
+  </aside>
+
+  <details class="newcomer">
+    <summary>New to Arithmetic Tensor Geometry? What is this lab about?</summary>
+    <div class="newcomer-body">
+      <p>
+        A 1D list of numbers is a vector, a 2D spreadsheet is a matrix, and a
+        <a class="term-tip" href="https://en.wikipedia.org/wiki/Tensor" target="_blank" rel="noopener noreferrer" data-tip="Multi-dimensional grid of numbers with 3 or more indices ('legs').">tensor</a>
+        extends that to 3 or more directions (&ldquo;legs&rdquo;). <strong>Arithmetic Tensor Geometry (ATG)</strong>
+        places each leg at a point on a flat page and asks how much &ldquo;wire&rdquo; (shared information capacity) is
+        strictly needed to connect them &mdash; even if you permit both tiny smooth noise
+        (<a class="term-tip" href="https://en.wikipedia.org/wiki/Euclidean_distance" target="_blank" rel="noopener noreferrer" data-tip="Ordinary straight-line L2 distance measuring continuous error size.">Euclidean distance</a>)
+        and huge integer jumps divisible by 2<sup>k</sup>
+        (<a class="term-tip" href="https://en.wikipedia.org/wiki/Modular_arithmetic" target="_blank" rel="noopener noreferrer" data-tip="Remainder arithmetic modulo 2^k; adding any multiple of 2^k leaves remainders unchanged.">modular arithmetic</a>).
+      </p>
+      <ul>
+        <li><strong>Tab 1 (Wire Geometry):</strong> Drag points to compare direct wires (<a class="term-tip" href="https://en.wikipedia.org/wiki/Minimum_spanning_tree" target="_blank" rel="noopener noreferrer" data-tip="Minimum Spanning Tree: shortest direct point-to-point wiring without extra junctions.">MST</a>), an extra junction (<a class="term-tip" href="https://en.wikipedia.org/wiki/Fermat_point" target="_blank" rel="noopener noreferrer" data-tip="Fermat-Torricelli Steiner point minimising sum of distances to 3 vertices at 120-degree angles.">Fermat&ndash;Torricelli Steiner</a>), and ATG&rsquo;s <a class="term-tip" href="https://en.wikipedia.org/wiki/Convex_hull" target="_blank" rel="noopener noreferrer" data-tip="Tightest rubber band around all points; half its perimeter sets the asymptotic ATG wire floor.">convex hull</a> half-perimeter floor (<code>3/2</code> on a unit triangle).</li>
+        <li><strong>Tab 2 (SwiGLU 3-Tensor):</strong> View a Transformer <a class="term-tip" href="https://en.wikipedia.org/wiki/Swish_function" target="_blank" rel="noopener noreferrer" data-tip="Swish-Gated Linear Unit: W_down(SiLU(W_gate x) * W_up x), standard LLM MLP gate.">SwiGLU</a> gate as three <a class="term-tip" href="https://en.wikipedia.org/wiki/Linear_map" target="_blank" rel="noopener noreferrer" data-tip="Independent matrix maps applied to each tensor leg.">local linear maps</a> around a 3-way <a class="term-tip" href="https://en.wikipedia.org/wiki/Hadamard_product_(matrices)" target="_blank" rel="noopener noreferrer" data-tip="Element-by-element multiplication of two vectors (the diagonal unit 3-tensor).">Hadamard product</a>, comparing 2-way <a class="term-tip" href="https://en.wikipedia.org/wiki/Singular_value_decomposition" target="_blank" rel="noopener noreferrer" data-tip="Singular Value Decomposition: optimal low-rank approximation of a 2D matrix.">SVD</a> vs. 3-way wire pruning.</li>
+        <li><strong>Tab 3 (Two-Error Playground):</strong> Mix Euclidean noise &epsilon; with 2<sup>k</sup>-divisible jumps and watch continuous <a class="term-tip" href="https://en.wikipedia.org/wiki/Singular_value_decomposition" target="_blank" rel="noopener noreferrer" data-tip="Non-negative numbers measuring matrix stretching strength along orthogonal directions.">singular values</a> blow up whilst <a class="term-tip" href="https://en.wikipedia.org/wiki/GF(2)" target="_blank" rel="noopener noreferrer" data-tip="2-element binary finite field {0,1} with mod-2 arithmetic.">F<sub>2</sub></a> rank and <a class="term-tip" href="https://en.wikipedia.org/wiki/Smith_normal_form" target="_blank" rel="noopener noreferrer" data-tip="Integer matrix diagonalisation revealing exact divisibility factors modulo 2^k.">Smith Normal Form</a> stay invariant.</li>
+      </ul>
+      <p class="tip-hint">Tip: hover any dotted-underlined term for a plain-English bubble; click it to open Wikipedia.</p>
+    </div>
+  </details>
+
+  <div class="tabs" role="tablist" aria-label="ATG Lab Modules">
+    <button class="tab-btn" role="tab" aria-selected="true" data-tab="wire">1. Wire Geometry (R&sup2;)</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="swiglu">2. SwiGLU 3-Tensor</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="twoerr">3. Two-Error (Real + 2^k)</button>
+  </div>
+
+  <!-- TAB 1: WIRE GEOMETRY -->
+  <section class="panel active" id="tab-wire">
+    <div class="grid">
+      <div class="card">
+        <div class="controls">
+          <button class="ctrl" data-preset="equilateral">Equilateral Triangle</button>
+          <button class="ctrl" data-preset="collinear">Collinear</button>
+          <button class="ctrl" data-preset="obtuse">Obtuse (&gt;120&deg;)</button>
+          <button class="ctrl" data-preset="square">Square (Q,K,V,O)</button>
+          <button class="ctrl" data-preset="pentagon">Pentagon</button>
+          <button class="ctrl" id="btn-add-site">+ Site</button>
+          <button class="ctrl" id="btn-rem-site">&minus; Site</button>
+        </div>
+        <canvas id="cv-wire" width="560" height="400" aria-label="Draggable 2D tensor site geometry canvas"></canvas>
+        <div class="legend">
+          <span><i class="swatch" style="background:#8B3A2B"></i>Convex hull (half-perimeter floor)</span>
+          <span><i class="swatch" style="background:#264966"></i>MST (pairwise wires)</span>
+          <span><i class="swatch" style="background:#1F5A38"></i>Steiner tree (3 sites)</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 0.5rem; font-size:1.15rem;">Drag sites to see wire floors move</h2>
+        <div class="slider-row">
+          <label><span>Shared index rank <code>r</code></span><strong id="lbl-rank">r = 2 (1.00 bit)</strong></label>
+          <input type="range" id="sl-rank" min="1" max="8" step="1" value="1">
+        </div>
+        <div class="slider-row">
+          <label><span>Cauchy projection sweep angle &theta;</span><strong id="lbl-theta">30&deg; (width = 1.00)</strong></label>
+          <input type="range" id="sl-theta" min="0" max="180" step="1" value="30">
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-k">Half-Perimeter Floor</div>
+            <div class="metric-v v-accent" id="m-hp">1.500</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">MST Pairwise Wires</div>
+            <div class="metric-v v-slate" id="m-mst">2.000</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">Steiner Tree (3 sites)</div>
+            <div class="metric-v v-ok" id="m-st">1.732</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">Wire Cost &times; log2(r)</div>
+            <div class="metric-v v-accent" id="m-cost">1.500</div>
+          </div>
+        </div>
+        <div class="note" id="wire-note">
+          On a unit equilateral triangle, pairwise wires (<a class="term-tip" href="https://en.wikipedia.org/wiki/Minimum_spanning_tree" target="_blank" rel="noopener noreferrer" data-tip="Minimum Spanning Tree using direct vertex-to-vertex segments only.">MST</a>) cost <code>2.000</code> and a
+          <a class="term-tip" href="https://en.wikipedia.org/wiki/Fermat_point" target="_blank" rel="noopener noreferrer" data-tip="Interior junction point minimising sum of distances to three triangle vertices at 120-degree angles.">Fermat&ndash;Torricelli Steiner</a>
+          point costs <code>&radic;3 &asymp; 1.732</code>. Algebraic cancellation lowers the asymptotic ATG wire floor to
+          half the <a class="term-tip" href="https://en.wikipedia.org/wiki/Convex_hull" target="_blank" rel="noopener noreferrer" data-tip="Tightest rubber band around all points; half its perimeter equals (pi/2) times Cauchy mean width.">convex hull</a>
+          perimeter (<code>3/2 = 1.500</code> per shared bit), and
+          <a class="term-tip" href="https://en.wikipedia.org/wiki/Linear_map" target="_blank" rel="noopener noreferrer" data-tip="Independent matrix multiplication at each vertex; cannot increase rank or undercut the wire floor.">local linear maps</a>
+          at the vertices cannot undercut it.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: SWIGLU 3-TENSOR -->
+  <section class="panel" id="tab-swiglu">
+    <div class="grid">
+      <div class="card">
+        <canvas id="cv-swiglu" width="560" height="380" aria-label="SwiGLU 3-site compression cliff plot"></canvas>
+        <div class="legend">
+          <span><i class="swatch" style="background:#264966"></i>2-way independent matrix SVD error</span>
+          <span><i class="swatch" style="background:#8B3A2B"></i>3-way hidden-unit wire pruning error</span>
+        </div>
+      </div>
+      <div class="card">
+        <h2 style="margin:0 0 0.5rem; font-size:1.15rem;">SwiGLU as restricted unit tensor &langle;d<sub>ff</sub>&rangle;</h2>
+        <div class="slider-row">
+          <label><span>Model width <code>d</code></span><strong id="lbl-d">16</strong></label>
+          <input type="range" id="sl-d" min="8" max="24" step="4" value="16">
+        </div>
+        <div class="slider-row">
+          <label><span>Hidden wires <code>d_ff</code></span><strong id="lbl-dff">48</strong></label>
+          <input type="range" id="sl-dff" min="16" max="72" step="8" value="48">
+        </div>
+        <div class="slider-row">
+          <label><span>Wire spectrum decay &alpha;</span><strong id="lbl-decay">0.0 (isotropic)</strong></label>
+          <input type="range" id="sl-decay" min="0" max="5" step="0.5" value="0">
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-k">Mode-0 Eff. Rank</div>
+            <div class="metric-v v-slate" id="m-er0">-</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">3-Site Floor &langle;d_ff&rangle;</div>
+            <div class="metric-v v-accent" id="m-swfloor">-</div>
+          </div>
+        </div>
+        <div class="note">
+          In <code>W_down(SiLU(W_gate x) &odot; W_up x)</code>, the
+          <a class="term-tip" href="https://en.wikipedia.org/wiki/Hadamard_product_(matrices)" target="_blank" rel="noopener noreferrer" data-tip="Slot-by-slot multiplication of two vectors (algebraically the diagonal unit 3-tensor <d_ff>).">entrywise gate <code>&odot;</code></a>
+          is the diagonal unit 3-tensor <code>&langle;d_ff&rangle;</code> sandwiched between
+          <a class="term-tip" href="https://en.wikipedia.org/wiki/Linear_map" target="_blank" rel="noopener noreferrer" data-tip="Independent matrix maps (W_gate, W_up, W_down) applied at the three sites.">local linear maps</a>
+          at three sites (mode-0 rank computed via the
+          <a class="term-tip" href="https://en.wikipedia.org/wiki/Khatri%E2%80%93Rao_product" target="_blank" rel="noopener noreferrer" data-tip="Column-wise Kronecker product giving exact 3-tensor singular values without building an O(d^3) cube.">Khatri&ndash;Rao</a>
+          Gram identity). Increase <strong>decay &alpha;</strong> to see heavy-tailed wire spectra compress whereas
+          isotropic layers hit a steep 3-way capacity floor.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: TWO-ERROR PLAYGROUND -->
+  <section class="panel" id="tab-twoerr">
+    <div class="grid">
+      <div class="card">
+        <div class="controls">
+          <button class="ctrl" data-tpreset="unit4">Unit &langle;4&rangle;</button>
+          <button class="ctrl" data-tpreset="matmul2">MatMul &langle;2,2,2&rangle;</button>
+          <button class="ctrl" data-tpreset="even">Even-scaled (2&middot;&langle;4&rangle;)</button>
+          <button class="ctrl" id="btn-resample">Resample Noise</button>
+        </div>
+        <canvas id="cv-twoerr" width="560" height="360" aria-label="Singular value spectra under Euclidean and 2^k errors"></canvas>
+        <div class="legend">
+          <span><i class="swatch" style="background:#1F5A38"></i>Exact integer tensor T</span>
+          <span><i class="swatch" style="background:#264966"></i>T + E_euclid</span>
+          <span><i class="swatch" style="background:#8B3A2B"></i>T + E_euclid + 2^k E_arith</span>
+        </div>
+      </div>
+      <div class="card">
+        <h2 style="margin:0 0 0.5rem; font-size:1.15rem;">Simultaneous Euclidean + 2<sup>k</sup> Errors</h2>
+        <div class="slider-row">
+          <label><span>Euclidean noise &epsilon;</span><strong id="lbl-eps">0.08</strong></label>
+          <input type="range" id="sl-eps" min="0" max="0.5" step="0.02" value="0.08">
+        </div>
+        <div class="slider-row">
+          <label><span>Arithmetic power <code>2^k</code></span><strong id="lbl-pow">k = 4 (mod 16)</strong></label>
+          <input type="range" id="sl-pow" min="1" max="6" step="1" value="4">
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-k">F<sub>2</sub> Rank (Orig &rarr; +2^k E)</div>
+            <div class="metric-v v-ok" id="m-r2">4 &rarr; 4</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k">Surviving mod 2^k Factors</div>
+            <div class="metric-v v-accent" id="m-snf">4 &rarr; 4</div>
+          </div>
+        </div>
+        <table class="mini">
+          <thead><tr><th>Mode-0 SV</th><th>Exact</th><th>+&epsilon;</th><th>+&epsilon;+2<sup>k</sup>E</th></tr></thead>
+          <tbody id="tb-sv"></tbody>
+        </table>
+        <div class="note">
+          Notice how adding <code>2^k E_arith</code> wildly inflates the real
+          <a class="term-tip" href="https://en.wikipedia.org/wiki/Singular_value_decomposition" target="_blank" rel="noopener noreferrer" data-tip="Continuous matrix scale factors along orthogonal directions.">singular values</a>
+          (red bars), yet <strong>cannot alter the exact <a class="term-tip" href="https://en.wikipedia.org/wiki/GF(2)" target="_blank" rel="noopener noreferrer" data-tip="Rank computed modulo 2 over {0, 1}.">mod-2</a> or
+          <a class="term-tip" href="https://en.wikipedia.org/wiki/Smith_normal_form" target="_blank" rel="noopener noreferrer" data-tip="Integer diagonalisation revealing exact divisibility invariant factors modulo 2^k.">mod-2<sup>k</sup></a>
+          rank</strong> &mdash; while small Euclidean noise <code>&epsilon;</code> leaves the real singular values
+          tightly bounded around <code>T</code>.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    Runs 100% locally in your browser with zero network requests, zero cookies, and zero external libraries.
+    BSD-3-Clause &mdash; companion Python lessons live in <code>sleek-experiments/atg-lab/</code>.
+  </footer>
+</div>
+
+<script data-purpose="interactive-lab">
+(function () {
+  "use strict";
+
+  // Deterministic PRNG (Mulberry32)
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function randn(rng) {
+    let u = 0, v = 0;
+    while (u === 0) u = rng();
+    while (v === 0) v = rng();
+    return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+  }
+
+  // Tabs
+  const tabBtns = document.querySelectorAll(".tab-btn");
+  tabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-tab");
+      tabBtns.forEach((b) => b.setAttribute("aria-selected", b === btn ? "true" : "false"));
+      document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + id));
+      if (id === "wire") drawWire();
+      if (id === "swiglu") drawSwiGLU();
+      if (id === "twoerr") drawTwoErr();
+    });
+  });
+
+  // =========================================================================
+  // TAB 1: WIRE GEOMETRY IN R^2
+  // =========================================================================
+  const cvWire = document.getElementById("cv-wire");
+  const ctxW = cvWire.getContext("2d");
+  const slRank = document.getElementById("sl-rank");
+  const slTheta = document.getElementById("sl-theta");
+
+  const PRESETS = {
+    equilateral: () => [[0.0, 0.0], [1.0, 0.0], [0.5, Math.sqrt(3) / 2]],
+    collinear: () => [[0.0, 0.45], [0.5, 0.45], [1.0, 0.45]],
+    obtuse: () => [[0.0, 0.25], [1.0, 0.25], [-0.45, 0.48]],
+    square: () => [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    pentagon: () => Array.from({ length: 5 }, (_, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * i) / 5;
+      return [0.5 + 0.58 * Math.cos(a), 0.48 + 0.58 * Math.sin(a)];
+    }),
+  };
+  let sites = PRESETS.equilateral();
+  let dragIdx = -1;
+
+  // World coords [-0.7, 1.7] x [-0.35, 1.35] <-> canvas pixels
+  function toPx(p) {
+    const x = ((p[0] + 0.65) / 2.3) * cvWire.width;
+    const y = cvWire.height - ((p[1] + 0.32) / 1.65) * cvWire.height;
+    return [x, y];
+  }
+  function toWorld(px, py) {
+    const x = (px / cvWire.width) * 2.3 - 0.65;
+    const y = ((cvWire.height - py) / cvWire.height) * 1.65 - 0.32;
+    return [Math.max(-0.55, Math.min(1.55, x)), Math.max(-0.22, Math.min(1.22, y))];
+  }
+  function dist(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
+
+  function convexHull(pts) {
+    const u = pts.map((p) => [p[0], p[1]]).sort((a, b) => a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]);
+    if (u.length <= 2) return u;
+    const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const lo = [];
+    for (const p of u) {
+      while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 1e-9) lo.pop();
+      lo.push(p);
+    }
+    const hi = [];
+    for (let i = u.length - 1; i >= 0; i--) {
+      const p = u[i];
+      while (hi.length >= 2 && cross(hi[hi.length - 2], hi[hi.length - 1], p) <= 1e-9) hi.pop();
+      hi.push(p);
+    }
+    return lo.slice(0, -1).concat(hi.slice(0, -1));
+  }
+  function halfPerim(hull) {
+    if (hull.length <= 1) return 0;
+    if (hull.length === 2) return dist(hull[0], hull[1]);
+    let s = 0;
+    for (let i = 0; i < hull.length; i++) s += dist(hull[i], hull[(i + 1) % hull.length]);
+    return 0.5 * s;
+  }
+  function mstEdges(pts) {
+    const n = pts.length;
+    const used = new Array(n).fill(false);
+    const minD = new Array(n).fill(Infinity);
+    const parent = new Array(n).fill(-1);
+    minD[0] = 0;
+    let total = 0;
+    const edges = [];
+    for (let k = 0; k < n; k++) {
+      let u = -1;
+      for (let i = 0; i < n; i++) if (!used[i] && (u === -1 || minD[i] < minD[u])) u = i;
+      used[u] = true;
+      total += minD[u];
+      if (parent[u] !== -1) edges.push([parent[u], u]);
+      for (let v = 0; v < n; v++) {
+        if (!used[v]) {
+          const d = dist(pts[u], pts[v]);
+          if (d < minD[v]) { minD[v] = d; parent[v] = u; }
+        }
+      }
+    }
+    return { total, edges };
+  }
+  function steiner3(p0, p1, p2) {
+    const ps = [p0, p1, p2];
+    for (let i = 0; i < 3; i++) {
+      const a = [ps[(i + 1) % 3][0] - ps[i][0], ps[(i + 1) % 3][1] - ps[i][1]];
+      const b = [ps[(i + 2) % 3][0] - ps[i][0], ps[(i + 2) % 3][1] - ps[i][1]];
+      const na = Math.hypot(a[0], a[1]), nb = Math.hypot(b[0], b[1]);
+      if (na < 1e-9 || nb < 1e-9) return { pt: ps[i], len: na + nb };
+      const cos = (a[0] * b[0] + a[1] * b[1]) / (na * nb);
+      if (cos <= -0.5 + 1e-9) return { pt: ps[i], len: na + nb };
+    }
+    const cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+    const A = p0, B = cross > 0 ? p1 : p2, C = cross > 0 ? p2 : p1;
+    const outer = (u, v) => {
+      const dx = v[0] - u[0], dy = v[1] - u[1];
+      const c60 = 0.5, s60 = Math.sqrt(3) * 0.5;
+      return [u[0] + c60 * dx + s60 * dy, u[1] - s60 * dx + c60 * dy];
+    };
+    const qc = outer(A, B), qa = outer(B, C);
+    const d1 = [qc[0] - C[0], qc[1] - C[1]];
+    const d2 = [qa[0] - A[0], qa[1] - A[1]];
+    const det = d1[0] * (-d2[1]) - (-d2[0]) * d1[1];
+    const rhs = [A[0] - C[0], A[1] - C[1]];
+    const t = (rhs[0] * (-d2[1]) - (-d2[0]) * rhs[1]) / det;
+    const f = [C[0] + t * d1[0], C[1] + t * d1[1]];
+    return { pt: f, len: dist(f, p0) + dist(f, p1) + dist(f, p2) };
+  }
+
+  function drawWire() {
+    const W = cvWire.width, H = cvWire.height;
+    ctxW.clearRect(0, 0, W, H);
+
+    // Subtle archival grid
+    ctxW.strokeStyle = "rgba(26, 24, 22, 0.06)";
+    ctxW.lineWidth = 1;
+    for (let gx = -0.5; gx <= 1.51; gx += 0.25) {
+      const [px] = toPx([gx, 0]);
+      ctxW.beginPath(); ctxW.moveTo(px, 0); ctxW.lineTo(px, H); ctxW.stroke();
+    }
+    for (let gy = -0.25; gy <= 1.26; gy += 0.25) {
+      const [, py] = toPx([0, gy]);
+      ctxW.beginPath(); ctxW.moveTo(0, py); ctxW.lineTo(W, py); ctxW.stroke();
+    }
+
+    // Cauchy projection line & width bracket
+    const deg = Number(slTheta.value);
+    const rad = (deg * Math.PI) / 180;
+    const ux = Math.cos(rad), uy = Math.sin(rad);
+    const projs = sites.map((p) => p[0] * ux + p[1] * uy);
+    const pmin = Math.min(...projs), pmax = Math.max(...projs);
+    const widthTheta = pmax - pmin;
+    document.getElementById("lbl-theta").textContent = deg + "\u00b0 (width = " + widthTheta.toFixed(3) + ")";
+
+    // Draw support strip perpendicular to u_theta
+    ctxW.save();
+    ctxW.strokeStyle = "rgba(138, 86, 16, 0.24)";
+    ctxW.setLineDash([4, 4]);
+    ctxW.lineWidth = 1.2;
+    for (const projVal of [pmin, pmax]) {
+      const cx = projVal * ux, cy = projVal * uy;
+      const a = toPx([cx - 2 * uy, cy + 2 * ux]);
+      const b = toPx([cx + 2 * uy, cy - 2 * ux]);
+      ctxW.beginPath(); ctxW.moveTo(a[0], a[1]); ctxW.lineTo(b[0], b[1]); ctxW.stroke();
+    }
+    ctxW.restore();
+
+    const hull = convexHull(sites);
+    const hp = halfPerim(hull);
+    const mst = mstEdges(sites);
+    const log2r = Number(slRank.value);
+    const r = Math.pow(2, log2r);
+    document.getElementById("lbl-rank").textContent = "r = " + r + " (" + log2r.toFixed(2) + " bits)";
+
+    // Convex hull fill & border
+    if (hull.length >= 2) {
+      ctxW.beginPath();
+      hull.forEach((p, idx) => {
+        const [x, y] = toPx(p);
+        if (idx === 0) ctxW.moveTo(x, y); else ctxW.lineTo(x, y);
+      });
+      ctxW.closePath();
+      ctxW.fillStyle = "rgba(139, 58, 43, 0.08)";
+      ctxW.fill();
+      ctxW.strokeStyle = "#8B3A2B";
+      ctxW.lineWidth = 2.2;
+      ctxW.stroke();
+    }
+
+    // MST edges
+    ctxW.save();
+    ctxW.strokeStyle = "#264966";
+    ctxW.lineWidth = 1.8;
+    ctxW.setLineDash([6, 4]);
+    for (const [u, v] of mst.edges) {
+      const a = toPx(sites[u]), b = toPx(sites[v]);
+      ctxW.beginPath(); ctxW.moveTo(a[0], a[1]); ctxW.lineTo(b[0], b[1]); ctxW.stroke();
+    }
+    ctxW.restore();
+
+    // Steiner tree for 3 sites
+    let stStr = "n/a";
+    if (sites.length === 3) {
+      const st = steiner3(sites[0], sites[1], sites[2]);
+      stStr = st.len.toFixed(3);
+      const sp = toPx(st.pt);
+      ctxW.strokeStyle = "#1F5A38";
+      ctxW.lineWidth = 2.0;
+      for (const p of sites) {
+        const pp = toPx(p);
+        ctxW.beginPath(); ctxW.moveTo(sp[0], sp[1]); ctxW.lineTo(pp[0], pp[1]); ctxW.stroke();
+      }
+      ctxW.fillStyle = "#1F5A38";
+      ctxW.beginPath(); ctxW.arc(sp[0], sp[1], 4.5, 0, Math.PI * 2); ctxW.fill();
+    }
+
+    // Draw draggable vertices
+    const labels = sites.length === 4 ? ["Q", "K", "V", "O"] : sites.map((_, i) => "p" + (i + 1));
+    sites.forEach((p, i) => {
+      const [x, y] = toPx(p);
+      ctxW.fillStyle = "#FFFDF9";
+      ctxW.strokeStyle = "#1A1816";
+      ctxW.lineWidth = 2.2;
+      ctxW.beginPath(); ctxW.arc(x, y, 8, 0, Math.PI * 2); ctxW.fill(); ctxW.stroke();
+      ctxW.fillStyle = "#1A1816";
+      ctxW.font = "600 12px ui-monospace, Menlo, monospace";
+      ctxW.fillText(labels[i], x + 11, y - 8);
+    });
+
+    document.getElementById("m-hp").textContent = hp.toFixed(3);
+    document.getElementById("m-mst").textContent = mst.total.toFixed(3);
+    document.getElementById("m-st").textContent = stStr;
+    document.getElementById("m-cost").textContent = (hp * log2r).toFixed(3);
+  }
+
+  function pointerPos(ev) {
+    const rect = cvWire.getBoundingClientRect();
+    return [
+      ((ev.clientX - rect.left) / rect.width) * cvWire.width,
+      ((ev.clientY - rect.top) / rect.height) * cvWire.height,
+    ];
+  }
+  cvWire.addEventListener("pointerdown", (ev) => {
+    const [px, py] = pointerPos(ev);
+    let best = -1, bestD = 22;
+    sites.forEach((p, i) => {
+      const [sx, sy] = toPx(p);
+      const d = Math.hypot(px - sx, py - sy);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    if (best !== -1) { dragIdx = best; cvWire.setPointerCapture(ev.pointerId); }
+  });
+  cvWire.addEventListener("pointermove", (ev) => {
+    if (dragIdx === -1) return;
+    const [px, py] = pointerPos(ev);
+    sites[dragIdx] = toWorld(px, py);
+    drawWire();
+  });
+  cvWire.addEventListener("pointerup", () => { dragIdx = -1; });
+  cvWire.addEventListener("pointercancel", () => { dragIdx = -1; });
+
+  document.querySelectorAll("[data-preset]").forEach((b) => {
+    b.addEventListener("click", () => {
+      sites = PRESETS[b.getAttribute("data-preset")]();
+      drawWire();
+    });
+  });
+  document.getElementById("btn-add-site").addEventListener("click", () => {
+    if (sites.length >= 6) return;
+    const a = (sites.length * 1.9);
+    sites.push([0.5 + 0.45 * Math.cos(a), 0.45 + 0.4 * Math.sin(a)]);
+    drawWire();
+  });
+  document.getElementById("btn-rem-site").addEventListener("click", () => {
+    if (sites.length <= 2) return;
+    sites.pop();
+    drawWire();
+  });
+  slRank.addEventListener("input", drawWire);
+  slTheta.addEventListener("input", drawWire);
+
+  // =========================================================================
+  // LINEAR ALGEBRA HELPERS (Jacobi Symmetric Eigen & SVD for small matrices)
+  // =========================================================================
+  function jacobiEigenvalues(sym, n) {
+    const a = sym.map((row) => row.slice());
+    for (let sweep = 0; sweep < 40; sweep++) {
+      let maxOff = 0;
+      for (let p = 0; p < n; p++) {
+        for (let q = p + 1; q < n; q++) {
+          const apq = a[p][q];
+          if (Math.abs(apq) > maxOff) maxOff = Math.abs(apq);
+          if (Math.abs(apq) < 1e-12) continue;
+          const tau = (a[q][q] - a[p][p]) / (2 * apq);
+          const t = tau >= 0 ? 1 / (tau + Math.sqrt(1 + tau * tau)) : -1 / (-tau + Math.sqrt(1 + tau * tau));
+          const c = 1 / Math.sqrt(1 + t * t), s = t * c;
+          const app = a[p][p], aqq = a[q][q];
+          a[p][p] = app - t * apq;
+          a[q][q] = aqq + t * apq;
+          a[p][q] = a[q][p] = 0;
+          for (let r = 0; r < n; r++) {
+            if (r !== p && r !== q) {
+              const arp = a[r][p], arq = a[r][q];
+              a[r][p] = a[p][r] = c * arp - s * arq;
+              a[r][q] = a[q][r] = s * arp + c * arq;
+            }
+          }
+        }
+      }
+      if (maxOff < 1e-11) break;
+    }
+    return Array.from({ length: n }, (_, i) => Math.max(0, a[i][i])).sort((x, y) => y - x);
+  }
+
+  function singularValues(mat) {
+    const m = mat.length, n = mat[0].length;
+    // Form smaller Gram matrix (m x m)
+    const g = Array.from({ length: m }, () => new Array(m).fill(0));
+    for (let i = 0; i < m; i++) {
+      for (let j = i; j < m; j++) {
+        let s = 0;
+        for (let k = 0; k < n; k++) s += mat[i][k] * mat[j][k];
+        g[i][j] = g[j][i] = s;
+      }
+    }
+    return jacobiEigenvalues(g, m).map((e) => Math.sqrt(Math.max(0, e)));
+  }
+
+  // =========================================================================
+  // TAB 2: SWIGLU 3-TENSOR COMPRESSION CLIFF
+  // =========================================================================
+  const cvSw = document.getElementById("cv-swiglu");
+  const ctxS = cvSw.getContext("2d");
+  const slD = document.getElementById("sl-d");
+  const slDff = document.getElementById("sl-dff");
+  const slDecay = document.getElementById("sl-decay");
+
+  function matmul(A, B) {
+    const m = A.length, k = A[0].length, n = B[0].length;
+    const C = Array.from({ length: m }, () => new Array(n).fill(0));
+    for (let i = 0; i < m; i++)
+      for (let t = 0; t < k; t++) {
+        const ait = A[i][t];
+        for (let j = 0; j < n; j++) C[i][j] += ait * B[t][j];
+      }
+    return C;
+  }
+  function transpose(A) {
+    const m = A.length, n = A[0].length;
+    return Array.from({ length: n }, (_, j) => Array.from({ length: m }, (_, i) => A[i][j]));
+  }
+  function frobNorm(A) {
+    let s = 0;
+    for (let i = 0; i < A.length; i++) for (let j = 0; j < A[0].length; j++) s += A[i][j] * A[i][j];
+    return Math.sqrt(s);
+  }
+  function drawSwiGLU() {
+    const d = Number(slD.value);
+    const dff = Math.max(d, Number(slDff.value));
+    const decay = Number(slDecay.value);
+    document.getElementById("lbl-d").textContent = String(d);
+    document.getElementById("lbl-dff").textContent = String(dff);
+    document.getElementById("lbl-decay").textContent = decay.toFixed(1) + (decay === 0 ? " (isotropic)" : " (heavy-tail)");
+
+    const rng = mulberry32(42 + d * 7 + dff);
+    const wg = Array.from({ length: dff }, (_, m) => {
+      const sc = Math.exp((-decay * m) / dff / 3) / Math.sqrt(d);
+      return Array.from({ length: d }, () => randn(rng) * sc);
+    });
+    const wu = Array.from({ length: dff }, (_, m) => {
+      const sc = Math.exp((-decay * m) / dff / 3) / Math.sqrt(d);
+      return Array.from({ length: d }, () => randn(rng) * sc);
+    });
+    const wd = Array.from({ length: d }, () => Array.from({ length: dff }, (_, m) => {
+      const sc = Math.exp((-decay * m) / dff / 3) / Math.sqrt(dff);
+      return randn(rng) * sc;
+    }));
+
+    // Exact Khatri-Rao Mode-0 Gram: Wg^T ((Wu Wu^T) * (Wd^T Wd)) Wg
+    const gu = matmul(wu, transpose(wu));
+    const gd = matmul(transpose(wd), wd);
+    const h = gu.map((row, i) => row.map((v, j) => v * gd[i][j]));
+    const gram0 = matmul(transpose(wg), matmul(h, wg));
+    const evals = jacobiEigenvalues(gram0, d);
+    const sumE = evals.reduce((a, b) => a + b, 0) || 1;
+    let ent = 0;
+    for (const e of evals) if (e > 1e-12) { const p = e / sumE; ent -= p * Math.log(p); }
+    document.getElementById("m-er0").textContent = Math.exp(ent).toFixed(1) + " / " + d;
+    document.getElementById("m-swfloor").textContent = (1.5 * Math.log2(dff)).toFixed(2) + " bits";
+
+    // Sample inputs X (48 x d) and compare 3-way wire pruning vs 2-way matrix SVD (via power/gram projection)
+    const ns = 48;
+    const X = Array.from({ length: ns }, () => Array.from({ length: d }, () => randn(rng) / Math.sqrt(d)));
+    const silu = (z) => z / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+    function fwd(G, U, D) {
+      const hg = matmul(X, transpose(G));
+      const hu = matmul(X, transpose(U));
+      const act = hg.map((row, i) => row.map((v, j) => silu(v) * hu[i][j]));
+      return matmul(act, transpose(D));
+    }
+    const yRef = fwd(wg, wu, wd);
+    const yNorm = frobNorm(yRef) || 1;
+
+    // Wire scores ||g_m|| * ||u_m|| * ||d_m||
+    const scores = Array.from({ length: dff }, (_, m) => {
+      const ng = Math.hypot(...wg[m]);
+      const nu = Math.hypot(...wu[m]);
+      let nd2 = 0; for (let i = 0; i < d; i++) nd2 += wd[i][m] * wd[i][m];
+      return { m, sc: ng * nu * Math.sqrt(nd2) };
+    }).sort((a, b) => b.sc - a.sc);
+
+    // Compute SVD of Wg, Wu, Wd via right eigenvectors (small d x d) for fast exact 2-way truncation
+    function svdFactors(M, rows, cols) {
+      // Returns { V: top cols eigenvectors of M^T M } when cols <= rows, or M M^T when rows < cols
+      const tall = rows >= cols;
+      const dim = tall ? cols : rows;
+      const A = tall ? matmul(transpose(M), M) : matmul(M, transpose(M));
+      const V = Array.from({ length: dim }, (_, i) => Array.from({ length: dim }, (_, j) => (i === j ? 1 : 0)));
+      const a = A.map((r) => r.slice());
+      for (let sw = 0; sw < 30; sw++) {
+        let mo = 0;
+        for (let p = 0; p < dim; p++) {
+          for (let q = p + 1; q < dim; q++) {
+            const apq = a[p][q];
+            if (Math.abs(apq) > mo) mo = Math.abs(apq);
+            if (Math.abs(apq) < 1e-11) continue;
+            const tau = (a[q][q] - a[p][p]) / (2 * apq);
+            const t = tau >= 0 ? 1 / (tau + Math.sqrt(1 + tau * tau)) : -1 / (-tau + Math.sqrt(1 + tau * tau));
+            const c = 1 / Math.sqrt(1 + t * t), s = t * c;
+            a[p][p] -= t * apq; a[q][q] += t * apq; a[p][q] = a[q][p] = 0;
+            for (let r = 0; r < dim; r++) {
+              if (r !== p && r !== q) {
+                const arp = a[r][p], arq = a[r][q];
+                a[r][p] = a[p][r] = c * arp - s * arq;
+                a[r][q] = a[q][r] = s * arp + c * arq;
+              }
+              const vrp = V[r][p], vrq = V[r][q];
+              V[r][p] = c * vrp - s * vrq;
+              V[r][q] = s * vrp + c * vrq;
+            }
+          }
+        }
+        if (mo < 1e-10) break;
+      }
+      const order = Array.from({ length: dim }, (_, i) => i).sort((i, j) => a[j][j] - a[i][i]);
+      const Vs = order.map((col) => Array.from({ length: dim }, (_, row) => V[row][col]));
+      return { tall, Vs };
+    }
+    function truncMat(M, info, r) {
+      const k = Math.min(r, info.Vs.length);
+      const Vk = info.Vs.slice(0, k); // k x dim
+      const P = matmul(transpose(Vk), Vk); // dim x dim orthogonal projector
+      return info.tall ? matmul(M, P) : matmul(P, M);
+    }
+    const fG = svdFactors(wg, dff, d);
+    const fU = svdFactors(wu, dff, d);
+    const fD = svdFactors(wd, d, dff);
+
+    const ptsSvd = [], ptsWire = [];
+    const steps = 10;
+    for (let s = 1; s <= steps; s++) {
+      const r = Math.max(2, Math.round((dff * s) / steps));
+      const keep = scores.slice(0, r).map((o) => o.m);
+      const yW = fwd(keep.map((m) => wg[m]), keep.map((m) => wu[m]), wd.map((row) => keep.map((m) => row[m])));
+      const errW = frobNorm(yW.map((row, i) => row.map((v, j) => v - yRef[i][j]))) / yNorm;
+
+      const yS = fwd(truncMat(wg, fG, r), truncMat(wu, fU, r), truncMat(wd, fD, r));
+      const errS = frobNorm(yS.map((row, i) => row.map((v, j) => v - yRef[i][j]))) / yNorm;
+      ptsWire.push([r, errW]);
+      ptsSvd.push([r, errS]);
+    }
+
+    // Plot curves
+    const W = cvSw.width, H = cvSw.height;
+    ctxS.clearRect(0, 0, W, H);
+    const pad = { l: 54, r: 22, t: 24, b: 42 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+
+    // Axes & grid
+    ctxS.strokeStyle = "rgba(26,24,22,0.12)";
+    ctxS.lineWidth = 1;
+    for (let g = 0; g <= 4; g++) {
+      const gy = pad.t + (ph * g) / 4;
+      ctxS.beginPath(); ctxS.moveTo(pad.l, gy); ctxS.lineTo(W - pad.r, gy); ctxS.stroke();
+      ctxS.fillStyle = "#635B50"; ctxS.font = "11px ui-monospace, Menlo, monospace";
+      ctxS.fillText(((4 - g) * 0.25).toFixed(2), 10, gy + 4);
+    }
+    // Vertical marker at r = d_model
+    const xd = pad.l + (d / dff) * pw;
+    ctxS.save();
+    ctxS.strokeStyle = "rgba(31, 90, 56, 0.45)";
+    ctxS.setLineDash([4, 4]);
+    ctxS.beginPath(); ctxS.moveTo(xd, pad.t); ctxS.lineTo(xd, H - pad.b); ctxS.stroke();
+    ctxS.fillStyle = "#1F5A38"; ctxS.font = "600 11px ui-monospace, Menlo, monospace";
+    ctxS.fillText("r = d_model (" + d + ")", Math.min(W - 120, xd + 5), pad.t + 14);
+    ctxS.restore();
+
+    function drawCurve(pts, color) {
+      ctxS.strokeStyle = color; ctxS.lineWidth = 2.4;
+      ctxS.beginPath();
+      pts.forEach(([r, e], i) => {
+        const x = pad.l + (r / dff) * pw;
+        const y = pad.t + (1 - Math.min(1, e)) * ph;
+        if (i === 0) ctxS.moveTo(x, y); else ctxS.lineTo(x, y);
+      });
+      ctxS.stroke();
+      ctxS.fillStyle = color;
+      pts.forEach(([r, e]) => {
+        const x = pad.l + (r / dff) * pw;
+        const y = pad.t + (1 - Math.min(1, e)) * ph;
+        ctxS.beginPath(); ctxS.arc(x, y, 3.5, 0, Math.PI * 2); ctxS.fill();
+      });
+    }
+    drawCurve(ptsSvd, "#264966");
+    drawCurve(ptsWire, "#8B3A2B");
+
+    ctxS.fillStyle = "#1A1816"; ctxS.font = "12px ui-monospace, Menlo, monospace";
+    ctxS.fillText("Budget r (wires / matrix rank, 0 .. d_ff=" + dff + ")", pad.l + 60, H - 12);
+    ctxS.save(); ctxS.translate(15, pad.t + ph * 0.65); ctxS.rotate(-Math.PI / 2);
+    ctxS.fillText("Rel. L2 Error", 0, 0); ctxS.restore();
+  }
+  slD.addEventListener("input", drawSwiGLU);
+  slDff.addEventListener("input", drawSwiGLU);
+  slDecay.addEventListener("input", drawSwiGLU);
+
+  // =========================================================================
+  // TAB 3: TWO-ERROR PLAYGROUND (EUCLIDEAN + 2^k)
+  // =========================================================================
+  const cvTE = document.getElementById("cv-twoerr");
+  const ctxT = cvTE.getContext("2d");
+  const slEps = document.getElementById("sl-eps");
+  const slPow = document.getElementById("sl-pow");
+  let tPreset = "unit4";
+  let teSeed = 11;
+
+  function makeIntUnfolding(kind) {
+    // 4 x 16 mode-0 unfolding of 4x4x4 integer tensor
+    const M = Array.from({ length: 4 }, () => new Array(16).fill(0));
+    if (kind === "unit4") {
+      for (let i = 0; i < 4; i++) M[i][i * 4 + i] = 1;
+    } else if (kind === "even") {
+      for (let i = 0; i < 4; i++) M[i][i * 4 + i] = 2;
+    } else {
+      // <2,2,2> matmul tensor
+      for (let a = 0; a < 2; a++)
+        for (let b = 0; b < 2; b++)
+          for (let c = 0; c < 2; c++)
+            M[a * 2 + b][(b * 2 + c) * 4 + (a * 2 + c)] = 1;
+    }
+    return M;
+  }
+  function rankMod2(M) {
+    const a = M.map((r) => r.map((v) => ((v % 2) + 2) % 2));
+    const m = a.length, n = a[0].length;
+    let rank = 0;
+    for (let c = 0; c < n && rank < m; c++) {
+      let piv = -1;
+      for (let r = rank; r < m; r++) if (a[r][c] === 1) { piv = r; break; }
+      if (piv === -1) continue;
+      [a[rank], a[piv]] = [a[piv], a[rank]];
+      for (let r = 0; r < m; r++) if (r !== rank && a[r][c] === 1) for (let j = c; j < n; j++) a[r][j] ^= a[rank][j];
+      rank++;
+    }
+    return rank;
+  }
+  function v2(x) {
+    let n = Math.abs(Math.round(x));
+    if (n === 0) return 999;
+    let c = 0; while ((n & 1) === 0) { n >>= 1; c++; } return c;
+  }
+  function survivingMod2k(M, k) {
+    // Exact integer SNF over BigInt for 4 x 16 matrix -> count invariant factors with v_2(d) < k
+    const a = M.map((r) => r.map((v) => BigInt(Math.round(v))));
+    const m = a.length, n = a[0].length;
+    let idx = 0;
+    const factors = [];
+    const babs = (x) => (x < 0n ? -x : x);
+    while (idx < m && idx < n) {
+      let bv = null, bp = null;
+      for (let i = idx; i < m; i++)
+        for (let j = idx; j < n; j++) {
+          const v = babs(a[i][j]);
+          if (v !== 0n && (bv === null || v < bv)) { bv = v; bp = [i, j]; }
+        }
+      if (!bp) break;
+      const [pi, pj] = bp;
+      [a[idx], a[pi]] = [a[pi], a[idx]];
+      for (let i = 0; i < m; i++) [a[i][idx], a[i][pj]] = [a[i][pj], a[i][idx]];
+      if (a[idx][idx] < 0n) for (let j = idx; j < n; j++) a[idx][j] = -a[idx][j];
+      let ch = true;
+      while (ch) {
+        ch = false;
+        let piv = a[idx][idx];
+        for (let i = idx + 1; i < m; i++) {
+          if (a[i][idx] !== 0n) {
+            const q = a[i][idx] / piv;
+            for (let j = idx; j < n; j++) a[i][j] -= q * a[idx][j];
+            if (a[i][idx] !== 0n) {
+              [a[idx], a[i]] = [a[i], a[idx]];
+              if (a[idx][idx] < 0n) for (let j = idx; j < n; j++) a[idx][j] = -a[idx][j];
+              ch = true; break;
+            }
+          }
+        }
+        if (ch) continue;
+        piv = a[idx][idx];
+        for (let j = idx + 1; j < n; j++) {
+          if (a[idx][j] !== 0n) {
+            const q = a[idx][j] / piv;
+            for (let i = idx; i < m; i++) a[i][j] -= q * a[i][idx];
+            if (a[idx][j] !== 0n) {
+              for (let i = 0; i < m; i++) [a[i][idx], a[i][j]] = [a[i][j], a[i][idx]];
+              if (a[idx][idx] < 0n) for (let jj = idx; jj < n; jj++) a[idx][jj] = -a[idx][jj];
+              ch = true; break;
+            }
+          }
+        }
+        if (ch) continue;
+        piv = a[idx][idx];
+        for (let i = idx + 1; i < m && !ch; i++)
+          for (let j = idx + 1; j < n; j++)
+            if (a[i][j] % piv !== 0n) {
+              for (let jj = idx; jj < n; jj++) a[idx][jj] += a[i][jj];
+              ch = true; break;
+            }
+      }
+      factors.push(babs(a[idx][idx]));
+      idx++;
+    }
+    let surv = 0;
+    for (const d of factors) {
+      let x = d, c = 0;
+      while (x > 0n && (x & 1n) === 0n) { x >>= 1n; c++; }
+      if (c < k) surv++;
+    }
+    return surv;
+  }
+
+  function drawTwoErr() {
+    const eps = Number(slEps.value);
+    const k = Number(slPow.value);
+    const mod = 1 << k;
+    document.getElementById("lbl-eps").textContent = eps.toFixed(2);
+    document.getElementById("lbl-pow").textContent = "k = " + k + " (mod " + mod + ")";
+
+    const M0 = makeIntUnfolding(tPreset);
+    const rng = mulberry32(teSeed + k * 31);
+    const Eraw = M0.map((r) => r.map(() => randn(rng)));
+    const en = frobNorm(Eraw) || 1;
+    const E = Eraw.map((r) => r.map((v) => (v * eps) / en));
+    const Earith = M0.map((r) => r.map(() => (Math.floor(rng() * 3) - 1) * mod));
+
+    const M_euc = M0.map((r, i) => r.map((v, j) => v + E[i][j]));
+    const M_ar = M0.map((r, i) => r.map((v, j) => v + Earith[i][j]));
+    const M_both = M_ar.map((r, i) => r.map((v, j) => v + E[i][j]));
+
+    const sv0 = singularValues(M0);
+    const svE = singularValues(M_euc);
+    const svB = singularValues(M_both);
+
+    const r2a = rankMod2(M0), r2b = rankMod2(M_ar);
+    const s2ka = survivingMod2k(M0, k), s2kb = survivingMod2k(M_ar, k);
+    document.getElementById("m-r2").textContent = r2a + " \u2192 " + r2b;
+    document.getElementById("m-snf").textContent = s2ka + " \u2192 " + s2kb;
+
+    const tb = document.getElementById("tb-sv");
+    tb.innerHTML = "";
+    for (let i = 0; i < 4; i++) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = "<td>&sigma;<sub>" + (i + 1) + "</sub></td><td>" + sv0[i].toFixed(3) + "</td><td>" + svE[i].toFixed(3) + "</td><td>" + svB[i].toFixed(2) + "</td>";
+      tb.appendChild(tr);
+    }
+
+    // Grouped log-scale bar chart so both O(1) and O(2^k) bars stay readable
+    const W = cvTE.width, H = cvTE.height;
+    ctxT.clearRect(0, 0, W, H);
+    const pad = { l: 54, r: 20, t: 24, b: 40 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    const maxV = Math.max(3, ...svB, ...svE, ...sv0);
+    const scaleY = (v) => Math.log1p(v) / Math.log1p(maxV);
+
+    ctxT.strokeStyle = "rgba(26,24,22,0.12)";
+    for (const tick of [0, 1, 2, 4, 16, 64, 256]) {
+      if (tick > maxV * 1.05) continue;
+      const y = pad.t + (1 - scaleY(tick)) * ph;
+      ctxT.beginPath(); ctxT.moveTo(pad.l, y); ctxT.lineTo(W - pad.r, y); ctxT.stroke();
+      ctxT.fillStyle = "#635B50"; ctxT.font = "11px ui-monospace, Menlo, monospace";
+      ctxT.fillText(String(tick), 12, y + 4);
+    }
+
+    const groupW = pw / 4;
+    const barW = Math.min(28, (groupW - 24) / 3);
+    const cols = ["#1F5A38", "#264966", "#8B3A2B"];
+    for (let i = 0; i < 4; i++) {
+      const gx = pad.l + i * groupW + (groupW - 3 * barW - 8) / 2;
+      const vals = [sv0[i], svE[i], svB[i]];
+      vals.forEach((v, j) => {
+        const bh = scaleY(v) * ph;
+        const bx = gx + j * (barW + 4);
+        const by = pad.t + ph - bh;
+        ctxT.fillStyle = cols[j];
+        ctxT.fillRect(bx, by, barW, bh);
+      });
+      ctxT.fillStyle = "#1A1816"; ctxT.font = "600 12px ui-monospace, Menlo, monospace";
+      ctxT.fillText("\u03c3" + (i + 1), gx + barW + 4, H - 14);
+    }
+    ctxT.save(); ctxT.translate(15, pad.t + ph * 0.72); ctxT.rotate(-Math.PI / 2);
+    ctxT.fillStyle = "#1A1816"; ctxT.font = "11px ui-monospace, Menlo, monospace";
+    ctxT.fillText("log(1 + singular value)", 0, 0); ctxT.restore();
+  }
+
+  document.querySelectorAll("[data-tpreset]").forEach((b) => {
+    b.addEventListener("click", () => { tPreset = b.getAttribute("data-tpreset"); drawTwoErr(); });
+  });
+  document.getElementById("btn-resample").addEventListener("click", () => { teSeed += 17; drawTwoErr(); });
+  slEps.addEventListener("input", drawTwoErr);
+  slPow.addEventListener("input", drawTwoErr);
+
+  // Initial draw
+  drawWire();
+})();
+</script>
+</body>
+</html>
