@@ -1,0 +1,179 @@
+{
+  "gpu": "NVIDIA B300 SXM6 AC",
+  "sm": "sm_103",
+  "vram_gib": 267.7,
+  "driver": "13.5",
+  "hw_target": "sm_103a",
+  "sw_target": "sm_103f",
+  "aot_target": "sm_100f",
+  "hw_cvt_rs_active": true,
+  "worker_elapsed_s": 2.46,
+  "sr_unbiasedness_check": {
+    "pass": true,
+    "steps": 50,
+    "lr": 0.001,
+    "expected_mean": 0.95,
+    "bf16_rtn_mean": 1.0,
+    "adamw_sr_hw_mean": 0.95021,
+    "adamw_sr_sw_mean": 0.95021,
+    "zipsr_hw_mean": 0.95021,
+    "zipsr_sw_mean": 0.95021
+  },
+  "throughput_and_bandwidth": {
+    "16.78M": {
+      "shape": [
+        4096,
+        4096
+      ],
+      "params": 16777216,
+      "flush_l2_mb": 128,
+      "variants": {
+        "adamw_fp32_master": {
+          "median_us": 75.78,
+          "min_us": 75.55,
+          "p95_us": 77.82,
+          "state_bytes": 201327232,
+          "state_bytes_per_param": 12.0,
+          "traffic_bytes_per_param": 28.0,
+          "eff_bandwidth_gb_s": 6199.0,
+          "billion_params_per_s": 221.39,
+          "speedup_vs_fp32_master": 1.0
+        },
+        "adamw_sr_hw": {
+          "median_us": 108.54,
+          "min_us": 108.35,
+          "p95_us": 108.64,
+          "state_bytes": 134218372,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 3400.6,
+          "billion_params_per_s": 154.57,
+          "speedup_vs_fp32_master": 0.7
+        },
+        "adamw_sr_sw": {
+          "median_us": 108.54,
+          "min_us": 108.38,
+          "p95_us": 110.5,
+          "state_bytes": 134218372,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 3400.6,
+          "billion_params_per_s": 154.57,
+          "speedup_vs_fp32_master": 0.7
+        },
+        "zipsr_hw": {
+          "median_us": 204.8,
+          "min_us": 204.38,
+          "p95_us": 204.96,
+          "state_bytes": 17826436,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 665.6,
+          "billion_params_per_s": 81.92,
+          "speedup_vs_fp32_master": 0.37
+        },
+        "zipsr_sw": {
+          "median_us": 206.85,
+          "min_us": 204.77,
+          "p95_us": 207.1,
+          "state_bytes": 17826436,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 659.0,
+          "billion_params_per_s": 81.11,
+          "speedup_vs_fp32_master": 0.37
+        },
+        "ze_eden_hw": {
+          "median_us": 190.5,
+          "min_us": 190.3,
+          "p95_us": 190.53,
+          "state_bytes": 17826436,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 715.6,
+          "billion_params_per_s": 88.07,
+          "speedup_vs_fp32_master": 0.4
+        }
+      }
+    },
+    "67.11M": {
+      "shape": [
+        8192,
+        8192
+      ],
+      "params": 67108864,
+      "flush_l2_mb": 128,
+      "variants": {
+        "adamw_fp32_master": {
+          "median_us": 280.58,
+          "min_us": 278.53,
+          "p95_us": 280.8,
+          "state_bytes": 805307008,
+          "state_bytes_per_param": 12.0,
+          "traffic_bytes_per_param": 28.0,
+          "eff_bandwidth_gb_s": 6697.0,
+          "billion_params_per_s": 239.18,
+          "speedup_vs_fp32_master": 1.0
+        },
+        "adamw_sr_hw": {
+          "median_us": 401.57,
+          "min_us": 401.34,
+          "p95_us": 403.49,
+          "state_bytes": 536871556,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 3676.6,
+          "billion_params_per_s": 167.12,
+          "speedup_vs_fp32_master": 0.7
+        },
+        "adamw_sr_sw": {
+          "median_us": 405.5,
+          "min_us": 403.46,
+          "p95_us": 405.73,
+          "state_bytes": 536871556,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 3640.9,
+          "billion_params_per_s": 165.5,
+          "speedup_vs_fp32_master": 0.69
+        },
+        "zipsr_hw": {
+          "median_us": 788.48,
+          "min_us": 788.29,
+          "p95_us": 788.61,
+          "state_bytes": 71303812,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 691.5,
+          "billion_params_per_s": 85.11,
+          "speedup_vs_fp32_master": 0.36
+        },
+        "zipsr_sw": {
+          "median_us": 792.58,
+          "min_us": 792.38,
+          "p95_us": 794.62,
+          "state_bytes": 71303812,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 688.0,
+          "billion_params_per_s": 84.67,
+          "speedup_vs_fp32_master": 0.35
+        },
+        "ze_eden_hw": {
+          "median_us": 729.09,
+          "min_us": 728.83,
+          "p95_us": 729.18,
+          "state_bytes": 71303812,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 747.9,
+          "billion_params_per_s": 92.04,
+          "speedup_vs_fp32_master": 0.38
+        }
+      }
+    }
+  },
+  "modal_wall_s": 10.57,
+  "usd_per_s": 0.0025,
+  "modal_est_usd": 0.0264
+}

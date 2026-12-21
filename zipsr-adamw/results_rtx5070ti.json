@@ -1,0 +1,2064 @@
+{
+  "sleek_version": "0.1.2",
+  "torch_included": true,
+  "cross_target_compile": {
+    "sm_120a": {
+      "hw_cvt_rs_supported": false,
+      "kernels": {
+        "zipsr": {
+          "kernel_name": "sleek_zipsr_zipsr_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 37574,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "ze_eden": {
+          "kernel_name": "sleek_zipsr_ze_eden_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 38100,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "naive_rtn": {
+          "kernel_name": "sleek_zipsr_naive_rtn_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 28998,
+          "regs": 57,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "adamw_bf16_sr": {
+          "kernel_name": "sleek_adamw_bf16_sr_bfloat16_hw0",
+          "cubin_bytes": 11614,
+          "regs": 24,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "tick_u32_clip": {
+          "kernel_name": "sleek_opt_tick_clip",
+          "cubin_bytes": 11130,
+          "regs": 16,
+          "stack_bytes": 0
+        }
+      }
+    },
+    "sm_100f": {
+      "hw_cvt_rs_supported": false,
+      "kernels": {
+        "zipsr": {
+          "kernel_name": "sleek_zipsr_zipsr_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 36998,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "ze_eden": {
+          "kernel_name": "sleek_zipsr_ze_eden_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 37620,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "naive_rtn": {
+          "kernel_name": "sleek_zipsr_naive_rtn_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 28626,
+          "regs": 57,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "adamw_bf16_sr": {
+          "kernel_name": "sleek_adamw_bf16_sr_bfloat16_hw0",
+          "cubin_bytes": 11554,
+          "regs": 28,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "tick_u32_clip": {
+          "kernel_name": "sleek_opt_tick_clip",
+          "cubin_bytes": 11078,
+          "regs": 16,
+          "stack_bytes": 0
+        }
+      }
+    },
+    "sm_103f": {
+      "hw_cvt_rs_supported": false,
+      "kernels": {
+        "zipsr": {
+          "kernel_name": "sleek_zipsr_zipsr_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 36998,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "ze_eden": {
+          "kernel_name": "sleek_zipsr_ze_eden_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 37620,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "naive_rtn": {
+          "kernel_name": "sleek_zipsr_naive_rtn_bfloat16_bfloat16_srw1_srm0_hw0",
+          "cubin_bytes": 28498,
+          "regs": 57,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "adamw_bf16_sr": {
+          "kernel_name": "sleek_adamw_bf16_sr_bfloat16_hw0",
+          "cubin_bytes": 11554,
+          "regs": 28,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": false
+        },
+        "tick_u32_clip": {
+          "kernel_name": "sleek_opt_tick_clip",
+          "cubin_bytes": 11078,
+          "regs": 16,
+          "stack_bytes": 0
+        }
+      }
+    },
+    "sm_100a": {
+      "hw_cvt_rs_supported": true,
+      "kernels": {
+        "zipsr": {
+          "kernel_name": "sleek_zipsr_zipsr_bfloat16_bfloat16_srw1_srm0_hw1",
+          "cubin_bytes": 37062,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "ze_eden": {
+          "kernel_name": "sleek_zipsr_ze_eden_bfloat16_bfloat16_srw1_srm0_hw1",
+          "cubin_bytes": 37424,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "naive_rtn": {
+          "kernel_name": "sleek_zipsr_naive_rtn_bfloat16_bfloat16_srw1_srm0_hw1",
+          "cubin_bytes": 28430,
+          "regs": 57,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "adamw_bf16_sr": {
+          "kernel_name": "sleek_adamw_bf16_sr_bfloat16_hw1",
+          "cubin_bytes": 11570,
+          "regs": 28,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "tick_u32_clip": {
+          "kernel_name": "sleek_opt_tick_clip",
+          "cubin_bytes": 11078,
+          "regs": 16,
+          "stack_bytes": 0
+        }
+      }
+    },
+    "sm_103a": {
+      "hw_cvt_rs_supported": true,
+      "kernels": {
+        "zipsr": {
+          "kernel_name": "sleek_zipsr_zipsr_bfloat16_bfloat16_srw1_srm0_hw1",
+          "cubin_bytes": 37062,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "ze_eden": {
+          "kernel_name": "sleek_zipsr_ze_eden_bfloat16_bfloat16_srw1_srm0_hw1",
+          "cubin_bytes": 37424,
+          "regs": 40,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "naive_rtn": {
+          "kernel_name": "sleek_zipsr_naive_rtn_bfloat16_bfloat16_srw1_srm0_hw1",
+          "cubin_bytes": 28302,
+          "regs": 57,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "adamw_bf16_sr": {
+          "kernel_name": "sleek_adamw_bf16_sr_bfloat16_hw1",
+          "cubin_bytes": 11570,
+          "regs": 28,
+          "stack_bytes": 0,
+          "has_hw_cvt_rs": true
+        },
+        "tick_u32_clip": {
+          "kernel_name": "sleek_opt_tick_clip",
+          "cubin_bytes": 11078,
+          "regs": 16,
+          "stack_bytes": 0
+        }
+      }
+    }
+  },
+  "preconditioner_near_zero": {
+    "eps": 1e-08,
+    "v_lo": 0.0,
+    "v_hi": 0.0001,
+    "n_mc": 100000,
+    "rows": [
+      {
+        "v": 1e-05,
+        "psi_exact": 316.23,
+        "state_sr_p_zero": 0.9,
+        "state_sr_e_psi": 90000010.0,
+        "state_sr_blowup_x": 284605.9,
+        "zipsr_p_zero": 2.162e-06,
+        "zipsr_mc_e_psi": 100.0,
+        "zipsr_rel_err_pct": 68.3772
+      },
+      {
+        "v": 2.5e-05,
+        "psi_exact": 200.0,
+        "state_sr_p_zero": 0.75,
+        "state_sr_e_psi": 75000025.0,
+        "state_sr_blowup_x": 375000.9,
+        "zipsr_p_zero": 1e-06,
+        "zipsr_mc_e_psi": 1100.0,
+        "zipsr_rel_err_pct": 450.0005
+      },
+      {
+        "v": 5e-05,
+        "psi_exact": 141.42,
+        "state_sr_p_zero": 0.5,
+        "state_sr_e_psi": 50000050.0,
+        "state_sr_blowup_x": 353554.2,
+        "zipsr_p_zero": 4.142e-07,
+        "zipsr_mc_e_psi": 100.0,
+        "zipsr_rel_err_pct": 29.2893
+      },
+      {
+        "v": 8e-05,
+        "psi_exact": 111.8,
+        "state_sr_p_zero": 0.2,
+        "state_sr_e_psi": 20000080.0,
+        "state_sr_blowup_x": 178886.4,
+        "zipsr_p_zero": 1.18e-07,
+        "zipsr_mc_e_psi": 100.0,
+        "zipsr_rel_err_pct": 10.5573
+      }
+    ]
+  },
+  "vram_budget_16gb": {
+    "target_vram_gib": 16.0,
+    "usable_vram_gib": 15.2,
+    "traced_plan_memory_verification": {
+      "fp32_materialized_logits": {
+        "optimizer_state_mib": 483.01,
+        "slab_peak_mib": 218.0,
+        "total_accounted_mib": 944.52
+      },
+      "zipsr_fused_lce": {
+        "optimizer_state_mib": 42.77,
+        "slab_peak_mib": 46.0,
+        "total_accounted_mib": 332.28
+      },
+      "total_reduction_x": 2.84
+    },
+    "models": [
+      {
+        "name": "125M",
+        "params_m": 123.6,
+        "config": {
+          "name": "125M",
+          "layers": 12,
+          "d": 768,
+          "h": 12,
+          "hkv": 12,
+          "dff": 2048,
+          "v": 50257,
+          "tied": true,
+          "b": 4,
+          "t": 1024
+        },
+        "fp32_master_materialized": {
+          "params_gib": 0.23,
+          "grads_gib": 0.23,
+          "optimizer_gib": 1.381,
+          "activations_gib": 0.984,
+          "logits_gib": 1.534,
+          "total_gib": 4.359,
+          "fits_16gb": true
+        },
+        "adamw_sr_lce_ckpt": {
+          "params_gib": 0.23,
+          "grads_gib": 0.23,
+          "optimizer_gib": 0.921,
+          "activations_gib": 0.234,
+          "logits_gib": 0.096,
+          "total_gib": 1.711,
+          "fits_16gb": true
+        },
+        "zipsr_lce_ckpt": {
+          "params_gib": 0.23,
+          "grads_gib": 0.23,
+          "optimizer_gib": 0.122,
+          "activations_gib": 0.234,
+          "logits_gib": 0.096,
+          "total_gib": 0.913,
+          "fits_16gb": true
+        }
+      },
+      {
+        "name": "350M",
+        "params_m": 359.8,
+        "config": {
+          "name": "350M",
+          "layers": 24,
+          "d": 1024,
+          "h": 16,
+          "hkv": 16,
+          "dff": 2816,
+          "v": 50257,
+          "tied": true,
+          "b": 2,
+          "t": 1024
+        },
+        "fp32_master_materialized": {
+          "params_gib": 0.67,
+          "grads_gib": 0.67,
+          "optimizer_gib": 4.021,
+          "activations_gib": 1.336,
+          "logits_gib": 0.767,
+          "total_gib": 7.464,
+          "fits_16gb": true
+        },
+        "adamw_sr_lce_ckpt": {
+          "params_gib": 0.67,
+          "grads_gib": 0.67,
+          "optimizer_gib": 2.681,
+          "activations_gib": 0.205,
+          "logits_gib": 0.096,
+          "total_gib": 4.322,
+          "fits_16gb": true
+        },
+        "zipsr_lce_ckpt": {
+          "params_gib": 0.67,
+          "grads_gib": 0.67,
+          "optimizer_gib": 0.356,
+          "activations_gib": 0.205,
+          "logits_gib": 0.096,
+          "total_gib": 1.997,
+          "fits_16gb": true
+        }
+      },
+      {
+        "name": "1.2B",
+        "params_m": 1235.8,
+        "config": {
+          "name": "1.2B",
+          "layers": 16,
+          "d": 2048,
+          "h": 32,
+          "hkv": 8,
+          "dff": 8192,
+          "v": 128256,
+          "tied": true,
+          "b": 2,
+          "t": 1024
+        },
+        "fp32_master_materialized": {
+          "params_gib": 2.302,
+          "grads_gib": 2.302,
+          "optimizer_gib": 13.811,
+          "activations_gib": 2.062,
+          "logits_gib": 1.957,
+          "total_gib": 22.435,
+          "fits_16gb": false
+        },
+        "adamw_sr_lce_ckpt": {
+          "params_gib": 2.302,
+          "grads_gib": 2.302,
+          "optimizer_gib": 9.208,
+          "activations_gib": 0.383,
+          "logits_gib": 0.245,
+          "total_gib": 14.439,
+          "fits_16gb": true
+        },
+        "zipsr_lce_ckpt": {
+          "params_gib": 2.302,
+          "grads_gib": 2.302,
+          "optimizer_gib": 1.223,
+          "activations_gib": 0.383,
+          "logits_gib": 0.245,
+          "total_gib": 6.454,
+          "fits_16gb": true
+        }
+      }
+    ]
+  },
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "sm": "sm_120",
+    "vram_gib": 15.53,
+    "driver": "13.5"
+  },
+  "sub_ulp_stagnation": {
+    "n": 16384,
+    "steps": 400,
+    "lr": 0.00025,
+    "bf16_ulp_at_1": 0.0078125,
+    "ulp_over_lr_ratio": 31.25,
+    "expected_final": 0.9,
+    "bf16_rtn_final_mean": 1.0,
+    "adamw_bf16_sr_final_mean": 0.899712,
+    "zipsr_update_sr_final_mean": 0.899712,
+    "sample_steps": [
+      0,
+      20,
+      40,
+      60,
+      80,
+      100,
+      120,
+      140,
+      160,
+      180,
+      200,
+      220,
+      240,
+      260,
+      280,
+      300,
+      320,
+      340,
+      360,
+      380,
+      400
+    ],
+    "trajectories": {
+      "expected": [
+        1.0,
+        0.995,
+        0.99,
+        0.985,
+        0.98,
+        0.975,
+        0.97,
+        0.965,
+        0.96,
+        0.955,
+        0.95,
+        0.945,
+        0.94,
+        0.935,
+        0.93,
+        0.925,
+        0.92,
+        0.915,
+        0.91,
+        0.905,
+        0.9
+      ],
+      "bf16_rtn": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "adamw_bf16_sr": [
+        1.0,
+        0.99497,
+        0.98993,
+        0.984907,
+        0.979912,
+        0.974875,
+        0.969866,
+        0.964881,
+        0.959886,
+        0.954828,
+        0.949855,
+        0.944864,
+        0.93983,
+        0.934819,
+        0.929811,
+        0.924798,
+        0.919773,
+        0.91477,
+        0.90977,
+        0.904751,
+        0.899712
+      ],
+      "zipsr_update_sr": [
+        1.0,
+        0.99497,
+        0.98993,
+        0.984907,
+        0.979912,
+        0.974875,
+        0.969866,
+        0.964881,
+        0.959886,
+        0.954828,
+        0.949855,
+        0.944864,
+        0.93983,
+        0.934819,
+        0.929811,
+        0.924798,
+        0.919773,
+        0.91477,
+        0.90977,
+        0.904751,
+        0.899712
+      ]
+    }
+  },
+  "transformer_convergence_6way": {
+    "model": {
+      "layers": 4,
+      "d_model": 256,
+      "d_ff": 512,
+      "heads": 4,
+      "head_dim": 64,
+      "vocab": 512,
+      "seq_len": 64,
+      "batch_size": 16,
+      "total_params": 2885888
+    },
+    "hyperparams": {
+      "steps": 500,
+      "lr": 0.0004,
+      "min_lr": 4e-05,
+      "warmup_steps": 25,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "eps": 1e-08,
+      "weight_decay": 0.01,
+      "max_grad_norm": 1.0,
+      "num_batches": 64
+    },
+    "runs": {
+      "adamw_fp32_master": {
+        "label": "AdamW (FP32 master, 12 B/p)",
+        "optimizer_state_bytes": 34633344,
+        "bytes_per_param": 12.0009,
+        "initial_loss": 6.85579,
+        "final_loss": 0.59012,
+        "final_epoch_mean_loss": 0.63734,
+        "median_step_ms": 2.096,
+        "graph_nodes": 454,
+        "trajectory": [
+          {
+            "step": 1,
+            "loss": 6.85579
+          },
+          {
+            "step": 10,
+            "loss": 4.22381
+          },
+          {
+            "step": 20,
+            "loss": 2.63051
+          },
+          {
+            "step": 30,
+            "loss": 2.00283
+          },
+          {
+            "step": 40,
+            "loss": 1.65272
+          },
+          {
+            "step": 50,
+            "loss": 1.4926
+          },
+          {
+            "step": 60,
+            "loss": 1.60754
+          },
+          {
+            "step": 70,
+            "loss": 1.45546
+          },
+          {
+            "step": 80,
+            "loss": 1.21996
+          },
+          {
+            "step": 90,
+            "loss": 1.29468
+          },
+          {
+            "step": 100,
+            "loss": 1.1845
+          },
+          {
+            "step": 110,
+            "loss": 1.22235
+          },
+          {
+            "step": 120,
+            "loss": 1.15576
+          },
+          {
+            "step": 130,
+            "loss": 1.10782
+          },
+          {
+            "step": 140,
+            "loss": 1.05369
+          },
+          {
+            "step": 150,
+            "loss": 1.06036
+          },
+          {
+            "step": 160,
+            "loss": 1.07281
+          },
+          {
+            "step": 170,
+            "loss": 1.04214
+          },
+          {
+            "step": 180,
+            "loss": 0.98731
+          },
+          {
+            "step": 190,
+            "loss": 0.98183
+          },
+          {
+            "step": 200,
+            "loss": 0.97417
+          },
+          {
+            "step": 210,
+            "loss": 0.9523
+          },
+          {
+            "step": 220,
+            "loss": 0.98835
+          },
+          {
+            "step": 230,
+            "loss": 0.94173
+          },
+          {
+            "step": 240,
+            "loss": 0.93221
+          },
+          {
+            "step": 250,
+            "loss": 0.88736
+          },
+          {
+            "step": 260,
+            "loss": 0.89075
+          },
+          {
+            "step": 270,
+            "loss": 0.86566
+          },
+          {
+            "step": 280,
+            "loss": 0.89043
+          },
+          {
+            "step": 290,
+            "loss": 0.83193
+          },
+          {
+            "step": 300,
+            "loss": 0.79428
+          },
+          {
+            "step": 310,
+            "loss": 0.77171
+          },
+          {
+            "step": 320,
+            "loss": 0.79614
+          },
+          {
+            "step": 330,
+            "loss": 0.80031
+          },
+          {
+            "step": 340,
+            "loss": 0.77233
+          },
+          {
+            "step": 350,
+            "loss": 0.76101
+          },
+          {
+            "step": 360,
+            "loss": 0.78316
+          },
+          {
+            "step": 370,
+            "loss": 0.70869
+          },
+          {
+            "step": 380,
+            "loss": 0.76246
+          },
+          {
+            "step": 390,
+            "loss": 0.7287
+          },
+          {
+            "step": 400,
+            "loss": 0.68297
+          },
+          {
+            "step": 410,
+            "loss": 0.69261
+          },
+          {
+            "step": 420,
+            "loss": 0.66559
+          },
+          {
+            "step": 430,
+            "loss": 0.66174
+          },
+          {
+            "step": 440,
+            "loss": 0.72943
+          },
+          {
+            "step": 450,
+            "loss": 0.68353
+          },
+          {
+            "step": 460,
+            "loss": 0.67389
+          },
+          {
+            "step": 470,
+            "loss": 0.56058
+          },
+          {
+            "step": 480,
+            "loss": 0.61554
+          },
+          {
+            "step": 490,
+            "loss": 0.59062
+          },
+          {
+            "step": 500,
+            "loss": 0.59012
+          }
+        ],
+        "gap_vs_fp32_master": 0.0,
+        "compression_vs_fp32_x": 1.0
+      },
+      "adamw_bf16_rtn": {
+        "label": "AdamW BF16-RTN (8 B/p, no SR)",
+        "optimizer_state_bytes": 23089792,
+        "bytes_per_param": 8.0009,
+        "initial_loss": 6.85579,
+        "final_loss": 0.69641,
+        "final_epoch_mean_loss": 0.74689,
+        "median_step_ms": 2.084,
+        "graph_nodes": 454,
+        "trajectory": [
+          {
+            "step": 1,
+            "loss": 6.85579
+          },
+          {
+            "step": 10,
+            "loss": 4.54354
+          },
+          {
+            "step": 20,
+            "loss": 2.88153
+          },
+          {
+            "step": 30,
+            "loss": 2.08007
+          },
+          {
+            "step": 40,
+            "loss": 1.69879
+          },
+          {
+            "step": 50,
+            "loss": 1.52008
+          },
+          {
+            "step": 60,
+            "loss": 1.63999
+          },
+          {
+            "step": 70,
+            "loss": 1.45913
+          },
+          {
+            "step": 80,
+            "loss": 1.23598
+          },
+          {
+            "step": 90,
+            "loss": 1.3207
+          },
+          {
+            "step": 100,
+            "loss": 1.20564
+          },
+          {
+            "step": 110,
+            "loss": 1.26881
+          },
+          {
+            "step": 120,
+            "loss": 1.1755
+          },
+          {
+            "step": 130,
+            "loss": 1.12061
+          },
+          {
+            "step": 140,
+            "loss": 1.08034
+          },
+          {
+            "step": 150,
+            "loss": 1.08423
+          },
+          {
+            "step": 160,
+            "loss": 1.09669
+          },
+          {
+            "step": 170,
+            "loss": 1.06595
+          },
+          {
+            "step": 180,
+            "loss": 1.00823
+          },
+          {
+            "step": 190,
+            "loss": 0.99423
+          },
+          {
+            "step": 200,
+            "loss": 0.99799
+          },
+          {
+            "step": 210,
+            "loss": 0.98769
+          },
+          {
+            "step": 220,
+            "loss": 1.01361
+          },
+          {
+            "step": 230,
+            "loss": 0.95812
+          },
+          {
+            "step": 240,
+            "loss": 0.9676
+          },
+          {
+            "step": 250,
+            "loss": 0.90214
+          },
+          {
+            "step": 260,
+            "loss": 0.92649
+          },
+          {
+            "step": 270,
+            "loss": 0.89159
+          },
+          {
+            "step": 280,
+            "loss": 0.9015
+          },
+          {
+            "step": 290,
+            "loss": 0.87234
+          },
+          {
+            "step": 300,
+            "loss": 0.82671
+          },
+          {
+            "step": 310,
+            "loss": 0.81236
+          },
+          {
+            "step": 320,
+            "loss": 0.84017
+          },
+          {
+            "step": 330,
+            "loss": 0.84306
+          },
+          {
+            "step": 340,
+            "loss": 0.82197
+          },
+          {
+            "step": 350,
+            "loss": 0.8043
+          },
+          {
+            "step": 360,
+            "loss": 0.82734
+          },
+          {
+            "step": 370,
+            "loss": 0.76038
+          },
+          {
+            "step": 380,
+            "loss": 0.83572
+          },
+          {
+            "step": 390,
+            "loss": 0.80625
+          },
+          {
+            "step": 400,
+            "loss": 0.74789
+          },
+          {
+            "step": 410,
+            "loss": 0.77805
+          },
+          {
+            "step": 420,
+            "loss": 0.75569
+          },
+          {
+            "step": 430,
+            "loss": 0.73173
+          },
+          {
+            "step": 440,
+            "loss": 0.81019
+          },
+          {
+            "step": 450,
+            "loss": 0.77671
+          },
+          {
+            "step": 460,
+            "loss": 0.75039
+          },
+          {
+            "step": 470,
+            "loss": 0.69056
+          },
+          {
+            "step": 480,
+            "loss": 0.7391
+          },
+          {
+            "step": 490,
+            "loss": 0.72036
+          },
+          {
+            "step": 500,
+            "loss": 0.69641
+          }
+        ],
+        "gap_vs_fp32_master": 0.10955,
+        "compression_vs_fp32_x": 1.5
+      },
+      "adamw_bf16_sr": {
+        "label": "AdamW BF16-SR (8 B/p, masterless SR)",
+        "optimizer_state_bytes": 23089796,
+        "bytes_per_param": 8.0009,
+        "initial_loss": 6.85579,
+        "final_loss": 0.58855,
+        "final_epoch_mean_loss": 0.63671,
+        "median_step_ms": 2.085,
+        "graph_nodes": 454,
+        "trajectory": [
+          {
+            "step": 1,
+            "loss": 6.85579
+          },
+          {
+            "step": 10,
+            "loss": 4.19858
+          },
+          {
+            "step": 20,
+            "loss": 2.62348
+          },
+          {
+            "step": 30,
+            "loss": 2.00118
+          },
+          {
+            "step": 40,
+            "loss": 1.65368
+          },
+          {
+            "step": 50,
+            "loss": 1.49342
+          },
+          {
+            "step": 60,
+            "loss": 1.60833
+          },
+          {
+            "step": 70,
+            "loss": 1.45389
+          },
+          {
+            "step": 80,
+            "loss": 1.21651
+          },
+          {
+            "step": 90,
+            "loss": 1.29368
+          },
+          {
+            "step": 100,
+            "loss": 1.18559
+          },
+          {
+            "step": 110,
+            "loss": 1.22114
+          },
+          {
+            "step": 120,
+            "loss": 1.15556
+          },
+          {
+            "step": 130,
+            "loss": 1.10698
+          },
+          {
+            "step": 140,
+            "loss": 1.05242
+          },
+          {
+            "step": 150,
+            "loss": 1.06135
+          },
+          {
+            "step": 160,
+            "loss": 1.06942
+          },
+          {
+            "step": 170,
+            "loss": 1.04143
+          },
+          {
+            "step": 180,
+            "loss": 0.98499
+          },
+          {
+            "step": 190,
+            "loss": 0.98217
+          },
+          {
+            "step": 200,
+            "loss": 0.96984
+          },
+          {
+            "step": 210,
+            "loss": 0.95359
+          },
+          {
+            "step": 220,
+            "loss": 0.98713
+          },
+          {
+            "step": 230,
+            "loss": 0.94265
+          },
+          {
+            "step": 240,
+            "loss": 0.93031
+          },
+          {
+            "step": 250,
+            "loss": 0.88856
+          },
+          {
+            "step": 260,
+            "loss": 0.88847
+          },
+          {
+            "step": 270,
+            "loss": 0.86586
+          },
+          {
+            "step": 280,
+            "loss": 0.89231
+          },
+          {
+            "step": 290,
+            "loss": 0.83493
+          },
+          {
+            "step": 300,
+            "loss": 0.79461
+          },
+          {
+            "step": 310,
+            "loss": 0.77289
+          },
+          {
+            "step": 320,
+            "loss": 0.79621
+          },
+          {
+            "step": 330,
+            "loss": 0.80382
+          },
+          {
+            "step": 340,
+            "loss": 0.77347
+          },
+          {
+            "step": 350,
+            "loss": 0.76188
+          },
+          {
+            "step": 360,
+            "loss": 0.78264
+          },
+          {
+            "step": 370,
+            "loss": 0.71475
+          },
+          {
+            "step": 380,
+            "loss": 0.76307
+          },
+          {
+            "step": 390,
+            "loss": 0.72611
+          },
+          {
+            "step": 400,
+            "loss": 0.68239
+          },
+          {
+            "step": 410,
+            "loss": 0.68972
+          },
+          {
+            "step": 420,
+            "loss": 0.66609
+          },
+          {
+            "step": 430,
+            "loss": 0.65934
+          },
+          {
+            "step": 440,
+            "loss": 0.72545
+          },
+          {
+            "step": 450,
+            "loss": 0.68498
+          },
+          {
+            "step": 460,
+            "loss": 0.67166
+          },
+          {
+            "step": 470,
+            "loss": 0.56561
+          },
+          {
+            "step": 480,
+            "loss": 0.61648
+          },
+          {
+            "step": 490,
+            "loss": 0.58841
+          },
+          {
+            "step": 500,
+            "loss": 0.58855
+          }
+        ],
+        "gap_vs_fp32_master": -0.00063,
+        "compression_vs_fp32_x": 1.5
+      },
+      "zipsr_naive_rtn": {
+        "label": "4-bit Naive State-RTN (1.0625 B/p)",
+        "optimizer_state_bytes": 3069956,
+        "bytes_per_param": 1.0638,
+        "initial_loss": 6.85579,
+        "final_loss": 0.59522,
+        "final_epoch_mean_loss": 0.64173,
+        "median_step_ms": 2.071,
+        "graph_nodes": 454,
+        "trajectory": [
+          {
+            "step": 1,
+            "loss": 6.85579
+          },
+          {
+            "step": 10,
+            "loss": 4.19276
+          },
+          {
+            "step": 20,
+            "loss": 2.61549
+          },
+          {
+            "step": 30,
+            "loss": 2.00036
+          },
+          {
+            "step": 40,
+            "loss": 1.64506
+          },
+          {
+            "step": 50,
+            "loss": 1.49308
+          },
+          {
+            "step": 60,
+            "loss": 1.61208
+          },
+          {
+            "step": 70,
+            "loss": 1.46062
+          },
+          {
+            "step": 80,
+            "loss": 1.21981
+          },
+          {
+            "step": 90,
+            "loss": 1.29405
+          },
+          {
+            "step": 100,
+            "loss": 1.18233
+          },
+          {
+            "step": 110,
+            "loss": 1.21873
+          },
+          {
+            "step": 120,
+            "loss": 1.15633
+          },
+          {
+            "step": 130,
+            "loss": 1.10851
+          },
+          {
+            "step": 140,
+            "loss": 1.05168
+          },
+          {
+            "step": 150,
+            "loss": 1.06428
+          },
+          {
+            "step": 160,
+            "loss": 1.06034
+          },
+          {
+            "step": 170,
+            "loss": 1.04151
+          },
+          {
+            "step": 180,
+            "loss": 0.98398
+          },
+          {
+            "step": 190,
+            "loss": 0.98072
+          },
+          {
+            "step": 200,
+            "loss": 0.96941
+          },
+          {
+            "step": 210,
+            "loss": 0.95527
+          },
+          {
+            "step": 220,
+            "loss": 0.9874
+          },
+          {
+            "step": 230,
+            "loss": 0.9389
+          },
+          {
+            "step": 240,
+            "loss": 0.93487
+          },
+          {
+            "step": 250,
+            "loss": 0.88348
+          },
+          {
+            "step": 260,
+            "loss": 0.88565
+          },
+          {
+            "step": 270,
+            "loss": 0.87374
+          },
+          {
+            "step": 280,
+            "loss": 0.8951
+          },
+          {
+            "step": 290,
+            "loss": 0.8408
+          },
+          {
+            "step": 300,
+            "loss": 0.79769
+          },
+          {
+            "step": 310,
+            "loss": 0.76748
+          },
+          {
+            "step": 320,
+            "loss": 0.79429
+          },
+          {
+            "step": 330,
+            "loss": 0.80014
+          },
+          {
+            "step": 340,
+            "loss": 0.77827
+          },
+          {
+            "step": 350,
+            "loss": 0.77252
+          },
+          {
+            "step": 360,
+            "loss": 0.78907
+          },
+          {
+            "step": 370,
+            "loss": 0.72505
+          },
+          {
+            "step": 380,
+            "loss": 0.77335
+          },
+          {
+            "step": 390,
+            "loss": 0.72366
+          },
+          {
+            "step": 400,
+            "loss": 0.68492
+          },
+          {
+            "step": 410,
+            "loss": 0.69733
+          },
+          {
+            "step": 420,
+            "loss": 0.6718
+          },
+          {
+            "step": 430,
+            "loss": 0.67241
+          },
+          {
+            "step": 440,
+            "loss": 0.73054
+          },
+          {
+            "step": 450,
+            "loss": 0.68585
+          },
+          {
+            "step": 460,
+            "loss": 0.6711
+          },
+          {
+            "step": 470,
+            "loss": 0.5674
+          },
+          {
+            "step": 480,
+            "loss": 0.60948
+          },
+          {
+            "step": 490,
+            "loss": 0.5945
+          },
+          {
+            "step": 500,
+            "loss": 0.59522
+          }
+        ],
+        "gap_vs_fp32_master": 0.00439,
+        "compression_vs_fp32_x": 11.28
+      },
+      "zipsr_update_sr": {
+        "label": "ZipSR-AdamW Update-SR (1.0625 B/p)",
+        "optimizer_state_bytes": 3069956,
+        "bytes_per_param": 1.0638,
+        "initial_loss": 6.85579,
+        "final_loss": 0.62127,
+        "final_epoch_mean_loss": 0.66059,
+        "median_step_ms": 2.113,
+        "graph_nodes": 454,
+        "trajectory": [
+          {
+            "step": 1,
+            "loss": 6.85579
+          },
+          {
+            "step": 10,
+            "loss": 4.22968
+          },
+          {
+            "step": 20,
+            "loss": 2.69225
+          },
+          {
+            "step": 30,
+            "loss": 2.04635
+          },
+          {
+            "step": 40,
+            "loss": 1.68546
+          },
+          {
+            "step": 50,
+            "loss": 1.51144
+          },
+          {
+            "step": 60,
+            "loss": 1.62992
+          },
+          {
+            "step": 70,
+            "loss": 1.46456
+          },
+          {
+            "step": 80,
+            "loss": 1.22954
+          },
+          {
+            "step": 90,
+            "loss": 1.30687
+          },
+          {
+            "step": 100,
+            "loss": 1.19527
+          },
+          {
+            "step": 110,
+            "loss": 1.24544
+          },
+          {
+            "step": 120,
+            "loss": 1.1626
+          },
+          {
+            "step": 130,
+            "loss": 1.11629
+          },
+          {
+            "step": 140,
+            "loss": 1.06298
+          },
+          {
+            "step": 150,
+            "loss": 1.07729
+          },
+          {
+            "step": 160,
+            "loss": 1.07078
+          },
+          {
+            "step": 170,
+            "loss": 1.05221
+          },
+          {
+            "step": 180,
+            "loss": 0.99508
+          },
+          {
+            "step": 190,
+            "loss": 0.98503
+          },
+          {
+            "step": 200,
+            "loss": 0.975
+          },
+          {
+            "step": 210,
+            "loss": 0.95888
+          },
+          {
+            "step": 220,
+            "loss": 0.99102
+          },
+          {
+            "step": 230,
+            "loss": 0.94267
+          },
+          {
+            "step": 240,
+            "loss": 0.9447
+          },
+          {
+            "step": 250,
+            "loss": 0.8893
+          },
+          {
+            "step": 260,
+            "loss": 0.8998
+          },
+          {
+            "step": 270,
+            "loss": 0.87148
+          },
+          {
+            "step": 280,
+            "loss": 0.90096
+          },
+          {
+            "step": 290,
+            "loss": 0.84683
+          },
+          {
+            "step": 300,
+            "loss": 0.80926
+          },
+          {
+            "step": 310,
+            "loss": 0.77743
+          },
+          {
+            "step": 320,
+            "loss": 0.81057
+          },
+          {
+            "step": 330,
+            "loss": 0.80948
+          },
+          {
+            "step": 340,
+            "loss": 0.78713
+          },
+          {
+            "step": 350,
+            "loss": 0.77788
+          },
+          {
+            "step": 360,
+            "loss": 0.79987
+          },
+          {
+            "step": 370,
+            "loss": 0.7294
+          },
+          {
+            "step": 380,
+            "loss": 0.78122
+          },
+          {
+            "step": 390,
+            "loss": 0.7323
+          },
+          {
+            "step": 400,
+            "loss": 0.69613
+          },
+          {
+            "step": 410,
+            "loss": 0.71673
+          },
+          {
+            "step": 420,
+            "loss": 0.6947
+          },
+          {
+            "step": 430,
+            "loss": 0.68383
+          },
+          {
+            "step": 440,
+            "loss": 0.75069
+          },
+          {
+            "step": 450,
+            "loss": 0.71685
+          },
+          {
+            "step": 460,
+            "loss": 0.69216
+          },
+          {
+            "step": 470,
+            "loss": 0.59011
+          },
+          {
+            "step": 480,
+            "loss": 0.63118
+          },
+          {
+            "step": 490,
+            "loss": 0.60798
+          },
+          {
+            "step": 500,
+            "loss": 0.62127
+          }
+        ],
+        "gap_vs_fp32_master": 0.02325,
+        "compression_vs_fp32_x": 11.28
+      },
+      "zipsr_ze_eden": {
+        "label": "ZipSR-AdamW ZE-EDEN (1.0625 B/p)",
+        "optimizer_state_bytes": 3069956,
+        "bytes_per_param": 1.0638,
+        "initial_loss": 6.85579,
+        "final_loss": 0.5952,
+        "final_epoch_mean_loss": 0.6445,
+        "median_step_ms": 2.109,
+        "graph_nodes": 454,
+        "trajectory": [
+          {
+            "step": 1,
+            "loss": 6.85579
+          },
+          {
+            "step": 10,
+            "loss": 4.20502
+          },
+          {
+            "step": 20,
+            "loss": 2.64961
+          },
+          {
+            "step": 30,
+            "loss": 2.02264
+          },
+          {
+            "step": 40,
+            "loss": 1.66536
+          },
+          {
+            "step": 50,
+            "loss": 1.50186
+          },
+          {
+            "step": 60,
+            "loss": 1.62043
+          },
+          {
+            "step": 70,
+            "loss": 1.46461
+          },
+          {
+            "step": 80,
+            "loss": 1.22582
+          },
+          {
+            "step": 90,
+            "loss": 1.30225
+          },
+          {
+            "step": 100,
+            "loss": 1.19194
+          },
+          {
+            "step": 110,
+            "loss": 1.23231
+          },
+          {
+            "step": 120,
+            "loss": 1.15557
+          },
+          {
+            "step": 130,
+            "loss": 1.11218
+          },
+          {
+            "step": 140,
+            "loss": 1.05759
+          },
+          {
+            "step": 150,
+            "loss": 1.07146
+          },
+          {
+            "step": 160,
+            "loss": 1.0669
+          },
+          {
+            "step": 170,
+            "loss": 1.04896
+          },
+          {
+            "step": 180,
+            "loss": 0.98621
+          },
+          {
+            "step": 190,
+            "loss": 0.98532
+          },
+          {
+            "step": 200,
+            "loss": 0.97117
+          },
+          {
+            "step": 210,
+            "loss": 0.95391
+          },
+          {
+            "step": 220,
+            "loss": 0.9916
+          },
+          {
+            "step": 230,
+            "loss": 0.94007
+          },
+          {
+            "step": 240,
+            "loss": 0.93887
+          },
+          {
+            "step": 250,
+            "loss": 0.88595
+          },
+          {
+            "step": 260,
+            "loss": 0.89033
+          },
+          {
+            "step": 270,
+            "loss": 0.87694
+          },
+          {
+            "step": 280,
+            "loss": 0.89825
+          },
+          {
+            "step": 290,
+            "loss": 0.8443
+          },
+          {
+            "step": 300,
+            "loss": 0.80239
+          },
+          {
+            "step": 310,
+            "loss": 0.77004
+          },
+          {
+            "step": 320,
+            "loss": 0.80046
+          },
+          {
+            "step": 330,
+            "loss": 0.80467
+          },
+          {
+            "step": 340,
+            "loss": 0.77784
+          },
+          {
+            "step": 350,
+            "loss": 0.77219
+          },
+          {
+            "step": 360,
+            "loss": 0.79048
+          },
+          {
+            "step": 370,
+            "loss": 0.72073
+          },
+          {
+            "step": 380,
+            "loss": 0.77621
+          },
+          {
+            "step": 390,
+            "loss": 0.71924
+          },
+          {
+            "step": 400,
+            "loss": 0.68611
+          },
+          {
+            "step": 410,
+            "loss": 0.69633
+          },
+          {
+            "step": 420,
+            "loss": 0.68073
+          },
+          {
+            "step": 430,
+            "loss": 0.66832
+          },
+          {
+            "step": 440,
+            "loss": 0.73517
+          },
+          {
+            "step": 450,
+            "loss": 0.69409
+          },
+          {
+            "step": 460,
+            "loss": 0.67535
+          },
+          {
+            "step": 470,
+            "loss": 0.57293
+          },
+          {
+            "step": 480,
+            "loss": 0.61912
+          },
+          {
+            "step": 490,
+            "loss": 0.59825
+          },
+          {
+            "step": 500,
+            "loss": 0.5952
+          }
+        ],
+        "gap_vs_fp32_master": 0.00716,
+        "compression_vs_fp32_x": 11.28
+      }
+    }
+  },
+  "throughput_and_bandwidth": {
+    "16.78M": {
+      "shape": [
+        4096,
+        4096
+      ],
+      "params": 16777216,
+      "variants": {
+        "adamw_fp32_master": {
+          "median_us": 620.54,
+          "min_us": 618.5,
+          "p95_us": 622.59,
+          "state_bytes": 201327232,
+          "state_bytes_per_param": 12.0,
+          "traffic_bytes_per_param": 28.0,
+          "eff_bandwidth_gb_s": 757.0,
+          "billion_params_per_s": 27.04,
+          "speedup_vs_fp32_master": 1.0
+        },
+        "adamw_bf16_sr": {
+          "median_us": 481.28,
+          "min_us": 479.23,
+          "p95_us": 497.66,
+          "state_bytes": 134218372,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 766.9,
+          "billion_params_per_s": 34.86,
+          "speedup_vs_fp32_master": 1.29
+        },
+        "zipsr_update_sr": {
+          "median_us": 290.82,
+          "min_us": 288.77,
+          "p95_us": 290.82,
+          "state_bytes": 17826436,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 468.7,
+          "billion_params_per_s": 57.69,
+          "speedup_vs_fp32_master": 2.13
+        },
+        "zipsr_ze_eden": {
+          "median_us": 268.29,
+          "min_us": 266.24,
+          "p95_us": 268.32,
+          "state_bytes": 17826436,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 508.1,
+          "billion_params_per_s": 62.53,
+          "speedup_vs_fp32_master": 2.31
+        },
+        "torch_fused_adamw_fp32": {
+          "median_us": 628.74,
+          "min_us": 626.69,
+          "p95_us": 648.81,
+          "state_bytes": 134217732,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 28.0,
+          "eff_bandwidth_gb_s": 747.1,
+          "billion_params_per_s": 26.68,
+          "speedup_vs_fp32_master": 0.99
+        },
+        "torch_fused_adamw_bf16": {
+          "median_us": 323.58,
+          "min_us": 321.54,
+          "p95_us": 342.02,
+          "state_bytes": 67108868,
+          "state_bytes_per_param": 4.0,
+          "traffic_bytes_per_param": 14.0,
+          "eff_bandwidth_gb_s": 725.9,
+          "billion_params_per_s": 51.85,
+          "speedup_vs_fp32_master": 1.92
+        },
+        "sleek_torch_adamw_sr": {
+          "median_us": 485.38,
+          "min_us": 483.33,
+          "p95_us": 492.75,
+          "state_bytes": 134217876,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 760.4,
+          "billion_params_per_s": 34.57,
+          "speedup_vs_fp32_master": 1.28
+        },
+        "sleek_torch_zipsr": {
+          "median_us": 292.86,
+          "min_us": 292.83,
+          "p95_us": 294.51,
+          "state_bytes": 17825940,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 465.5,
+          "billion_params_per_s": 57.29,
+          "speedup_vs_fp32_master": 2.12
+        }
+      }
+    },
+    "67.11M": {
+      "shape": [
+        8192,
+        8192
+      ],
+      "params": 67108864,
+      "variants": {
+        "adamw_fp32_master": {
+          "median_us": 2481.15,
+          "min_us": 2475.01,
+          "p95_us": 2550.78,
+          "state_bytes": 805307008,
+          "state_bytes_per_param": 12.0,
+          "traffic_bytes_per_param": 28.0,
+          "eff_bandwidth_gb_s": 757.3,
+          "billion_params_per_s": 27.05,
+          "speedup_vs_fp32_master": 1.0
+        },
+        "adamw_bf16_sr": {
+          "median_us": 1918.98,
+          "min_us": 1914.24,
+          "p95_us": 1978.37,
+          "state_bytes": 536871556,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 769.4,
+          "billion_params_per_s": 34.97,
+          "speedup_vs_fp32_master": 1.29
+        },
+        "zipsr_update_sr": {
+          "median_us": 1132.54,
+          "min_us": 1128.45,
+          "p95_us": 1134.59,
+          "state_bytes": 71303812,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 481.4,
+          "billion_params_per_s": 59.26,
+          "speedup_vs_fp32_master": 2.19
+        },
+        "zipsr_ze_eden": {
+          "median_us": 1042.43,
+          "min_us": 1040.38,
+          "p95_us": 1044.48,
+          "state_bytes": 71303812,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 523.1,
+          "billion_params_per_s": 64.38,
+          "speedup_vs_fp32_master": 2.38
+        },
+        "torch_fused_adamw_fp32": {
+          "median_us": 2472.96,
+          "min_us": 2448.38,
+          "p95_us": 2548.74,
+          "state_bytes": 536870916,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 28.0,
+          "eff_bandwidth_gb_s": 759.8,
+          "billion_params_per_s": 27.14,
+          "speedup_vs_fp32_master": 1.0
+        },
+        "torch_fused_adamw_bf16": {
+          "median_us": 1257.47,
+          "min_us": 1253.34,
+          "p95_us": 1293.93,
+          "state_bytes": 268435460,
+          "state_bytes_per_param": 4.0,
+          "traffic_bytes_per_param": 14.0,
+          "eff_bandwidth_gb_s": 747.2,
+          "billion_params_per_s": 53.37,
+          "speedup_vs_fp32_master": 1.97
+        },
+        "sleek_torch_adamw_sr": {
+          "median_us": 1929.22,
+          "min_us": 1923.07,
+          "p95_us": 1982.05,
+          "state_bytes": 536871060,
+          "state_bytes_per_param": 8.0,
+          "traffic_bytes_per_param": 22.0,
+          "eff_bandwidth_gb_s": 765.3,
+          "billion_params_per_s": 34.79,
+          "speedup_vs_fp32_master": 1.29
+        },
+        "sleek_torch_zipsr": {
+          "median_us": 1138.69,
+          "min_us": 1136.64,
+          "p95_us": 1150.57,
+          "state_bytes": 71303316,
+          "state_bytes_per_param": 1.0625,
+          "traffic_bytes_per_param": 8.125,
+          "eff_bandwidth_gb_s": 478.8,
+          "billion_params_per_s": 58.94,
+          "speedup_vs_fp32_master": 2.18
+        }
+      }
+    }
+  }
+}
