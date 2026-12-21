@@ -9,8 +9,8 @@ Built strictly on Sleek's generic public primitives:
   - ``sleek.autograd.StaticArenaOptimizer``: static 16-byte-aligned scalar arena, fused GPU
     L2 gradient-norm clipping, pure-PTX ``tick_u32``, ``set_lr``, ``grad_norm``, ``locality_domain``,
     and ``CUDAGraph``-safe checkpointing.
-  - ``sleek.compile_ptx_to_cubin``, ``sleek.NativeKernel``, ``sleek.arena.{Arena, Layout}``,
-    and ``sleek._ptx_runtime.{resolve_target, resolve_stream, get_native_kernel}``.
+  - ``sleek.ptx``: ``compile_ptx_to_cubin``, ``NativeKernel``, ``resolve_target``, ``resolve_stream``,
+    ``get_native_kernel``; and ``sleek.arena.{Arena, Layout}``.
 
 Compresses AdamW optimizer state from ``12.0 B/param`` (FP32 master + m + v) down to
 ``~1.0625 B/param`` (``11.3x`` smaller) with:
@@ -36,9 +36,9 @@ import numpy as np
 import sleek
 import sleek.autograd as ag
 import sleek.quant as sq
-from sleek._dtype import bf16_u16_to_f32, f32_to_bf16_u16
-from sleek._ptx_runtime import get_native_kernel, resolve_stream, resolve_target
 from sleek.arena import Arena, Layout
+from sleek.ptx import get_native_kernel, resolve_stream, resolve_target
+from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
 
 if TYPE_CHECKING:
     TorchZipSRAdamW: Any

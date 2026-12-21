@@ -96,8 +96,8 @@ def build_bundle(
 
     from zipsr_adamw import compile_zipsr_cubin
 
-    import sleek._ptx_runtime as _ptx_rt
     import sleek.autograd as ag
+    import sleek.ptx as _ptx_rt
     from sleek.autograd._sr_ptx import compile_adamw_bf16_sr_cubin
 
     # Clear process-local lru_caches so every cubin is guaranteed to flush into SLEEK_PTX_CUBIN_CACHE!
@@ -216,7 +216,7 @@ def run_worker(bundle_dir: Path, *, local_mode: bool = False) -> dict[str, Any]:
     import sleek
     import sleek.autograd as ag
     from sleek import _hosted_launch, cuda
-    from sleek._dtype import bf16_u16_to_f32, f32_to_bf16_u16
+    from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
 
     rt_so = bundle_dir / "libcute_dsl_runtime.so"
     if rt_so.is_file() and not _hosted_launch._LIBS:

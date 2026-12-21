@@ -50,7 +50,7 @@ from zipsr_adamw import ZipSRAdamW, compile_zipsr_cubin
 
 import sleek
 import sleek.autograd as ag
-from sleek._dtype import bf16_u16_to_f32, f32_to_bf16_u16
+from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
 from sleek.autograd._sr_ptx import compile_adamw_bf16_sr_cubin
 
 BLACKWELL_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_103f", "sm_100a", "sm_103a")

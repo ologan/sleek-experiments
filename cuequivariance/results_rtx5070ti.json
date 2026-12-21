@@ -1,0 +1,28 @@
+{
+  "sleek_version": "0.1.4",
+  "cpu_preflight": {
+    "sm_120a": {
+      "nnz_triples": 137,
+      "max_regs": 40,
+      "max_stack_bytes": 0
+    },
+    "sm_100f": {
+      "nnz_triples": 137,
+      "max_regs": 32,
+      "max_stack_bytes": 0
+    },
+    "sm_103f": {
+      "nnz_triples": 137,
+      "max_regs": 32,
+      "max_stack_bytes": 0
+    }
+  },
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "timings_us": {
+    "spherical_harmonics_65536_l4_cudagraph": 34.82,
+    "channel_wise_tp_8192_c64_cudagraph": 116.74,
+    "triangle_multiplicative_update_1_128_128_64": 954.66,
+    "attention_pair_bias_1_m8_n256_h4": 1267.01,
+    "apb_bias_expansion_avoided_mib": 7.0
+  }
+}

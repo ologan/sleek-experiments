@@ -24,7 +24,7 @@ from zipsr_adamw import (
 import sleek
 import sleek.autograd as ag
 import sleek.quant as sq
-from sleek._dtype import bf16_u16_to_f32, f32_to_bf16_u16
+from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
 
 
 def _has_cuda() -> bool:
