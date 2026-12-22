@@ -36,13 +36,17 @@ SLEEK_DSL_BLOCK=torch pytest -q test_cuequivariance.py
 pytest -q test_cuequivariance.py
 ```
 
-## Measured Reference Numbers
+## Measured Reference Numbers (3-GPU Standalone Verification)
 
-- **Desktop Blackwell (RTX 5070 Ti 16 GB, `sm_120a`):** see [`results_rtx5070ti.json`](results_rtx5070ti.json) (freshly measured via `run.py --json-out results_rtx5070ti.json`).
-- **Datacenter Blackwell (NVIDIA B200, `sm_100f`, Round 87 verification):**
-  - `spherical_harmonics [65536, 3 -> 25]` (`l_max=4`): **`16.17 µs`**
-  - `ChannelWiseTensorProduct [8192, 64, 9 -> 9]`: **`30.81 µs`**
-  - `triangle_multiplicative_update [1, 128, 128, 64]`: **`367.1 µs`**
+All numbers below were measured on the standalone `sleek_equivariance` suite built strictly on public `sleek.ptx` + `sleek.compile` APIs (`0` private `sleek._*` imports, `0 B` spills):
+
+| Operation | RTX 5070 Ti (`sm_120a`) | NVIDIA B200 (`sm_100f`) | NVIDIA B300 (`sm_103f`) |
+|---|---:|---:|---:|
+| `spherical_harmonics [65536, 3 → 25]` (`l_max=4`, `CUDAGraph`) | `34.82 µs` | **`14.37 µs`** | **`14.34 µs`** |
+| `ChannelWiseTensorProduct [8192, 64, 9 → 9]` (`CUDAGraph`) | `116.74 µs` | **`40.99 µs`** | **`38.91 µs`** |
+| `triangle_multiplicative_update [1, 128, 128, 64]` (outgoing) | `954.66 µs` | **`415.74 µs`** | **`417.06 µs`** |
+
+- Full raw JSON receipts: [`results_rtx5070ti.json`](results_rtx5070ti.json), [`results_modal_b200.json`](results_modal_b200.json), [`results_modal_b300.json`](results_modal_b300.json).
 
 ## Licence
 

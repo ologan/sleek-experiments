@@ -1,0 +1,12 @@
+{
+  "sleek_version": "0.1.4",
+  "device": "NVIDIA B200",
+  "target": "sm_100f",
+  "timings_us": {
+    "spherical_harmonics_65536_l4_cudagraph": 14.37,
+    "channel_wise_tp_8192_c64_cudagraph": 40.99,
+    "triangle_multiplicative_update_1_128_128_64": 415.74
+  },
+  "modal_wall_s": 29.09,
+  "modal_est_usd": 0.0611
+}
