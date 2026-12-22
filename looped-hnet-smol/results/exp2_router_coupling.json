@@ -1,0 +1,2400 @@
+{
+  "experiment": "2",
+  "title": "RQ2 2-D Router Coupling & Double-Halting Dilemma (looped_hnet1_smol, r=4)",
+  "scale": "rtx_20m",
+  "device": "cuda",
+  "steps": 1500,
+  "arms": [
+    "fixed_r4",
+    "ouro_naive_m01",
+    "ouro_strong_m05",
+    "ouro_zero_reg",
+    "ouro_staged",
+    "fixed_prior",
+    "entropy_coupled"
+  ],
+  "runs": {
+    "exp2_fixed_r4": {
+      "run_id": "exp2_fixed_r4",
+      "experiment": "2",
+      "variant": "looped_hnet1_smol",
+      "budget": "iso_flop",
+      "scale": "rtx_20m",
+      "seed": 0,
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "params_total": 11253184,
+      "param_breakdown": {
+        "embedding": 65792,
+        "byte_stages": 3448512,
+        "prelude": 0,
+        "core": 7738880,
+        "coda": 0,
+        "exit_gate": 0,
+        "total": 11253184
+      },
+      "mflops_per_byte": 54.97173333333333,
+      "flops_per_byte_breakdown": {
+        "byte_stages": 22247424.0,
+        "core_linear": 30932992.0,
+        "core_attention": 1398101.3333333333,
+        "lm_head": 393216.0,
+        "exit_gate": 0.0,
+        "total": 54971733.333333336,
+        "mflops_per_byte": 54.97173333333333,
+        "bytes_per_main_unit": 6.0,
+        "expected_main_len": 170.66666666666666
+      },
+      "vram_mib": 1113.99,
+      "slab_peak_mib": 920.503,
+      "graph_nodes": 2768,
+      "train_steps": 1500,
+      "total_bytes_seen": 12284535,
+      "wall_time_s": 58.5416,
+      "total_run_wall_time_s": 111.2433,
+      "ms_per_step": 39.0277,
+      "bytes_per_sec": 209842.98,
+      "max_single_step_loss_jump": 0.931616,
+      "num_loss_spikes_gt_0p5": 20,
+      "nan_count": 0,
+      "config_summary": {
+        "loop_depth": 4,
+        "depth_mode": "fixed",
+        "injection_mode": "huginn",
+        "pos_mode": "chunk_index_3_1",
+        "num_prelude_layers": 0,
+        "num_core_layers": 4,
+        "num_coda_layers": 0,
+        "bptt_steps": null,
+        "detach_prelude": true,
+        "core_lr_scale": 1.0,
+        "mor_loss_weight": 0.01,
+        "m_cap_ratio": 1.5,
+        "seq_len": 1024,
+        "main_seq_len": 256,
+        "batch_size": 8,
+        "z_loss_coeff": 0.0,
+        "peak_lr": 0.001,
+        "min_lr": 0.0001
+      },
+      "learning_curve": [
+        {
+          "step": 0,
+          "bytes_seen": 0,
+          "flops_seen": 0.0,
+          "wall_s": 0.0,
+          "train_lm_bpb": null,
+          "val_bpb": 7.756946314137646,
+          "ratio_loss": 0.04724808081107981,
+          "mor_loss": 0.0,
+          "f_s0": 0.41460104549632354,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 1e-05
+        },
+        {
+          "step": 250,
+          "bytes_seen": 2047379,
+          "flops_seen": 112547972420266.67,
+          "wall_s": 9.796939377265517,
+          "train_lm_bpb": 3.6908718589897966,
+          "val_bpb": 2.9509686806980686,
+          "ratio_loss": 0.030394699643639958,
+          "mor_loss": 0.0,
+          "f_s0": 0.16532628676470587,
+          "overflow_rate": 0.022058823529411766,
+          "lr": 0.001
+        },
+        {
+          "step": 500,
+          "bytes_seen": 4094797,
+          "flops_seen": 225098088738133.34,
+          "wall_s": 19.626246079977136,
+          "train_lm_bpb": 2.5119727510920535,
+          "val_bpb": 2.6318455126434155,
+          "ratio_loss": 0.030207697411670405,
+          "mor_loss": 0.0,
+          "f_s0": 0.16557760799632354,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1000,
+          "bytes_seen": 8189658,
+          "flops_seen": 450199695667200.0,
+          "wall_s": 39.08726111223223,
+          "train_lm_bpb": 2.5579738106315832,
+          "val_bpb": 2.4312350787696095,
+          "ratio_loss": 0.02988940061015241,
+          "mor_loss": 0.0,
+          "f_s0": 0.15077119715073528,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1500,
+          "bytes_seen": 12284535,
+          "flops_seen": 675302182144000.0,
+          "wall_s": 58.541558943572454,
+          "train_lm_bpb": 2.143568886661482,
+          "val_bpb": 2.1477693674006693,
+          "ratio_loss": 0.029917233130511117,
+          "mor_loss": 0.0,
+          "f_s0": 0.15181238511029413,
+          "overflow_rate": 0.0,
+          "lr": 0.00010200222717425403
+        }
+      ],
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.1477693674006693,
+          "mean_nll_nats": 1.488720281506791,
+          "n_valid_tokens": 132020,
+          "n_raw_bytes": 132020,
+          "batches_scored": 17,
+          "ratio_loss": 0.029917233130511117,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.15181238511029413,
+            "mean_p_eff_G": 0.2380709709977964,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 155.4558823529412,
+            "empirical_compression": 9.087769540789228,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778563e-11,
+            "normalized_entropy": 5.979470570797252e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              19583.34064797794,
+              2538.4221694048715,
+              35.43326265671674,
+              2.8416095901938045
+            ],
+            "contraction_ratios": [
+              0.12962150917121354,
+              0.01395877450322773,
+              0.08019610324129009
+            ],
+            "mean_contraction_ratio": 0.07459212897191045,
+            "final_to_first_ratio": 0.00014510341423730542,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          },
+          "coupling": {
+            "num_chunks": 21142,
+            "mean_chunk_len": 6.246287011635607,
+            "mean_expected_depth": 4.0,
+            "pearson_len_depth": 0.0,
+            "spearman_len_depth": 0.0,
+            "pearson_prob_depth": 0.0,
+            "spearman_prob_depth": 0.0
+          }
+        },
+        "fineweb_val": {
+          "bpb": 2.4257369750258535,
+          "mean_nll_nats": 1.6813927450191806,
+          "n_valid_tokens": 132278,
+          "n_raw_bytes": 132278,
+          "batches_scored": 17,
+          "ratio_loss": 0.029773704598055166,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.14356186810661764,
+            "mean_p_eff_G": 0.23424145554728218,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 147.00735294117646,
+            "empirical_compression": 8.506465999139085,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778565e-11,
+            "normalized_entropy": 5.979470570797253e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              19901.31284466912,
+              2193.4091509650734,
+              31.88771146886489,
+              2.545746649012846
+            ],
+            "contraction_ratios": [
+              0.11021429430735333,
+              0.014537967736131073,
+              0.07983472415380166
+            ],
+            "mean_contraction_ratio": 0.06819566206576201,
+            "final_to_first_ratio": 0.00012791852823391823,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "nemotron_code_val": {
+          "bpb": 1.9402361493714158,
+          "mean_nll_nats": 1.3448692165572818,
+          "n_valid_tokens": 131769,
+          "n_raw_bytes": 131769,
+          "batches_scored": 17,
+          "ratio_loss": 0.029855527750709477,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.14488309972426472,
+            "mean_p_eff_G": 0.2298095435833281,
+            "overflow_rate": 0.029411764705882353,
+            "mean_chunk_count": 147.26470588235293,
+            "empirical_compression": 10.293360888981825,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778563e-11,
+            "normalized_entropy": 5.979470570797252e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              18957.83984375,
+              3213.511043772978,
+              42.357883004581225,
+              3.2345833077150234
+            ],
+            "contraction_ratios": [
+              0.16950829157006542,
+              0.013181184824822915,
+              0.07636319566219082
+            ],
+            "mean_contraction_ratio": 0.08635089068569306,
+            "final_to_first_ratio": 0.00017061982453562066,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "enwik8_val": {
+          "bpb": 2.2543109539990644,
+          "mean_nll_nats": 1.562569281869852,
+          "n_valid_tokens": 141145,
+          "n_raw_bytes": 141145,
+          "batches_scored": 18,
+          "ratio_loss": 0.030126648127204843,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.1644287109375,
+            "mean_p_eff_G": 0.24923235979561773,
+            "overflow_rate": 0.013888888888888888,
+            "mean_chunk_count": 167.72222222222223,
+            "empirical_compression": 6.987868536318294,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778563e-11,
+            "normalized_entropy": 5.979470570797252e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              19674.90212673611,
+              2440.363274468316,
+              34.420981089274086,
+              2.8908558156755237
+            ],
+            "contraction_ratios": [
+              0.12403432854449226,
+              0.01410485948932067,
+              0.08398528235374275
+            ],
+            "mean_contraction_ratio": 0.07404149012918522,
+            "final_to_first_ratio": 0.0001469311408541726,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        }
+      },
+      "checkpoint_path": "/data/agent/sleek/dl/r104_checkpoints/exp2_fixed_r4.npz",
+      "completed_utc": "2026-12-22T20:17:21Z"
+    },
+    "exp2_ouro_naive_m01": {
+      "run_id": "exp2_ouro_naive_m01",
+      "experiment": "2",
+      "variant": "looped_hnet1_smol",
+      "budget": "iso_flop",
+      "scale": "rtx_20m",
+      "seed": 0,
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "params_total": 11253697,
+      "param_breakdown": {
+        "embedding": 65792,
+        "byte_stages": 3448512,
+        "prelude": 0,
+        "core": 7738880,
+        "coda": 0,
+        "exit_gate": 513,
+        "total": 11253697
+      },
+      "mflops_per_byte": 54.973269333333334,
+      "flops_per_byte_breakdown": {
+        "byte_stages": 22247424.0,
+        "core_linear": 30932992.0,
+        "core_attention": 1398101.3333333333,
+        "lm_head": 393216.0,
+        "exit_gate": 1536.0,
+        "total": 54973269.333333336,
+        "mflops_per_byte": 54.973269333333334,
+        "bytes_per_main_unit": 6.0,
+        "expected_main_len": 170.66666666666666
+      },
+      "vram_mib": 1122.158,
+      "slab_peak_mib": 928.661,
+      "graph_nodes": 2874,
+      "train_steps": 1500,
+      "total_bytes_seen": 12284535,
+      "wall_time_s": 58.8699,
+      "total_run_wall_time_s": 122.0733,
+      "ms_per_step": 39.2466,
+      "bytes_per_sec": 208672.75,
+      "max_single_step_loss_jump": 0.893863,
+      "num_loss_spikes_gt_0p5": 21,
+      "nan_count": 0,
+      "config_summary": {
+        "loop_depth": 4,
+        "depth_mode": "ouro",
+        "injection_mode": "huginn",
+        "pos_mode": "chunk_index_3_1",
+        "num_prelude_layers": 0,
+        "num_core_layers": 4,
+        "num_coda_layers": 0,
+        "bptt_steps": null,
+        "detach_prelude": true,
+        "core_lr_scale": 1.0,
+        "mor_loss_weight": 0.01,
+        "m_cap_ratio": 1.5,
+        "seq_len": 1024,
+        "main_seq_len": 256,
+        "batch_size": 8,
+        "z_loss_coeff": 0.0,
+        "peak_lr": 0.001,
+        "min_lr": 0.0001
+      },
+      "learning_curve": [
+        {
+          "step": 0,
+          "bytes_seen": 0,
+          "flops_seen": 0.0,
+          "wall_s": 0.0,
+          "train_lm_bpb": null,
+          "val_bpb": 7.749819767579451,
+          "ratio_loss": 0.04724808081107981,
+          "mor_loss": 0.0019172565422623472,
+          "f_s0": 0.41460104549632354,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 1e-05
+        },
+        {
+          "step": 250,
+          "bytes_seen": 2047379,
+          "flops_seen": 112551117194410.67,
+          "wall_s": 9.827446432609577,
+          "train_lm_bpb": 3.7824605317761817,
+          "val_bpb": 2.9674768715947137,
+          "ratio_loss": 0.03179146130295361,
+          "mor_loss": 0.013862954726552261,
+          "f_s0": 0.20919261259191177,
+          "overflow_rate": 0.04411764705882353,
+          "lr": 0.001
+        },
+        {
+          "step": 500,
+          "bytes_seen": 4094797,
+          "flops_seen": 225104378346325.34,
+          "wall_s": 19.695482611015905,
+          "train_lm_bpb": 2.495013541890472,
+          "val_bpb": 2.6490969455330977,
+          "ratio_loss": 0.029704805901821923,
+          "mor_loss": 0.013862954507417539,
+          "f_s0": 0.14125689338235295,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1000,
+          "bytes_seen": 8189658,
+          "flops_seen": 450212274981888.0,
+          "wall_s": 39.265619645186234,
+          "train_lm_bpb": 2.5460354629392907,
+          "val_bpb": 2.4378145812978924,
+          "ratio_loss": 0.030040540129822844,
+          "mor_loss": 0.013862954616984901,
+          "f_s0": 0.15821748621323528,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1500,
+          "bytes_seen": 12284535,
+          "flops_seen": 675321051189760.0,
+          "wall_s": 58.86985760205425,
+          "train_lm_bpb": 2.155542490797202,
+          "val_bpb": 2.142402963729424,
+          "ratio_loss": 0.02993069852099699,
+          "mor_loss": 0.013862954452633858,
+          "f_s0": 0.1519775390625,
+          "overflow_rate": 0.0,
+          "lr": 0.00010200222717425403
+        }
+      ],
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.142402963729424,
+          "mean_nll_nats": 1.4850005739323209,
+          "n_valid_tokens": 132020,
+          "n_raw_bytes": 132020,
+          "batches_scored": 17,
+          "ratio_loss": 0.02993069852099699,
+          "mor_loss": 0.013862954452633858,
+          "s0_router": {
+            "boundary_rate_F": 0.1519775390625,
+            "mean_p_eff_G": 0.21641949544744635,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 155.625,
+            "empirical_compression": 9.175145005604035,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778562e-11,
+            "normalized_entropy": 5.97947057079725e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              11961.857651654413,
+              1147.3375674977021,
+              34.64014367496266,
+              5.072232246398926
+            ],
+            "contraction_ratios": [
+              0.09591633681905727,
+              0.030191762787399563,
+              0.14642642057125918
+            ],
+            "mean_contraction_ratio": 0.09084484005923867,
+            "final_to_first_ratio": 0.0004240338243531429,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          },
+          "coupling": {
+            "num_chunks": 21165,
+            "mean_chunk_len": 6.239499173163241,
+            "mean_expected_depth": 4.0,
+            "pearson_len_depth": 0.0,
+            "spearman_len_depth": 0.0,
+            "pearson_prob_depth": 0.0,
+            "spearman_prob_depth": 0.0
+          }
+        },
+        "fineweb_val": {
+          "bpb": 2.428321812071236,
+          "mean_nll_nats": 1.6831844175293944,
+          "n_valid_tokens": 132278,
+          "n_raw_bytes": 132278,
+          "batches_scored": 17,
+          "ratio_loss": 0.029784220873433,
+          "mor_loss": 0.013862954452633858,
+          "s0_router": {
+            "boundary_rate_F": 0.13019875919117646,
+            "mean_p_eff_G": 0.20233752308601705,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 133.3235294117647,
+            "empirical_compression": 9.577175174808346,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778565e-11,
+            "normalized_entropy": 5.979470570797253e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              11964.635397518383,
+              1147.5234805836396,
+              33.95205710915958,
+              5.8515521638533645
+            ],
+            "contraction_ratios": [
+              0.09590960714286793,
+              0.02958724390710619,
+              0.1723475000363007
+            ],
+            "mean_contraction_ratio": 0.09928145036209161,
+            "final_to_first_ratio": 0.0004890706627856834,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "nemotron_code_val": {
+          "bpb": 1.9081921125563714,
+          "mean_nll_nats": 1.3226579827851748,
+          "n_valid_tokens": 131769,
+          "n_raw_bytes": 131769,
+          "batches_scored": 17,
+          "ratio_loss": 0.03028854607220958,
+          "mor_loss": 0.013862954343066496,
+          "s0_router": {
+            "boundary_rate_F": 0.16861500459558823,
+            "mean_p_eff_G": 0.22900030904865537,
+            "overflow_rate": 0.022058823529411766,
+            "mean_chunk_count": 172.38970588235293,
+            "empirical_compression": 8.385093209556313,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778565e-11,
+            "normalized_entropy": 5.979470570797253e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              11902.285213694853,
+              1213.7746869255516,
+              35.602110021254596,
+              5.242011462940889
+            ],
+            "contraction_ratios": [
+              0.10197828947410653,
+              0.0293317288659508,
+              0.14723878612282779
+            ],
+            "mean_contraction_ratio": 0.09284960148762837,
+            "final_to_first_ratio": 0.0004404205888890474,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "enwik8_val": {
+          "bpb": 2.2488729786830643,
+          "mean_nll_nats": 1.558799964611612,
+          "n_valid_tokens": 141145,
+          "n_raw_bytes": 141145,
+          "batches_scored": 18,
+          "ratio_loss": 0.03004561136994097,
+          "mor_loss": 0.013862954142192999,
+          "s0_router": {
+            "boundary_rate_F": 0.16046142578125,
+            "mean_p_eff_G": 0.22060562928769892,
+            "overflow_rate": 0.020833333333333332,
+            "mean_chunk_count": 164.19444444444446,
+            "empirical_compression": 7.109785537915556,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778562e-11,
+            "normalized_entropy": 5.97947057079725e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              11951.567220052084,
+              1158.9213222927517,
+              35.04418638017442,
+              3.978864894972907
+            ],
+            "contraction_ratios": [
+              0.09696814659991522,
+              0.03023862423278637,
+              0.11353851539905842
+            ],
+            "mean_contraction_ratio": 0.08024842874392,
+            "final_to_first_ratio": 0.0003329157441625942,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        }
+      },
+      "checkpoint_path": "/data/agent/sleek/dl/r104_checkpoints/exp2_ouro_naive_m01.npz",
+      "completed_utc": "2026-12-22T20:19:24Z"
+    },
+    "exp2_ouro_strong_m05": {
+      "run_id": "exp2_ouro_strong_m05",
+      "experiment": "2",
+      "variant": "looped_hnet1_smol",
+      "budget": "iso_flop",
+      "scale": "rtx_20m",
+      "seed": 0,
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "params_total": 11253697,
+      "param_breakdown": {
+        "embedding": 65792,
+        "byte_stages": 3448512,
+        "prelude": 0,
+        "core": 7738880,
+        "coda": 0,
+        "exit_gate": 513,
+        "total": 11253697
+      },
+      "mflops_per_byte": 54.973269333333334,
+      "flops_per_byte_breakdown": {
+        "byte_stages": 22247424.0,
+        "core_linear": 30932992.0,
+        "core_attention": 1398101.3333333333,
+        "lm_head": 393216.0,
+        "exit_gate": 1536.0,
+        "total": 54973269.333333336,
+        "mflops_per_byte": 54.973269333333334,
+        "bytes_per_main_unit": 6.0,
+        "expected_main_len": 170.66666666666666
+      },
+      "vram_mib": 1122.158,
+      "slab_peak_mib": 928.661,
+      "graph_nodes": 2874,
+      "train_steps": 1500,
+      "total_bytes_seen": 12284535,
+      "wall_time_s": 58.3531,
+      "total_run_wall_time_s": 110.7705,
+      "ms_per_step": 38.9021,
+      "bytes_per_sec": 210520.63,
+      "max_single_step_loss_jump": 0.94681,
+      "num_loss_spikes_gt_0p5": 21,
+      "nan_count": 0,
+      "config_summary": {
+        "loop_depth": 4,
+        "depth_mode": "ouro",
+        "injection_mode": "huginn",
+        "pos_mode": "chunk_index_3_1",
+        "num_prelude_layers": 0,
+        "num_core_layers": 4,
+        "num_coda_layers": 0,
+        "bptt_steps": null,
+        "detach_prelude": true,
+        "core_lr_scale": 1.0,
+        "mor_loss_weight": 0.05,
+        "m_cap_ratio": 1.5,
+        "seq_len": 1024,
+        "main_seq_len": 256,
+        "batch_size": 8,
+        "z_loss_coeff": 0.0,
+        "peak_lr": 0.001,
+        "min_lr": 0.0001
+      },
+      "learning_curve": [
+        {
+          "step": 0,
+          "bytes_seen": 0,
+          "flops_seen": 0.0,
+          "wall_s": 0.0,
+          "train_lm_bpb": null,
+          "val_bpb": 7.749819767579451,
+          "ratio_loss": 0.04724808081107981,
+          "mor_loss": 0.00958628295099034,
+          "f_s0": 0.41460104549632354,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 1e-05
+        },
+        {
+          "step": 250,
+          "bytes_seen": 2047379,
+          "flops_seen": 112551117194410.67,
+          "wall_s": 9.685846142179798,
+          "train_lm_bpb": 3.7365587062262,
+          "val_bpb": 2.9691107519113062,
+          "ratio_loss": 0.02937134837403017,
+          "mor_loss": 0.004838804673293934,
+          "f_s0": 0.14198931525735295,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 500,
+          "bytes_seen": 4094797,
+          "flops_seen": 225104378346325.34,
+          "wall_s": 19.391499129356816,
+          "train_lm_bpb": 2.499976273263769,
+          "val_bpb": 2.6301830723253143,
+          "ratio_loss": 0.029304605196504033,
+          "mor_loss": 0.0017409922883791082,
+          "f_s0": 0.13595042509191177,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1000,
+          "bytes_seen": 8189658,
+          "flops_seen": 450212274981888.0,
+          "wall_s": 38.861104505718686,
+          "train_lm_bpb": 2.574228234929929,
+          "val_bpb": 2.448800788309358,
+          "ratio_loss": 0.029931746423244476,
+          "mor_loss": 0.0015582350897602737,
+          "f_s0": 0.15514418658088236,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1500,
+          "bytes_seen": 12284535,
+          "flops_seen": 675321051189760.0,
+          "wall_s": 58.35311788425315,
+          "train_lm_bpb": 2.1424067998896024,
+          "val_bpb": 2.1450205707033,
+          "ratio_loss": 0.030008699744939804,
+          "mor_loss": 0.00010884877145358855,
+          "f_s0": 0.15746352251838236,
+          "overflow_rate": 0.0,
+          "lr": 0.00010200222717425403
+        }
+      ],
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.1450205707033,
+          "mean_nll_nats": 1.4868149608260772,
+          "n_valid_tokens": 132020,
+          "n_raw_bytes": 132020,
+          "batches_scored": 17,
+          "ratio_loss": 0.030008699744939804,
+          "mor_loss": 0.00010884877145358855,
+          "s0_router": {
+            "boundary_rate_F": 0.15746352251838236,
+            "mean_p_eff_G": 0.23386809547638918,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 161.24264705882354,
+            "empirical_compression": 8.884150348215567,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.516501170215917,
+            "depth_std": 0.05602667272152908,
+            "mean_exit_probs": [
+              0.2504984894600497,
+              0.2413671318902173,
+              0.24926908194293043,
+              0.2588652927866604
+            ],
+            "mean_entropy_nats": 1.3840587874253694,
+            "normalized_entropy": 0.9983873744586862,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              185.66961221133963,
+              74.03297603831572,
+              53.77138025620405,
+              52.445733238669
+            ],
+            "contraction_ratios": [
+              0.3987350173061557,
+              0.7263166109704235,
+              0.9753466061087004
+            ],
+            "mean_contraction_ratio": 0.7001327447950931,
+            "final_to_first_ratio": 0.28246804963955174,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          },
+          "coupling": {
+            "num_chunks": 21929,
+            "mean_chunk_len": 6.022116831592868,
+            "mean_expected_depth": 2.516501170215917,
+            "pearson_len_depth": -0.1323925582921843,
+            "spearman_len_depth": -0.2103042014580553,
+            "pearson_prob_depth": 0.1252079518092105,
+            "spearman_prob_depth": 0.0787774111766517
+          }
+        },
+        "fineweb_val": {
+          "bpb": 2.4306517848632745,
+          "mean_nll_nats": 1.6847994316009771,
+          "n_valid_tokens": 132278,
+          "n_raw_bytes": 132278,
+          "batches_scored": 17,
+          "ratio_loss": 0.02994688249686185,
+          "mor_loss": 6.660105132408823e-05,
+          "s0_router": {
+            "boundary_rate_F": 0.15508674172794118,
+            "mean_p_eff_G": 0.22884075422745595,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 158.80882352941177,
+            "empirical_compression": 8.35914508193529,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.4952795123066522,
+            "depth_std": 0.043549119738024784,
+            "mean_exit_probs": [
+              0.25621460591635115,
+              0.24310990016938847,
+              0.24985685217230394,
+              0.2508186373836531
+            ],
+            "mean_entropy_nats": 1.3849711765432828,
+            "normalized_entropy": 0.9990455240865737,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              197.6324597526999,
+              72.05679994470933,
+              53.51146585801069,
+              54.62561730777516
+            ],
+            "contraction_ratios": [
+              0.3646000259009828,
+              0.7426289524246309,
+              1.0208207985316793
+            ],
+            "mean_contraction_ratio": 0.7093499256190977,
+            "final_to_first_ratio": 0.2764000274860158,
+            "is_contracting": true,
+            "is_monotone_contracting": false
+          }
+        },
+        "nemotron_code_val": {
+          "bpb": 1.9042166413822497,
+          "mean_nll_nats": 1.3199023961494347,
+          "n_valid_tokens": 131769,
+          "n_raw_bytes": 131769,
+          "batches_scored": 17,
+          "ratio_loss": 0.02988765574991703,
+          "mor_loss": 0.00010845472527708968,
+          "s0_router": {
+            "boundary_rate_F": 0.14430865119485295,
+            "mean_p_eff_G": 0.22693616577624412,
+            "overflow_rate": 0.03676470588235294,
+            "mean_chunk_count": 145.94117647058823,
+            "empirical_compression": 10.244237054493329,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.5115555229407978,
+            "depth_std": 0.0505628620815237,
+            "mean_exit_probs": [
+              0.25180654312494855,
+              0.24242564374622272,
+              0.24817354397541186,
+              0.257594265099292
+            ],
+            "mean_entropy_nats": 1.3840587265279136,
+            "normalized_entropy": 0.9983873305304575,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              165.40412005256204,
+              74.15006435618682,
+              57.29032000373392,
+              56.63407853070427
+            ],
+            "contraction_ratios": [
+              0.44829635641859134,
+              0.7726267064116691,
+              0.9885453341334649
+            ],
+            "mean_contraction_ratio": 0.7364894656545751,
+            "final_to_first_ratio": 0.3423982335670183,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "enwik8_val": {
+          "bpb": 2.245416971872153,
+          "mean_nll_nats": 1.556404443234633,
+          "n_valid_tokens": 141145,
+          "n_raw_bytes": 141145,
+          "batches_scored": 18,
+          "ratio_loss": 0.030584993875688977,
+          "mor_loss": 0.00017674362526223477,
+          "s0_router": {
+            "boundary_rate_F": 0.1843600802951389,
+            "mean_p_eff_G": 0.2514639008837144,
+            "overflow_rate": 0.027777777777777776,
+            "mean_chunk_count": 187.40277777777777,
+            "empirical_compression": 6.321785575137031,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.5363485826354566,
+            "depth_std": 0.07110778240745819,
+            "mean_exit_probs": [
+              0.24671843038293612,
+              0.2380496035298592,
+              0.24739689994232053,
+              0.26783506134146007
+            ],
+            "mean_entropy_nats": 1.3827036404541424,
+            "normalized_entropy": 0.9974098425511538,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              182.38620079888238,
+              75.11487325032552,
+              50.169262144300674,
+              45.75941022237142
+            ],
+            "contraction_ratios": [
+              0.41184515561654156,
+              0.6679005098911388,
+              0.9121005226418261
+            ],
+            "mean_contraction_ratio": 0.6639487293831688,
+            "final_to_first_ratio": 0.250892940485286,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        }
+      },
+      "checkpoint_path": "/data/agent/sleek/dl/r104_checkpoints/exp2_ouro_strong_m05.npz",
+      "completed_utc": "2026-12-22T20:21:14Z"
+    },
+    "exp2_ouro_zero_reg": {
+      "run_id": "exp2_ouro_zero_reg",
+      "experiment": "2",
+      "variant": "looped_hnet1_smol",
+      "budget": "iso_flop",
+      "scale": "rtx_20m",
+      "seed": 0,
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "params_total": 11253697,
+      "param_breakdown": {
+        "embedding": 65792,
+        "byte_stages": 3448512,
+        "prelude": 0,
+        "core": 7738880,
+        "coda": 0,
+        "exit_gate": 513,
+        "total": 11253697
+      },
+      "mflops_per_byte": 54.973269333333334,
+      "flops_per_byte_breakdown": {
+        "byte_stages": 22247424.0,
+        "core_linear": 30932992.0,
+        "core_attention": 1398101.3333333333,
+        "lm_head": 393216.0,
+        "exit_gate": 1536.0,
+        "total": 54973269.333333336,
+        "mflops_per_byte": 54.973269333333334,
+        "bytes_per_main_unit": 6.0,
+        "expected_main_len": 170.66666666666666
+      },
+      "vram_mib": 1122.125,
+      "slab_peak_mib": 928.628,
+      "graph_nodes": 2851,
+      "train_steps": 1500,
+      "total_bytes_seen": 12284535,
+      "wall_time_s": 58.8827,
+      "total_run_wall_time_s": 111.1108,
+      "ms_per_step": 39.2551,
+      "bytes_per_sec": 208627.2,
+      "max_single_step_loss_jump": 0.893073,
+      "num_loss_spikes_gt_0p5": 21,
+      "nan_count": 0,
+      "config_summary": {
+        "loop_depth": 4,
+        "depth_mode": "ouro",
+        "injection_mode": "huginn",
+        "pos_mode": "chunk_index_3_1",
+        "num_prelude_layers": 0,
+        "num_core_layers": 4,
+        "num_coda_layers": 0,
+        "bptt_steps": null,
+        "detach_prelude": true,
+        "core_lr_scale": 1.0,
+        "mor_loss_weight": 0.0,
+        "m_cap_ratio": 1.5,
+        "seq_len": 1024,
+        "main_seq_len": 256,
+        "batch_size": 8,
+        "z_loss_coeff": 0.0,
+        "peak_lr": 0.001,
+        "min_lr": 0.0001
+      },
+      "learning_curve": [
+        {
+          "step": 0,
+          "bytes_seen": 0,
+          "flops_seen": 0.0,
+          "wall_s": 0.0,
+          "train_lm_bpb": null,
+          "val_bpb": 7.749806001880686,
+          "ratio_loss": 0.04724808081107981,
+          "mor_loss": 0.0,
+          "f_s0": 0.41460104549632354,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 1e-05
+        },
+        {
+          "step": 250,
+          "bytes_seen": 2047379,
+          "flops_seen": 112551117194410.67,
+          "wall_s": 9.801818860985804,
+          "train_lm_bpb": 3.7238722340026538,
+          "val_bpb": 2.9822858298226262,
+          "ratio_loss": 0.031188144403345445,
+          "mor_loss": 0.0,
+          "f_s0": 0.18964700137867646,
+          "overflow_rate": 0.03676470588235294,
+          "lr": 0.001
+        },
+        {
+          "step": 500,
+          "bytes_seen": 4094797,
+          "flops_seen": 225104378346325.34,
+          "wall_s": 19.683825995773077,
+          "train_lm_bpb": 2.537142240063175,
+          "val_bpb": 2.6305586654097928,
+          "ratio_loss": 0.029994005446924883,
+          "mor_loss": 0.0,
+          "f_s0": 0.1575927734375,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1000,
+          "bytes_seen": 8189658,
+          "flops_seen": 450212274981888.0,
+          "wall_s": 39.30931877047988,
+          "train_lm_bpb": 2.540241883379675,
+          "val_bpb": 2.427984676288578,
+          "ratio_loss": 0.02963125935810454,
+          "mor_loss": 0.0,
+          "f_s0": 0.12113683363970588,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1500,
+          "bytes_seen": 12284535,
+          "flops_seen": 675321051189760.0,
+          "wall_s": 58.88270972005557,
+          "train_lm_bpb": 2.1479711265756176,
+          "val_bpb": 2.144052631981717,
+          "ratio_loss": 0.029918199624208844,
+          "mor_loss": 0.0,
+          "f_s0": 0.1507568359375,
+          "overflow_rate": 0.0,
+          "lr": 0.00010200222717425403
+        }
+      ],
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.144052631981717,
+          "mean_nll_nats": 1.4861440368302572,
+          "n_valid_tokens": 132020,
+          "n_raw_bytes": 132020,
+          "batches_scored": 17,
+          "ratio_loss": 0.029918199624208844,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.1507568359375,
+            "mean_p_eff_G": 0.2283746004984149,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 154.375,
+            "empirical_compression": 8.54119835452335,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778563e-11,
+            "normalized_entropy": 5.979470570797252e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              13697.24103860294,
+              174.3147565056296,
+              38.00690617280848,
+              15.525967541862936
+            ],
+            "contraction_ratios": [
+              0.012726267721679002,
+              0.2180360798747467,
+              0.40850385114931503
+            ],
+            "mean_contraction_ratio": 0.2130887329152469,
+            "final_to_first_ratio": 0.0011335105732684485,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          },
+          "coupling": {
+            "num_chunks": 20995,
+            "mean_chunk_len": 6.290021433674684,
+            "mean_expected_depth": 4.0,
+            "pearson_len_depth": 0.0,
+            "spearman_len_depth": 0.0,
+            "pearson_prob_depth": 0.0,
+            "spearman_prob_depth": 0.0
+          }
+        },
+        "fineweb_val": {
+          "bpb": 2.4278570354632834,
+          "mean_nll_nats": 1.6828622589340017,
+          "n_valid_tokens": 132278,
+          "n_raw_bytes": 132278,
+          "batches_scored": 17,
+          "ratio_loss": 0.02984814126701916,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.14840159696691177,
+            "mean_p_eff_G": 0.23144921306212543,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 151.96323529411765,
+            "empirical_compression": 8.178628765004404,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778562e-11,
+            "normalized_entropy": 5.97947057079725e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              13706.380227481617,
+              189.17750280043657,
+              37.69773976943072,
+              14.577224507051355
+            ],
+            "contraction_ratios": [
+              0.013802149047429109,
+              0.19927179083867114,
+              0.38668696309671324
+            ],
+            "mean_contraction_ratio": 0.19992030099427116,
+            "final_to_first_ratio": 0.0010635356866741282,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "nemotron_code_val": {
+          "bpb": 1.9069711363022015,
+          "mean_nll_nats": 1.321811666537066,
+          "n_valid_tokens": 131769,
+          "n_raw_bytes": 131769,
+          "batches_scored": 17,
+          "ratio_loss": 0.02999346111627186,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.15404555376838236,
+            "mean_p_eff_G": 0.23115555658767015,
+            "overflow_rate": 0.014705882352941176,
+            "mean_chunk_count": 156.99264705882354,
+            "empirical_compression": 9.611213195714143,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778563e-11,
+            "normalized_entropy": 5.979470570797252e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              13672.927447150736,
+              148.66458174761604,
+              38.82844700532801,
+              17.692249859080594
+            ],
+            "contraction_ratios": [
+              0.0108729152789146,
+              0.2611815574959612,
+              0.4556517508066413
+            ],
+            "mean_contraction_ratio": 0.242568741193839,
+            "final_to_first_ratio": 0.0012939620960811457,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "enwik8_val": {
+          "bpb": 2.2485120127979084,
+          "mean_nll_nats": 1.5585497621260378,
+          "n_valid_tokens": 141145,
+          "n_raw_bytes": 141145,
+          "batches_scored": 18,
+          "ratio_loss": 0.030060845737655956,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.15983072916666666,
+            "mean_p_eff_G": 0.23666323725370197,
+            "overflow_rate": 0.020833333333333332,
+            "mean_chunk_count": 163.04166666666666,
+            "empirical_compression": 7.189216675934375,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778566e-11,
+            "normalized_entropy": 5.979470570797254e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              13727.652398003473,
+              204.7460708618164,
+              38.364071951972115,
+              14.73720153172811
+            ],
+            "contraction_ratios": [
+              0.014914864168005474,
+              0.18737391047598717,
+              0.38414070201352907
+            ],
+            "mean_contraction_ratio": 0.19547649221917393,
+            "final_to_first_ratio": 0.0010735412803628,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        }
+      },
+      "checkpoint_path": "/data/agent/sleek/dl/r104_checkpoints/exp2_ouro_zero_reg.npz",
+      "completed_utc": "2026-12-22T20:23:06Z"
+    },
+    "exp2_ouro_staged": {
+      "run_id": "exp2_ouro_staged",
+      "experiment": "2",
+      "variant": "looped_hnet1_smol",
+      "budget": "iso_flop",
+      "scale": "rtx_20m",
+      "seed": 0,
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "params_total": 11253697,
+      "param_breakdown": {
+        "embedding": 65792,
+        "byte_stages": 3448512,
+        "prelude": 0,
+        "core": 7738880,
+        "coda": 0,
+        "exit_gate": 513,
+        "total": 11253697
+      },
+      "mflops_per_byte": 54.973269333333334,
+      "flops_per_byte_breakdown": {
+        "byte_stages": 22247424.0,
+        "core_linear": 30932992.0,
+        "core_attention": 1398101.3333333333,
+        "lm_head": 393216.0,
+        "exit_gate": 1536.0,
+        "total": 54973269.333333336,
+        "mflops_per_byte": 54.973269333333334,
+        "bytes_per_main_unit": 6.0,
+        "expected_main_len": 170.66666666666666
+      },
+      "vram_mib": 1122.158,
+      "slab_peak_mib": 928.661,
+      "graph_nodes": 2874,
+      "train_steps": 1000,
+      "total_bytes_seen": 8189658,
+      "wall_time_s": 38.9226,
+      "total_run_wall_time_s": 90.1573,
+      "ms_per_step": 38.9226,
+      "bytes_per_sec": 210408.85,
+      "max_single_step_loss_jump": 0.944549,
+      "num_loss_spikes_gt_0p5": 13,
+      "nan_count": 0,
+      "config_summary": {
+        "loop_depth": 4,
+        "depth_mode": "ouro",
+        "injection_mode": "huginn",
+        "pos_mode": "chunk_index_3_1",
+        "num_prelude_layers": 0,
+        "num_core_layers": 4,
+        "num_coda_layers": 0,
+        "bptt_steps": null,
+        "detach_prelude": true,
+        "core_lr_scale": 1.0,
+        "mor_loss_weight": 0.01,
+        "m_cap_ratio": 1.5,
+        "seq_len": 1024,
+        "main_seq_len": 256,
+        "batch_size": 8,
+        "z_loss_coeff": 0.0,
+        "peak_lr": 0.001,
+        "min_lr": 0.0001
+      },
+      "learning_curve": [
+        {
+          "step": 0,
+          "bytes_seen": 0,
+          "flops_seen": 0.0,
+          "wall_s": 0.0,
+          "train_lm_bpb": null,
+          "val_bpb": 2.6451746036487376,
+          "ratio_loss": 0.02990410619360559,
+          "mor_loss": 0.01369341610766509,
+          "f_s0": 0.15263097426470587,
+          "overflow_rate": 0.014705882352941176,
+          "lr": 0.001
+        },
+        {
+          "step": 250,
+          "bytes_seen": 2047379,
+          "flops_seen": 112551117194410.67,
+          "wall_s": 9.723409977334086,
+          "train_lm_bpb": 2.8815861695061433,
+          "val_bpb": 2.447401949292777,
+          "ratio_loss": 0.03006729352123597,
+          "mor_loss": 0.013862954507417539,
+          "f_s0": 0.15915814568014705,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 500,
+          "bytes_seen": 4094797,
+          "flops_seen": 225104378346325.34,
+          "wall_s": 19.44548294111155,
+          "train_lm_bpb": 2.204104887956031,
+          "val_bpb": 2.3757790053588757,
+          "ratio_loss": 0.02985895425081253,
+          "mor_loss": 0.013862954343066496,
+          "f_s0": 0.1534136603860294,
+          "overflow_rate": 0.007352941176470588,
+          "lr": 0.001
+        },
+        {
+          "step": 1000,
+          "bytes_seen": 8189658,
+          "flops_seen": 450212274981888.0,
+          "wall_s": 38.9225926095387,
+          "train_lm_bpb": 2.3378136597825763,
+          "val_bpb": 2.1424630860190654,
+          "ratio_loss": 0.02973952199168065,
+          "mor_loss": 0.013862954616984901,
+          "f_s0": 0.14825080422794118,
+          "overflow_rate": 0.0,
+          "lr": 0.00010200222717425403
+        }
+      ],
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.1424630860190654,
+          "mean_nll_nats": 1.4850422475278748,
+          "n_valid_tokens": 132020,
+          "n_raw_bytes": 132020,
+          "batches_scored": 17,
+          "ratio_loss": 0.02973952199168065,
+          "mor_loss": 0.013862954616984901,
+          "s0_router": {
+            "boundary_rate_F": 0.14825080422794118,
+            "mean_p_eff_G": 0.2739698794179918,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 151.80882352941177,
+            "empirical_compression": 9.4370043105348,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 1.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              1.0,
+              2.2263785905761315e-21,
+              0.0,
+              0.0
+            ],
+            "mean_entropy_nats": 8.289306334778562e-11,
+            "normalized_entropy": 5.97947057079725e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              2522.4719381893383,
+              1518.020601160386,
+              650.6731639188879,
+              414.6022213206572
+            ],
+            "contraction_ratios": [
+              0.6017988062337137,
+              0.4286326308229998,
+              0.6371896741884701
+            ],
+            "mean_contraction_ratio": 0.5558737037483946,
+            "final_to_first_ratio": 0.16436346230208762,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          },
+          "coupling": {
+            "num_chunks": 20646,
+            "mean_chunk_len": 6.39634796086409,
+            "mean_expected_depth": 1.0,
+            "pearson_len_depth": 0.0,
+            "spearman_len_depth": 0.0,
+            "pearson_prob_depth": 0.0,
+            "spearman_prob_depth": 0.0
+          }
+        },
+        "fineweb_val": {
+          "bpb": 2.4381012910179893,
+          "mean_nll_nats": 1.689963035788682,
+          "n_valid_tokens": 132278,
+          "n_raw_bytes": 132278,
+          "batches_scored": 17,
+          "ratio_loss": 0.029280099579516577,
+          "mor_loss": 0.013862954726552261,
+          "s0_router": {
+            "boundary_rate_F": 0.12698902803308823,
+            "mean_p_eff_G": 0.2588610927097547,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 130.03676470588235,
+            "empirical_compression": 9.92546957890392,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 1.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              1.0,
+              6.3782346351846255e-25,
+              0.0,
+              0.0
+            ],
+            "mean_entropy_nats": 8.289306334778562e-11,
+            "normalized_entropy": 5.97947057079725e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              2668.6021513097426,
+              1585.727330824908,
+              470.6395945829504,
+              415.4697858025046
+            ],
+            "contraction_ratios": [
+              0.5942164627449759,
+              0.296797302685147,
+              0.8827769498880909
+            ],
+            "mean_contraction_ratio": 0.5912635717727379,
+            "final_to_first_ratio": 0.15568817015252467,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "nemotron_code_val": {
+          "bpb": 1.9079950771330194,
+          "mean_nll_nats": 1.3225214082370078,
+          "n_valid_tokens": 131769,
+          "n_raw_bytes": 131769,
+          "batches_scored": 17,
+          "ratio_loss": 0.0300036716987105,
+          "mor_loss": 0.01386295456220122,
+          "s0_router": {
+            "boundary_rate_F": 0.15559656479779413,
+            "mean_p_eff_G": 0.27700783392013845,
+            "overflow_rate": 0.0661764705882353,
+            "mean_chunk_count": 156.0735294117647,
+            "empirical_compression": 9.835737140663733,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 1.000000000000001,
+            "depth_std": 1.6184830794835398e-13,
+            "mean_exit_probs": [
+              1.0,
+              5.554607689687886e-16,
+              0.0,
+              0.0
+            ],
+            "mean_entropy_nats": 8.290573907005235e-11,
+            "normalized_entropy": 5.980384930879946e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              2221.7777817670035,
+              1438.9142994600184,
+              875.16456155216,
+              470.3489595301011
+            ],
+            "contraction_ratios": [
+              0.6476409617867519,
+              0.6082117342781173,
+              0.5374405913967852
+            ],
+            "mean_contraction_ratio": 0.5977644291538848,
+            "final_to_first_ratio": 0.2116993712827696,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "enwik8_val": {
+          "bpb": 2.277492339169084,
+          "mean_nll_nats": 1.5786373936419253,
+          "n_valid_tokens": 141145,
+          "n_raw_bytes": 141145,
+          "batches_scored": 18,
+          "ratio_loss": 0.03041099798348215,
+          "mor_loss": 0.013862954504374001,
+          "s0_router": {
+            "boundary_rate_F": 0.1716376410590278,
+            "mean_p_eff_G": 0.28954847220504437,
+            "overflow_rate": 0.034722222222222224,
+            "mean_chunk_count": 174.65972222222223,
+            "empirical_compression": 6.731166782296356,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 1.0000000000005802,
+            "depth_std": 8.845474667467077e-11,
+            "mean_exit_probs": [
+              0.9999999999952602,
+              2.6599683963166604e-12,
+              0.0,
+              0.0
+            ],
+            "mean_entropy_nats": 1.3164690352255947e-10,
+            "normalized_entropy": 9.496316743019218e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              2614.106296115451,
+              1491.723368326823,
+              549.0196194118923,
+              372.9135335286458
+            ],
+            "contraction_ratios": [
+              0.5706437303423799,
+              0.36804385522745736,
+              0.679235350328845
+            ],
+            "mean_contraction_ratio": 0.5393076452995608,
+            "final_to_first_ratio": 0.14265431137318074,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        }
+      },
+      "checkpoint_path": "/data/agent/sleek/dl/r104_checkpoints/exp2_ouro_staged.npz",
+      "completed_utc": "2026-12-22T20:25:21Z",
+      "stage1_warmup": {
+        "steps": 500,
+        "wall_time_s": 11.3083,
+        "total_bytes_seen": 4094797,
+        "final_mixed_val_bpb": 2.635415413708154,
+        "transferred_param_count": 115,
+        "fresh_param_keys": [
+          "core_adapt_norm",
+          "core_exit_gate_w",
+          "core_exit_gate_b"
+        ]
+      },
+      "total_combined_steps": 1500,
+      "total_combined_wall_time_s": 50.2309
+    },
+    "exp2_fixed_prior": {
+      "run_id": "exp2_fixed_prior",
+      "experiment": "2",
+      "variant": "looped_hnet1_smol",
+      "budget": "iso_flop",
+      "scale": "rtx_20m",
+      "seed": 0,
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "params_total": 11253184,
+      "param_breakdown": {
+        "embedding": 65792,
+        "byte_stages": 3448512,
+        "prelude": 0,
+        "core": 7738880,
+        "coda": 0,
+        "exit_gate": 0,
+        "total": 11253184
+      },
+      "mflops_per_byte": 54.97173333333333,
+      "flops_per_byte_breakdown": {
+        "byte_stages": 22247424.0,
+        "core_linear": 30932992.0,
+        "core_attention": 1398101.3333333333,
+        "lm_head": 393216.0,
+        "exit_gate": 0.0,
+        "total": 54971733.333333336,
+        "mflops_per_byte": 54.97173333333333,
+        "bytes_per_main_unit": 6.0,
+        "expected_main_len": 170.66666666666666
+      },
+      "vram_mib": 1113.99,
+      "slab_peak_mib": 920.503,
+      "graph_nodes": 2788,
+      "train_steps": 1500,
+      "total_bytes_seen": 12284535,
+      "wall_time_s": 58.5579,
+      "total_run_wall_time_s": 112.1664,
+      "ms_per_step": 39.0386,
+      "bytes_per_sec": 209784.37,
+      "max_single_step_loss_jump": 0.922031,
+      "num_loss_spikes_gt_0p5": 20,
+      "nan_count": 0,
+      "config_summary": {
+        "loop_depth": 4,
+        "depth_mode": "fixed_prior",
+        "injection_mode": "huginn",
+        "pos_mode": "chunk_index_3_1",
+        "num_prelude_layers": 0,
+        "num_core_layers": 4,
+        "num_coda_layers": 0,
+        "bptt_steps": null,
+        "detach_prelude": true,
+        "core_lr_scale": 1.0,
+        "mor_loss_weight": 0.01,
+        "m_cap_ratio": 1.5,
+        "seq_len": 1024,
+        "main_seq_len": 256,
+        "batch_size": 8,
+        "z_loss_coeff": 0.0,
+        "peak_lr": 0.001,
+        "min_lr": 0.0001
+      },
+      "learning_curve": [
+        {
+          "step": 0,
+          "bytes_seen": 0,
+          "flops_seen": 0.0,
+          "wall_s": 0.0,
+          "train_lm_bpb": null,
+          "val_bpb": 7.749419904310317,
+          "ratio_loss": 0.04724808081107981,
+          "mor_loss": 0.0,
+          "f_s0": 0.41460104549632354,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 1e-05
+        },
+        {
+          "step": 250,
+          "bytes_seen": 2047379,
+          "flops_seen": 112547972420266.67,
+          "wall_s": 9.738933985179756,
+          "train_lm_bpb": 3.7704035160547935,
+          "val_bpb": 3.0022745347626176,
+          "ratio_loss": 0.03081715928719324,
+          "mor_loss": 0.0,
+          "f_s0": 0.17958697150735295,
+          "overflow_rate": 0.007352941176470588,
+          "lr": 0.001
+        },
+        {
+          "step": 500,
+          "bytes_seen": 4094797,
+          "flops_seen": 225098088738133.34,
+          "wall_s": 19.557818302710075,
+          "train_lm_bpb": 2.5435838502512413,
+          "val_bpb": 2.661020893195675,
+          "ratio_loss": 0.03022168094620985,
+          "mor_loss": 0.0,
+          "f_s0": 0.16777487362132354,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1000,
+          "bytes_seen": 8189658,
+          "flops_seen": 450199695667200.0,
+          "wall_s": 39.06210404646117,
+          "train_lm_bpb": 2.5684561532016716,
+          "val_bpb": 2.440988395088407,
+          "ratio_loss": 0.029939604703994357,
+          "mor_loss": 0.0,
+          "f_s0": 0.15391630284926472,
+          "overflow_rate": 0.0,
+          "lr": 0.001
+        },
+        {
+          "step": 1500,
+          "bytes_seen": 12284535,
+          "flops_seen": 675302182144000.0,
+          "wall_s": 58.557914784760214,
+          "train_lm_bpb": 2.1774919485962188,
+          "val_bpb": 2.1654166737834446,
+          "ratio_loss": 0.030033557730562547,
+          "mor_loss": 0.0,
+          "f_s0": 0.15978285845588236,
+          "overflow_rate": 0.0,
+          "lr": 0.00010200222717425403
+        }
+      ],
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.1654166737834446,
+          "mean_nll_nats": 1.5009524621704893,
+          "n_valid_tokens": 132020,
+          "n_raw_bytes": 132020,
+          "batches_scored": 17,
+          "ratio_loss": 0.030033557730562547,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.15978285845588236,
+            "mean_p_eff_G": 0.2182919355278393,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 163.61764705882354,
+            "empirical_compression": 8.652648276876697,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.5,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.25,
+              0.25,
+              0.25,
+              0.25
+            ],
+            "mean_entropy_nats": 1.3862943611198908,
+            "normalized_entropy": 1.0000000000000002,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              10106.0615234375,
+              8556.886575137867,
+              35.48837515887092,
+              6.390596922706155
+            ],
+            "contraction_ratios": [
+              0.8467083398703976,
+              0.004147346683545252,
+              0.18007578239627342
+            ],
+            "mean_contraction_ratio": 0.3436438229834054,
+            "final_to_first_ratio": 0.0006323528614866816,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          },
+          "coupling": {
+            "num_chunks": 22252,
+            "mean_chunk_len": 5.934702498651807,
+            "mean_expected_depth": 2.5,
+            "pearson_len_depth": 0.0,
+            "spearman_len_depth": 0.0,
+            "pearson_prob_depth": 0.0,
+            "spearman_prob_depth": 0.0
+          }
+        },
+        "fineweb_val": {
+          "bpb": 2.4453138074344065,
+          "mean_nll_nats": 1.6949623712074637,
+          "n_valid_tokens": 132278,
+          "n_raw_bytes": 132278,
+          "batches_scored": 17,
+          "ratio_loss": 0.029766570119296804,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.13854262408088236,
+            "mean_p_eff_G": 0.211319115207195,
+            "overflow_rate": 0.0,
+            "mean_chunk_count": 141.86764705882354,
+            "empirical_compression": 9.002857355390764,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.5,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.25,
+              0.25,
+              0.25,
+              0.25
+            ],
+            "mean_entropy_nats": 1.3862943611198906,
+            "normalized_entropy": 1.0,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              18591.62436810662,
+              17607.54624310662,
+              49.748826419605926,
+              7.348278466392966
+            ],
+            "contraction_ratios": [
+              0.94706873883015,
+              0.00282542642414372,
+              0.1477075741327844
+            ],
+            "mean_contraction_ratio": 0.36586724646235935,
+            "final_to_first_ratio": 0.0003952467154510027,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "nemotron_code_val": {
+          "bpb": 1.9489669831728926,
+          "mean_nll_nats": 1.3509209693907127,
+          "n_valid_tokens": 131769,
+          "n_raw_bytes": 131769,
+          "batches_scored": 17,
+          "ratio_loss": 0.03032169458182419,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.170654296875,
+            "mean_p_eff_G": 0.23051269409659333,
+            "overflow_rate": 0.04411764705882353,
+            "mean_chunk_count": 172.0,
+            "empirical_compression": 8.497813372852537,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.5,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.25,
+              0.25,
+              0.25,
+              0.25
+            ],
+            "mean_entropy_nats": 1.3862943611198906,
+            "normalized_entropy": 1.0,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              5827.531135110294,
+              3882.6557329963234,
+              30.363259034998276,
+              5.805147058823529
+            ],
+            "contraction_ratios": [
+              0.666260830354678,
+              0.007820229534377578,
+              0.19118985389981405
+            ],
+            "mean_contraction_ratio": 0.28842363792962317,
+            "final_to_first_ratio": 0.0009961589091902225,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "enwik8_val": {
+          "bpb": 2.266124042299379,
+          "mean_nll_nats": 1.5707574907189208,
+          "n_valid_tokens": 141145,
+          "n_raw_bytes": 141145,
+          "batches_scored": 18,
+          "ratio_loss": 0.03011414957129293,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.16532389322916666,
+            "mean_p_eff_G": 0.22425768140601576,
+            "overflow_rate": 0.006944444444444444,
+            "mean_chunk_count": 169.11111111111111,
+            "empirical_compression": 6.851975602984744,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.5,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.25,
+              0.25,
+              0.25,
+              0.25
+            ],
+            "mean_entropy_nats": 1.3862943611198906,
+            "normalized_entropy": 1.0,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              7416.725368923611,
+              5769.559027777777,
+              30.506807857089573,
+              6.284794092178345
+            ],
+            "contraction_ratios": [
+              0.7779119140574451,
+              0.005287545843662107,
+              0.20601283889221472
+            ],
+            "mean_contraction_ratio": 0.3297374329311073,
+            "final_to_first_ratio": 0.0008473812605374191,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        }
+      },
+      "checkpoint_path": "/data/agent/sleek/dl/r104_checkpoints/exp2_fixed_prior.npz",
+      "completed_utc": "2026-12-22T20:27:13Z"
+    },
+    "exp2_entropy_coupled": {
+      "run_id": "exp2_entropy_coupled",
+      "experiment": "2",
+      "variant": "looped_hnet1_smol",
+      "budget": "iso_flop",
+      "scale": "rtx_20m",
+      "seed": 0,
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "params_total": 11253184,
+      "param_breakdown": {
+        "embedding": 65792,
+        "byte_stages": 3448512,
+        "prelude": 0,
+        "core": 7738880,
+        "coda": 0,
+        "exit_gate": 0,
+        "total": 11253184
+      },
+      "mflops_per_byte": 54.97173333333333,
+      "flops_per_byte_breakdown": {
+        "byte_stages": 22247424.0,
+        "core_linear": 30932992.0,
+        "core_attention": 1398101.3333333333,
+        "lm_head": 393216.0,
+        "exit_gate": 0.0,
+        "total": 54971733.333333336,
+        "mflops_per_byte": 54.97173333333333,
+        "bytes_per_main_unit": 6.0,
+        "expected_main_len": 170.66666666666666
+      },
+      "vram_mib": 1122.021,
+      "slab_peak_mib": 928.535,
+      "graph_nodes": 2796,
+      "train_steps": 1500,
+      "total_bytes_seen": 12284535,
+      "wall_time_s": 60.1441,
+      "total_run_wall_time_s": 108.2077,
+      "ms_per_step": 40.0961,
+      "bytes_per_sec": 204251.59,
+      "max_single_step_loss_jump": 0.937923,
+      "num_loss_spikes_gt_0p5": 19,
+      "nan_count": 0,
+      "config_summary": {
+        "loop_depth": 4,
+        "depth_mode": "entropy_coupled",
+        "injection_mode": "huginn",
+        "pos_mode": "chunk_index_3_1",
+        "num_prelude_layers": 0,
+        "num_core_layers": 4,
+        "num_coda_layers": 0,
+        "bptt_steps": null,
+        "detach_prelude": true,
+        "core_lr_scale": 1.0,
+        "mor_loss_weight": 0.01,
+        "m_cap_ratio": 1.5,
+        "seq_len": 1024,
+        "main_seq_len": 256,
+        "batch_size": 8,
+        "z_loss_coeff": 0.0,
+        "peak_lr": 0.001,
+        "min_lr": 0.0001
+      },
+      "learning_curve": [
+        {
+          "step": 0,
+          "bytes_seen": 0,
+          "flops_seen": 0.0,
+          "wall_s": 0.0,
+          "train_lm_bpb": null,
+          "val_bpb": 7.753054449130536,
+          "ratio_loss": 0.04724808081107981,
+          "mor_loss": 0.0,
+          "f_s0": 0.41460104549632354,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 1e-05
+        },
+        {
+          "step": 250,
+          "bytes_seen": 2047379,
+          "flops_seen": 112547972420266.67,
+          "wall_s": 9.735908466856927,
+          "train_lm_bpb": 3.7162633775631817,
+          "val_bpb": 2.9648504477847295,
+          "ratio_loss": 0.03343895318753579,
+          "mor_loss": 0.0,
+          "f_s0": 0.2526424632352941,
+          "overflow_rate": 0.7058823529411765,
+          "lr": 0.001
+        },
+        {
+          "step": 500,
+          "bytes_seen": 4094797,
+          "flops_seen": 225098088738133.34,
+          "wall_s": 19.800527415587567,
+          "train_lm_bpb": 2.4818874820113206,
+          "val_bpb": 2.6036327402064376,
+          "ratio_loss": 0.03887029715320643,
+          "mor_loss": 0.0,
+          "f_s0": 0.34520766314338236,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 0.001
+        },
+        {
+          "step": 1000,
+          "bytes_seen": 8189658,
+          "flops_seen": 450199695667200.0,
+          "wall_s": 39.9744065424311,
+          "train_lm_bpb": 2.5456896058284055,
+          "val_bpb": 2.4178602212620137,
+          "ratio_loss": 0.03781155584489598,
+          "mor_loss": 0.0,
+          "f_s0": 0.3375818589154412,
+          "overflow_rate": 0.9485294117647058,
+          "lr": 0.001
+        },
+        {
+          "step": 1500,
+          "bytes_seen": 12284535,
+          "flops_seen": 675302182144000.0,
+          "wall_s": 60.14413357467856,
+          "train_lm_bpb": 2.1341469891166143,
+          "val_bpb": 2.1223481561020776,
+          "ratio_loss": 0.03487945676726453,
+          "mor_loss": 0.0,
+          "f_s0": 0.2989071116727941,
+          "overflow_rate": 0.9191176470588235,
+          "lr": 0.00010200222717425403
+        }
+      ],
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.1223481561020776,
+          "mean_nll_nats": 1.4710996405687535,
+          "n_valid_tokens": 132020,
+          "n_raw_bytes": 132020,
+          "batches_scored": 17,
+          "ratio_loss": 0.03487945676726453,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.2989071116727941,
+            "mean_p_eff_G": 0.30120204672686457,
+            "overflow_rate": 0.9191176470588235,
+            "mean_chunk_count": 242.63970588235293,
+            "empirical_compression": 5.649951484858208,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.9995950454210454,
+            "depth_std": 0.5576628395054023,
+            "mean_exit_probs": [
+              0.0635158305136073,
+              0.20851120586982605,
+              0.3928350373087025,
+              0.33513792281041965
+            ],
+            "mean_entropy_nats": 1.0090655323982654,
+            "normalized_entropy": 0.7278869197614796,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              61657.701286764706,
+              62408.548713235294,
+              4187.674057904412,
+              3815.5322122012867
+            ],
+            "contraction_ratios": [
+              1.0121776746586524,
+              0.06710096844498982,
+              0.9111339993138454
+            ],
+            "mean_contraction_ratio": 0.6634708808058293,
+            "final_to_first_ratio": 0.061882492090575544,
+            "is_contracting": true,
+            "is_monotone_contracting": false
+          },
+          "coupling": {
+            "num_chunks": 32999,
+            "mean_chunk_len": 3.9908785114700445,
+            "mean_expected_depth": 2.9995950454210454,
+            "pearson_len_depth": -0.2843521137852742,
+            "spearman_len_depth": -0.9504962213650312,
+            "pearson_prob_depth": 0.058624106258581214,
+            "spearman_prob_depth": -0.013198725945359565
+          }
+        },
+        "fineweb_val": {
+          "bpb": 2.4001140277769175,
+          "mean_nll_nats": 1.6636322713759444,
+          "n_valid_tokens": 132278,
+          "n_raw_bytes": 132278,
+          "batches_scored": 17,
+          "ratio_loss": 0.035635295817080664,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.3115665211397059,
+            "mean_p_eff_G": 0.3129490911720923,
+            "overflow_rate": 0.9485294117647058,
+            "mean_chunk_count": 243.40441176470588,
+            "empirical_compression": 5.203160667251975,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 3.020370021006992,
+            "depth_std": 0.5433641641614538,
+            "mean_exit_probs": [
+              0.05913666832611535,
+              0.2029541447595272,
+              0.39631166686891495,
+              0.34159751563876933
+            ],
+            "mean_entropy_nats": 1.0075273252774066,
+            "normalized_entropy": 0.7267773378689181,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              62407.705882352944,
+              63169.04365808824,
+              4172.069967830882,
+              3814.571533203125
+            ],
+            "contraction_ratios": [
+              1.012199419366104,
+              0.06604611572739372,
+              0.9143114958799156
+            ],
+            "mean_contraction_ratio": 0.6641856769911377,
+            "final_to_first_ratio": 0.06112340582418001,
+            "is_contracting": true,
+            "is_monotone_contracting": false
+          }
+        },
+        "nemotron_code_val": {
+          "bpb": 1.8986004030717323,
+          "mean_nll_nats": 1.316009516399147,
+          "n_valid_tokens": 131769,
+          "n_raw_bytes": 131769,
+          "batches_scored": 17,
+          "ratio_loss": 0.033140271682949626,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.26546702665441174,
+            "mean_p_eff_G": 0.2717616516867351,
+            "overflow_rate": 0.8014705882352942,
+            "mean_chunk_count": 236.63235294117646,
+            "empirical_compression": 5.981008676422255,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.9616580707325504,
+            "depth_std": 0.5874734742491381,
+            "mean_exit_probs": [
+              0.0729396647036503,
+              0.21734357085668157,
+              0.3848357826257641,
+              0.3248809791095611
+            ],
+            "mean_entropy_nats": 1.0101044644730337,
+            "normalized_entropy": 0.728636350837524,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              61130.172334558825,
+              61871.13832720588,
+              4204.144502527573,
+              3816.731272977941
+            ],
+            "contraction_ratios": [
+              1.0121211173525215,
+              0.06795001055732854,
+              0.9078496875364974
+            ],
+            "mean_contraction_ratio": 0.6626402718154492,
+            "final_to_first_ratio": 0.062436128137990245,
+            "is_contracting": true,
+            "is_monotone_contracting": false
+          }
+        },
+        "enwik8_val": {
+          "bpb": 2.2321598373527283,
+          "mean_nll_nats": 1.5472152978201898,
+          "n_valid_tokens": 141145,
+          "n_raw_bytes": 141145,
+          "batches_scored": 18,
+          "ratio_loss": 0.03513388087352117,
+          "mor_loss": 0.0,
+          "s0_router": {
+            "boundary_rate_F": 0.3053927951388889,
+            "mean_p_eff_G": 0.3075589366821482,
+            "overflow_rate": 0.9513888888888888,
+            "mean_chunk_count": 245.30555555555554,
+            "empirical_compression": 4.667101543813873,
+            "m_cap": 256
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.9949361193260455,
+            "depth_std": 0.5664649736632067,
+            "mean_exit_probs": [
+              0.06543689169170926,
+              0.20935147029382836,
+              0.39005024874427435,
+              0.33516138520346406
+            ],
+            "mean_entropy_nats": 1.007145288105784,
+            "normalized_entropy": 0.7265017563024505,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              62717.35177951389,
+              63466.00217013889,
+              4175.507568359375,
+              3814.734320746528
+            ],
+            "contraction_ratios": [
+              1.011936894166975,
+              0.06579124926075736,
+              0.9135977502839012
+            ],
+            "mean_contraction_ratio": 0.6637752979038779,
+            "final_to_first_ratio": 0.06082422507502269,
+            "is_contracting": true,
+            "is_monotone_contracting": false
+          }
+        }
+      },
+      "checkpoint_path": "/data/agent/sleek/dl/r104_checkpoints/exp2_entropy_coupled.npz",
+      "completed_utc": "2026-12-22T20:29:01Z"
+    }
+  },
+  "updated_utc": "2026-12-22T20:29:02Z"
+}

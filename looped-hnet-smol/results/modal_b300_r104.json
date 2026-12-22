@@ -1,0 +1,735 @@
+{
+  "schema": "r104-modal-b300-v1",
+  "gpu": "NVIDIA B300 SXM6 AC",
+  "sm": "sm_103",
+  "vram_gib": 267.7,
+  "driver": "13.5",
+  "bundle_target": "sm_100f",
+  "bundle_kernel_cache_sha256": "35cc6d4f02d6f2358d008e2534bf1bd5f530b8fd6c79cf2001770ecaacb00832",
+  "zero_recompilation_on_sm103": true,
+  "airgap": {
+    "target": "sm_100f",
+    "sleek_ptx_offline": "1",
+    "sleek_aot_offline": "1",
+    "sleek_precompiled_only": "1",
+    "sleek_dsl_block": "torch",
+    "torch_imported": false,
+    "ptxas_in_path": false,
+    "nvcc_in_path": false,
+    "ptxas_invocations": 0,
+    "cute_runtime_preloaded": true,
+    "kernel_cache_root": "/tmp/r104_cache_35cc6d4f02d6"
+  },
+  "worker_elapsed_s": 24.09,
+  "decode_2d": {
+    "target": "sm_100f",
+    "target_name": "B300",
+    "kv_mode": "shared_terminal",
+    "seq_len": 64,
+    "seed": 2026,
+    "max_conditional_depth": 1,
+    "all_zero_bit_parity": true,
+    "summary_sha256": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132",
+    "runs": [
+      {
+        "label": "s1_r1_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 1,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "kernel": 2,
+          "child_graph": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 1.0,
+        "total_core_iters": 31,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "257734bb78f831bd4c1e2c0f5a4943ffaa6eed14c4f987b4569df71fc19c267c",
+        "logits_sha256_eager": "257734bb78f831bd4c1e2c0f5a4943ffaa6eed14c4f987b4569df71fc19c267c",
+        "trace_sha256": "e91d07d12430ef37b8434579efc596a852224bcf1c2e29761d99a0baaf4920bc",
+        "us_per_byte": 214.686,
+        "eager_us_per_byte": 2059.38,
+        "bytes_per_sec": 4657.97,
+        "eager_bytes_per_sec": 485.58,
+        "speedup_vs_eager": 9.593
+      },
+      {
+        "label": "s1_r2_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 2,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "conditional": 2,
+          "kernel": 2,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 62,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "logits_sha256_eager": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "trace_sha256": "cc668322d3e010df541dbdc4575c8dde845038e0110195111786333e244df21a",
+        "us_per_byte": 288.19,
+        "eager_us_per_byte": 2437.426,
+        "bytes_per_sec": 3469.94,
+        "eager_bytes_per_sec": 410.27,
+        "speedup_vs_eager": 8.458
+      },
+      {
+        "label": "s1_r4_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 4,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "conditional": 2,
+          "kernel": 2,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 4.0,
+        "total_core_iters": 124,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7720c9e28dee5ed2460dd6762909954eaab55088e3901402c4ed2ca9e77bd75e",
+        "logits_sha256_eager": "7720c9e28dee5ed2460dd6762909954eaab55088e3901402c4ed2ca9e77bd75e",
+        "trace_sha256": "3fdf17bc37ca84279898f41c897178a19072e3455b2e78e3ecc911514e813345",
+        "us_per_byte": 435.214,
+        "eager_us_per_byte": 3118.749,
+        "bytes_per_sec": 2297.72,
+        "eager_bytes_per_sec": 320.64,
+        "speedup_vs_eager": 7.166
+      },
+      {
+        "label": "s1_r7_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "kernel": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 217,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "logits_sha256_eager": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "trace_sha256": "c3afb0d474f1d2d57ceca88191aa9056201bbd5f4f9b188ffe402978a0107664",
+        "us_per_byte": 655.622,
+        "eager_us_per_byte": 4152.86,
+        "bytes_per_sec": 1525.27,
+        "eager_bytes_per_sec": 240.8,
+        "speedup_vs_eager": 6.334
+      },
+      {
+        "label": "s1_r7_fixed_l2off",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": false,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "kernel": 2,
+          "child_graph": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 217,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "logits_sha256_eager": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "trace_sha256": "c3afb0d474f1d2d57ceca88191aa9056201bbd5f4f9b188ffe402978a0107664",
+        "us_per_byte": 655.512,
+        "eager_us_per_byte": 4094.673,
+        "bytes_per_sec": 1525.52,
+        "eager_bytes_per_sec": 244.22,
+        "speedup_vs_eager": 6.247
+      },
+      {
+        "label": "s1_r7_convergence_l2on",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "convergence",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "conditional": 2,
+          "child_graph": 2,
+          "kernel": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 62,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "logits_sha256_eager": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "trace_sha256": "cc668322d3e010df541dbdc4575c8dde845038e0110195111786333e244df21a",
+        "us_per_byte": 294.331,
+        "eager_us_per_byte": 2408.715,
+        "bytes_per_sec": 3397.53,
+        "eager_bytes_per_sec": 415.16,
+        "speedup_vs_eager": 8.184
+      },
+      {
+        "label": "s1_r7_ouro_l2on",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "ouro",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "kernel": 2,
+          "child_graph": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 3.6452,
+        "total_core_iters": 113,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "a3934040e19cc1883fd01ba2d01c099a3e48f1378f6c32cf63429501433d3b36",
+        "logits_sha256_eager": "a3934040e19cc1883fd01ba2d01c099a3e48f1378f6c32cf63429501433d3b36",
+        "trace_sha256": "ec1dad28162964f7cde700230c7b219d374c66546c665d6d873369fd5ac91954",
+        "us_per_byte": 407.746,
+        "eager_us_per_byte": 2953.676,
+        "bytes_per_sec": 2452.51,
+        "eager_bytes_per_sec": 338.56,
+        "speedup_vs_eager": 7.244
+      },
+      {
+        "label": "s2_r1_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 1,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "kernel": 4,
+          "conditional": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 1.0,
+        "total_core_iters": 15,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "637c72c069f30ca463120364d63038d7a9f2166087a72fd4557ff0cc42add496",
+        "logits_sha256_eager": "637c72c069f30ca463120364d63038d7a9f2166087a72fd4557ff0cc42add496",
+        "trace_sha256": "4a70a03c4c46f821b19da1e7459c9105a66ae439f31a0bf82923998e9cc8e449",
+        "us_per_byte": 222.267,
+        "eager_us_per_byte": 2122.895,
+        "bytes_per_sec": 4499.09,
+        "eager_bytes_per_sec": 471.05,
+        "speedup_vs_eager": 9.551
+      },
+      {
+        "label": "s2_r2_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 2,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "conditional": 4,
+          "kernel": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 30,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "logits_sha256_eager": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "trace_sha256": "eb889b033757fabaefea1999efd6fc603119c41f5d30290b202cdf9cfa247790",
+        "us_per_byte": 260.664,
+        "eager_us_per_byte": 2280.639,
+        "bytes_per_sec": 3836.36,
+        "eager_bytes_per_sec": 438.47,
+        "speedup_vs_eager": 8.749
+      },
+      {
+        "label": "s2_r4_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 4,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "kernel": 4,
+          "conditional": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 4.0,
+        "total_core_iters": 60,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "07bfdf52cc4bd0131400f3dfbeeaf501a9676e68f8e58beba78307b6a04ae940",
+        "logits_sha256_eager": "07bfdf52cc4bd0131400f3dfbeeaf501a9676e68f8e58beba78307b6a04ae940",
+        "trace_sha256": "e8908c60ae618c415b481c4c3f2ebfeed5e8c11283074a84e43002cacb2b7ef3",
+        "us_per_byte": 337.748,
+        "eager_us_per_byte": 2673.405,
+        "bytes_per_sec": 2960.79,
+        "eager_bytes_per_sec": 374.05,
+        "speedup_vs_eager": 7.915
+      },
+      {
+        "label": "s2_r7_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "conditional": 4,
+          "child_graph": 2,
+          "kernel": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 105,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "logits_sha256_eager": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "trace_sha256": "a4ab7510b2e2050dc228cde68d19075ae5108c2f0d653d85a8e6faf6cdc9249d",
+        "us_per_byte": 452.781,
+        "eager_us_per_byte": 3183.364,
+        "bytes_per_sec": 2208.57,
+        "eager_bytes_per_sec": 314.13,
+        "speedup_vs_eager": 7.031
+      },
+      {
+        "label": "s2_r7_fixed_l2off",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": false,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "kernel": 4,
+          "child_graph": 2,
+          "conditional": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 105,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "logits_sha256_eager": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "trace_sha256": "a4ab7510b2e2050dc228cde68d19075ae5108c2f0d653d85a8e6faf6cdc9249d",
+        "us_per_byte": 452.723,
+        "eager_us_per_byte": 3168.28,
+        "bytes_per_sec": 2208.86,
+        "eager_bytes_per_sec": 315.63,
+        "speedup_vs_eager": 6.998
+      },
+      {
+        "label": "s2_r7_convergence_l2on",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "convergence",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "kernel": 4,
+          "conditional": 4,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 30,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "logits_sha256_eager": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "trace_sha256": "eb889b033757fabaefea1999efd6fc603119c41f5d30290b202cdf9cfa247790",
+        "us_per_byte": 262.701,
+        "eager_us_per_byte": 2305.855,
+        "bytes_per_sec": 3806.61,
+        "eager_bytes_per_sec": 433.68,
+        "speedup_vs_eager": 8.777
+      },
+      {
+        "label": "s2_r7_ouro_l2on",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "ouro",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "conditional": 4,
+          "kernel": 4,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 4.1333,
+        "total_core_iters": 62,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7617cdd7b7f2cf62250432e5eda241ecd4f96d70dbfd12941a387852e4257a06",
+        "logits_sha256_eager": "7617cdd7b7f2cf62250432e5eda241ecd4f96d70dbfd12941a387852e4257a06",
+        "trace_sha256": "224aac70876584146c2bc86eef6630d2ad39823aab12010c868751a489f01421",
+        "us_per_byte": 349.581,
+        "eager_us_per_byte": 2657.829,
+        "bytes_per_sec": 2860.57,
+        "eager_bytes_per_sec": 376.25,
+        "speedup_vs_eager": 7.603
+      }
+    ],
+    "kv_collapse_table": {
+      "geometry": {
+        "num_dense_layers": 36,
+        "num_core_layers": 4,
+        "num_heads": 16,
+        "num_kv_heads": 4,
+        "head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "bpe_bytes_per_token": 4.0,
+        "hnet2_bytes_per_chunk": 9.0,
+        "seq_bytes": 16384,
+        "batch_size": 16
+      },
+      "rows": [
+        {
+          "architecture": "Dense-Byte-MHA-3B",
+          "kv_layers": 36,
+          "kv_elems_per_token": 4096,
+          "bytes_per_kv_token": 1.0,
+          "kv_bytes_per_raw_byte": 294912.0,
+          "kv_mib_at_b16_16kb": 73728.0,
+          "notes": "36L dense MHA on raw UTF-8 bytes (no GQA, no chunking, no looping)",
+          "vs_byte_mha_x": 1.0,
+          "vs_bpe_smol3_x": 0.062
+        },
+        {
+          "architecture": "BPE-SmolLM3-3B",
+          "kv_layers": 36,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 4.0,
+          "kv_bytes_per_raw_byte": 18432.0,
+          "kv_mib_at_b16_16kb": 4608.0,
+          "notes": "36L 4:1 GQA on BPE tokens (~4 bytes/token)",
+          "vs_byte_mha_x": 16.0,
+          "vs_bpe_smol3_x": 1.0
+        },
+        {
+          "architecture": "HNet2-SmolLM3-3B",
+          "kv_layers": 36,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 9.0,
+          "kv_bytes_per_raw_byte": 8192.0,
+          "kv_mib_at_b16_16kb": 2048.0,
+          "notes": "36L 4:1 GQA + 2-stage Mamba-2 Dynamic Chunking (~9 bytes/chunk, O(1) enc/dec state)",
+          "vs_byte_mha_x": 36.0,
+          "vs_bpe_smol3_x": 2.25
+        },
+        {
+          "architecture": "Looped-BPE-Smol-3B",
+          "kv_layers": 12,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 4.0,
+          "kv_bytes_per_raw_byte": 6144.0,
+          "kv_mib_at_b16_16kb": 1536.0,
+          "notes": "Prelude(4L) + Core(4L x 7 shared_terminal) + Coda(4L) = 12 KV layers on BPE",
+          "vs_byte_mha_x": 48.0,
+          "vs_bpe_smol3_x": 3.0
+        },
+        {
+          "architecture": "Looped-HNet2-Smol-3B (shared_terminal)",
+          "kv_layers": 4,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 9.0,
+          "kv_bytes_per_raw_byte": 910.2222,
+          "kv_mib_at_b16_16kb": 227.556,
+          "notes": "m4-[m1-Core(4L x 9 shared_terminal)-m1]-m4: only 4 KV layers at 9x chunk rate",
+          "vs_byte_mha_x": 324.0,
+          "vs_bpe_smol3_x": 20.25
+        },
+        {
+          "architecture": "Looped-HNet2-Smol-3B (looped_mla)",
+          "kv_layers": 4,
+          "kv_elems_per_token": 576,
+          "bytes_per_kv_token": 9.0,
+          "kv_bytes_per_raw_byte": 512.0,
+          "kv_mib_at_b16_16kb": 128.0,
+          "notes": "m4-[m1-Core(4L x 9 looped_mla 512+64)-m1]-m4: 9x spatial x 9x depth x MLA compression",
+          "vs_byte_mha_x": 576.0,
+          "vs_bpe_smol3_x": 36.0
+        }
+      ],
+      "shared_terminal_vs_byte_mha_x": 324.0,
+      "shared_terminal_vs_bpe_x": 20.25,
+      "looped_mla_vs_byte_mha_x": 576.0,
+      "looped_mla_vs_bpe_x": 36.0
+    },
+    "l2_residency_table": [
+      {
+        "preset": "decode2d_1stage_gpu",
+        "num_stages": 1,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 256,
+        "arena_bytes": 4461568,
+        "arena_mib": 4.255,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 6.65
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 3.38
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 2.22
+          }
+        }
+      },
+      {
+        "preset": "decode2d_2stage_gpu",
+        "num_stages": 2,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 384,
+        "arena_bytes": 10034688,
+        "arena_mib": 9.57,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 14.95
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 7.6
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 4.98
+          }
+        }
+      },
+      {
+        "preset": "decode2d_proxy_135m",
+        "num_stages": 2,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 576,
+        "arena_bytes": 28323072,
+        "arena_mib": 27.011,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 42.2
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 21.44
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 14.07
+          }
+        }
+      },
+      {
+        "preset": "decode2d_proxy_135m",
+        "num_stages": 2,
+        "kv_mode": "looped_mla",
+        "num_core_layers": 4,
+        "d_main": 576,
+        "arena_bytes": 33926400,
+        "arena_mib": 32.355,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 50.55
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 25.68
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 16.85
+          }
+        }
+      },
+      {
+        "preset": "decode2d_smol3_3b_plan",
+        "num_stages": 2,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 2048,
+        "arena_bytes": 624992256,
+        "arena_mib": 596.039,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 931.31
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 473.05
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 310.44
+          }
+        }
+      },
+      {
+        "preset": "decode2d_smol3_3b_plan",
+        "num_stages": 2,
+        "kv_mode": "looped_mla",
+        "num_core_layers": 4,
+        "d_main": 2048,
+        "arena_bytes": 835756032,
+        "arena_mib": 797.039,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 1245.37
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 632.57
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 415.12
+          }
+        }
+      }
+    ]
+  },
+  "smoke_looped_hnet1_smol": {
+    "variant": "looped_hnet1_smol",
+    "name": "looped_hnet1_smol_b200_60m_iso_flop",
+    "unique_params": 32294592,
+    "batch_size": 4,
+    "graph_parity": {
+      "passed": true,
+      "loss_bit_exact": true,
+      "mismatched_grads": [],
+      "max_abs_diff": 0.0,
+      "nodes": 1940
+    },
+    "smoke_steps": 3,
+    "smoke_losses": [
+      5.40815,
+      5.39903,
+      5.22078
+    ],
+    "smoke_eval_loss": 4.78473,
+    "smoke_ms_per_step": 25.458,
+    "cuda_graph": true,
+    "graph_nodes": 2346,
+    "total_accounted_bytes": 1802124992,
+    "total_accounted_mib": 1718.64,
+    "pass": true
+  },
+  "pass": true,
+  "git_sha_sleek": "025f642304fe",
+  "git_sha_experiments": "8f037d57c2b4",
+  "modal_wall_s": 33.04,
+  "usd_per_s": 0.0025,
+  "modal_est_usd": 0.0826,
+  "cross_card_decode_parity": {
+    "cards_present": [
+      "B200",
+      "B300",
+      "RTX_5070_Ti"
+    ],
+    "way_count": 3,
+    "summary_sha256_by_card": {
+      "RTX_5070_Ti": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132",
+      "B200": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132",
+      "B300": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132"
+    },
+    "common_cases_checked": 14,
+    "all_match": true,
+    "mismatches": {}
+  }
+}

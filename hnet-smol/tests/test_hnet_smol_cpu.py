@@ -67,6 +67,7 @@ CoreBlockProtocol = _mdl_mod.CoreBlockProtocol
 DenseSmolCore = _mdl_mod.DenseSmolCore
 HNetSmolModel = _mdl_mod.HNetSmolModel
 LoopedSmolCore = _mdl_mod.LoopedSmolCore
+SmolCoreHNetAdapter = _mdl_mod.SmolCoreHNetAdapter
 SmolDynamicDocCore = _mdl_mod.SmolDynamicDocCore
 build_looped_smol_core = _mdl_mod.build_looped_smol_core
 plan_vram_matrix = _mdl_mod.plan_vram_matrix
@@ -606,6 +607,142 @@ def test_round104_looped_hnet2_smol_interop() -> None:
     assert float(np.linalg.norm(grads["s0_router_W_q"])) > 0.0
     assert float(np.linalg.norm(grads["s1_router_W_q"])) > 0.0
     assert float(np.linalg.norm(grads["core_adapt_norm"])) > 0.0
+
+
+@pytest.mark.parametrize("use_ouro", [False, True])
+def test_round104_looped_hnet_smol_dynamic_doc_mask_isolation(use_ouro: bool) -> None:
+    """``HNetSmolModel(..., core=looped_core, use_dynamic_doc_mask=True)`` matches the ``float64``
+    oracle (``< 1e-6``), passes central-FD ``check_grad``, and strictly isolates packed multi-doc
+    coarse chunks & ``-1`` padded tails across all loop iterations.
+    """
+    cfg = _compact_hnet1_smol_gradcheck_cfg(seq_len=16, max_chunks=10, ste_mode="exact_c")
+    looped_core = build_looped_smol_core(
+        cfg,
+        loop_depth=2,
+        use_input_injection=True,
+        use_ouro_exit_gate=use_ouro,
+    )
+    assert isinstance(looped_core, LoopedSmolCore)
+    assert isinstance(looped_core, CoreBlockProtocol)
+    assert SmolCoreHNetAdapter(looped_core)._use_dynamic_doc_mask is False
+
+    model = HNetSmolModel(cfg, core=looped_core, use_dynamic_doc_mask=True)
+    assert model.adapter is not None
+    assert model.adapter._use_dynamic_doc_mask is True
+    params = model.init_params(seed=31)
+
+    # 1. Packed 2-document byte sequence (doc 0 = bytes 0..7, doc 1 = bytes 8..15)
+    doc_id = np.array([[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]], dtype=np.int32)
+    raw_a = np.frombuffer(b"aaabbbccdddeeeffg", dtype=np.uint8)[:17].astype(np.int32)
+    batch_a = model.prepare_batch_numpy(raw_a, doc_id=doc_id)
+
+    # Exact float64 oracle parity (< 1e-6)
+    step_f64 = model.build_step(batch_size=1, dtype="float64")
+    step_f64.slab_plan.verify_no_overlap()
+    p64 = {k: np.asarray(v, dtype=np.float64) for k, v in params.items()}
+    loss_ag, _ = step_f64.run_numpy({**batch_a, **p64})
+    ref_a = model.forward_ref_f64(
+        params,
+        batch_a["input_ids"],
+        doc_id=batch_a["doc_id"],
+        rope_cos=batch_a["rope_cos"],
+        rope_sin=batch_a["rope_sin"],
+        target_ids=batch_a["target_ids"],
+    )
+    chunk_docs = ref_a["stages"][0]["chunk_doc_id"][0]
+    assert np.any(chunk_docs == 0) and np.any(chunk_docs == 1) and np.any(chunk_docs == -1)
+    assert abs(float(loss_ag) - float(ref_a["loss"])) < 1e-6
+
+    # Central-FD check_grad across all parameters with dynamic doc mask active
+    _check_all_params_grad(model, params, batch_a)
+
+    # 2. End-to-end packed 2-doc byte isolation: changing doc 1 bytes causes ZERO change in doc 0 output
+    raw_b = np.frombuffer(b"aaabbbccZZZZZZZZ!", dtype=np.uint8)[:17].astype(np.int32)
+    batch_b = model.prepare_batch_numpy(raw_b, doc_id=doc_id)
+    ref_b = model.forward_ref_f64(
+        params,
+        batch_b["input_ids"],
+        doc_id=batch_b["doc_id"],
+        rope_cos=batch_b["rope_cos"],
+        rope_sin=batch_b["rope_sin"],
+        target_ids=batch_b["target_ids"],
+    )
+    assert float(np.max(np.abs(ref_a["logits"][0, :8] - ref_b["logits"][0, :8]))) == 0.0
+    assert float(np.max(np.abs(ref_a["logits"][0, 8:] - ref_b["logits"][0, 8:]))) > 1e-3
+
+    # Confirm dynamic doc mask actively blocks doc 0 -> doc 1 coarse attention vs unmasked adapter
+    model_unmasked = HNetSmolModel(cfg, core=looped_core, use_dynamic_doc_mask=False)
+    ref_unmasked = model_unmasked.forward_ref_f64(
+        params,
+        batch_a["input_ids"],
+        doc_id=batch_a["doc_id"],
+        rope_cos=batch_a["rope_cos"],
+        rope_sin=batch_a["rope_sin"],
+        target_ids=batch_a["target_ids"],
+    )
+    assert float(np.max(np.abs(ref_a["logits"][0, :8] - ref_unmasked["logits"][0, :8]))) == 0.0
+    assert float(np.max(np.abs(ref_a["logits"][0, 8:] - ref_unmasked["logits"][0, 8:]))) > 1e-4
+
+    # 3. Direct coarse-slot forward & backward isolation in LoopedSmolCore (doc 0 + -1 tail -> doc 1)
+    adapter_params = model.adapter.init_params(seed=37)
+    chunk_doc_id = np.array([[0, 0, 0, 0, 1, 1, 1, 1, -1, -1]], dtype=np.int32)
+    rng = np.random.default_rng(37)
+    x_a = rng.normal(0.0, 0.5, size=(1, 10, cfg.hidden_size)).astype(np.float64)
+    x_b = x_a.copy()
+    x_b[:, :4, :] = rng.normal(5.0, 2.0, size=(1, 4, cfg.hidden_size))
+    x_b[:, 8:, :] = rng.normal(-7.0, 3.0, size=(1, 2, cfg.hidden_size))
+
+    cos, sin = ag.rope_cos_sin(10, cfg.head_dim, theta=cfg.rope_theta)
+    out_a = model.adapter.forward_numpy(x_a, doc_id=chunk_doc_id, params=adapter_params, rope_cos=cos, rope_sin=sin)
+    out_b = model.adapter.forward_numpy(x_b, doc_id=chunk_doc_id, params=adapter_params, rope_cos=cos, rope_sin=sin)
+    assert float(np.max(np.abs(out_a[0, :4] - out_b[0, :4]))) > 1e-2
+    assert float(np.max(np.abs(out_a[0, 4:8] - out_b[0, 4:8]))) < 1e-14
+
+    # Traced AutogradStep forward & backward zero leakage into doc 0 and -1 padded tail
+    p_specs = model.adapter.param_specs(dtype="float32")
+    all_specs = {
+        "x": ((1, 10, cfg.hidden_size), "float32"),
+        "doc_id": ((1, 10), "int32"),
+        "rope_cos": ((10, cfg.head_dim // 2), "float32"),
+        "rope_sin": ((10, cfg.head_dim // 2), "float32"),
+        "mask": ((1, 10, cfg.hidden_size), "float32"),
+        "tgt": ((1, 10, cfg.hidden_size), "float32"),
+        **p_specs,
+    }
+    arg_names = list(all_specs.keys())
+
+    def _doc1_loss(*args: ag.Var) -> ag.Var:
+        kw = dict(zip(arg_names, args, strict=True))
+        p_vars = {k: kw[k] for k in p_specs}
+        y = model.adapter(
+            kw["x"],
+            doc_id=kw["doc_id"],
+            params=p_vars,
+            rope_cos=kw["rope_cos"],
+            rope_sin=kw["rope_sin"],
+        )
+        return ag.mse_loss(ag.mul(y, kw["mask"]), kw["tgt"])
+
+    step_iso = ag.value_and_grad(_doc1_loss, specs=all_specs, argnums=(0,), name=f"test_looped_doc_iso_{int(use_ouro)}")
+    step_iso.slab_plan.verify_no_overlap()
+    doc1_mask = np.zeros((1, 10, cfg.hidden_size), dtype=np.float32)
+    doc1_mask[:, 4:8, :] = 1.0
+    doc1_tgt = rng.normal(0.0, 1.0, size=(1, 10, cfg.hidden_size)).astype(np.float32) * doc1_mask
+    _, grads_iso = step_iso.run_numpy(
+        {
+            "x": x_a.astype(np.float32),
+            "doc_id": chunk_doc_id,
+            "rope_cos": cos,
+            "rope_sin": sin,
+            "mask": doc1_mask,
+            "tgt": doc1_tgt,
+            **adapter_params,
+        }
+    )
+    dx = grads_iso["x"]
+    assert float(np.max(np.abs(dx[:, :4, :]))) == 0.0
+    assert float(np.max(np.abs(dx[:, 8:, :]))) == 0.0
+    assert float(np.max(np.abs(dx[:, 4:8, :]))) > 1e-3
 
 
 # ---------------------------------------------------------------------------

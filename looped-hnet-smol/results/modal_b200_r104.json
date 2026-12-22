@@ -1,0 +1,1907 @@
+{
+  "schema": "r104-modal-b200-v1",
+  "gpu": "NVIDIA B200",
+  "sm": "sm_100",
+  "vram_gib": 178.36,
+  "driver": "13.5",
+  "bundle_target": "sm_100f",
+  "bundle_kernel_cache_sha256": "35cc6d4f02d6f2358d008e2534bf1bd5f530b8fd6c79cf2001770ecaacb00832",
+  "airgap": {
+    "target": "sm_100f",
+    "sleek_ptx_offline": "1",
+    "sleek_aot_offline": "1",
+    "sleek_precompiled_only": "1",
+    "sleek_dsl_block": "torch",
+    "torch_imported": false,
+    "ptxas_in_path": false,
+    "nvcc_in_path": false,
+    "ptxas_invocations": 0,
+    "cute_runtime_preloaded": true,
+    "kernel_cache_root": "/tmp/r104_cache_35cc6d4f02d6"
+  },
+  "worker_elapsed_s": 78.38,
+  "part_a_b200_60m_iso_flop": {
+    "scale": "b200_60m",
+    "budget": "iso_flop",
+    "variants": [
+      "bpe_smol",
+      "looped_bpe_smol",
+      "hnet1_smol",
+      "looped_hnet1_smol",
+      "looped_hnet1_smol_ec",
+      "looped_hnet2_smol"
+    ],
+    "steps": 250,
+    "batch_size": 4,
+    "iso_flop_min_mflops_per_byte": 113.248,
+    "iso_flop_max_mflops_per_byte": 114.248,
+    "iso_flop_spread_pct": 0.883,
+    "data_prep_s": 0.55,
+    "eval_split_stats": {
+      "mixed_val": {
+        "num_docs": 39,
+        "total_span_bytes": 132059,
+        "byte_batches": 17,
+        "bpe_batches": 16,
+        "byte_valid_tokens": 132020,
+        "byte_raw_bytes": 132020,
+        "bpe_valid_tokens": 39630,
+        "bpe_raw_bytes": 131928,
+        "bpe_span_bytes": 132059,
+        "bytes_per_token": 3.328993186979561,
+        "tokens_per_byte": 0.3003911224304166
+      },
+      "fineweb_val": {
+        "num_docs": 37,
+        "total_span_bytes": 66165,
+        "byte_batches": 9,
+        "bpe_batches": 8,
+        "byte_valid_tokens": 66128,
+        "byte_raw_bytes": 66128,
+        "bpe_valid_tokens": 18511,
+        "bpe_raw_bytes": 66083,
+        "bpe_span_bytes": 66165,
+        "bytes_per_token": 3.569931392145211,
+        "tokens_per_byte": 0.2801174280828655
+      },
+      "nemotron_code_val": {
+        "num_docs": 21,
+        "total_span_bytes": 69778,
+        "byte_batches": 9,
+        "bpe_batches": 9,
+        "byte_valid_tokens": 69757,
+        "byte_raw_bytes": 69757,
+        "bpe_valid_tokens": 22341,
+        "bpe_raw_bytes": 69686,
+        "bpe_span_bytes": 69778,
+        "bytes_per_token": 3.119197887292422,
+        "tokens_per_byte": 0.3205952415119249
+      },
+      "enwik8_val": {
+        "num_docs": 2,
+        "total_span_bytes": 75239,
+        "byte_batches": 10,
+        "bpe_batches": 10,
+        "byte_valid_tokens": 75237,
+        "byte_raw_bytes": 75237,
+        "bpe_valid_tokens": 23178,
+        "bpe_raw_bytes": 75235,
+        "bpe_span_bytes": 75239,
+        "bytes_per_token": 3.245966002243507,
+        "tokens_per_byte": 0.3080746992756031
+      }
+    },
+    "results": {
+      "bpe_smol": {
+        "variant": "bpe_smol",
+        "name": "bpe_smol_b200_60m_iso_flop",
+        "unique_params": 56638208,
+        "unique_params_m": 56.638,
+        "effective_transformer_depth": 8,
+        "loop_depth": 1,
+        "seq_len": 640,
+        "main_seq_len": 640,
+        "mflops_per_byte": 114.248,
+        "steps": 250,
+        "batch_size": 4,
+        "total_train_bytes": 2092864,
+        "total_train_tokens": 639497,
+        "trainer_init_s": 3.42,
+        "ms_per_step": 9.47,
+        "train_bytes_per_sec": 884009.8,
+        "eval_step_ms": 2.06,
+        "cuda_graph": true,
+        "graph_nodes": 1086,
+        "total_accounted_bytes": 1615890580,
+        "total_accounted_mib": 1541.03,
+        "params_bytes": 113276416,
+        "grads_bytes": 226552832,
+        "slab_peak_bytes": 595968000,
+        "slab_savings_pct": 81.2,
+        "optimizer_state_bytes": 679691904,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 757
+        },
+        "train_loss_start": 9.18106,
+        "train_loss_end": 6.80929,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 9.18106,
+            "lr": 2e-05
+          },
+          {
+            "step": 5,
+            "loss": 8.54978,
+            "lr": 0.0001
+          },
+          {
+            "step": 10,
+            "loss": 8.2754,
+            "lr": 0.0002
+          },
+          {
+            "step": 25,
+            "loss": 7.12196,
+            "lr": 0.0005
+          },
+          {
+            "step": 50,
+            "loss": 7.52224,
+            "lr": 0.0005
+          },
+          {
+            "step": 75,
+            "loss": 7.02456,
+            "lr": 0.0005
+          },
+          {
+            "step": 100,
+            "loss": 7.13367,
+            "lr": 0.0005
+          },
+          {
+            "step": 125,
+            "loss": 6.65367,
+            "lr": 0.0005
+          },
+          {
+            "step": 150,
+            "loss": 6.09372,
+            "lr": 0.0005
+          },
+          {
+            "step": 175,
+            "loss": 7.01013,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 6.97792,
+            "lr": 0.0005
+          },
+          {
+            "step": 225,
+            "loss": 6.23475,
+            "lr": 0.000219
+          },
+          {
+            "step": 250,
+            "loss": 6.80929,
+            "lr": 6.6e-06
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 2.68593,
+          "fineweb_val": 2.77736,
+          "nemotron_code_val": 2.46747,
+          "enwik8_val": 2.9412
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 2.68593,
+            "lm_loss_nats": 6.19773,
+            "valid_tokens": 39630,
+            "raw_bytes": 131928,
+            "eval_batches": 16,
+            "eval_step_ms": 2.06,
+            "mode": "bpe"
+          },
+          "fineweb_val": {
+            "bpb": 2.77736,
+            "lm_loss_nats": 6.87256,
+            "valid_tokens": 18511,
+            "raw_bytes": 66083,
+            "eval_batches": 8,
+            "eval_step_ms": 2.061,
+            "mode": "bpe"
+          },
+          "nemotron_code_val": {
+            "bpb": 2.46747,
+            "lm_loss_nats": 5.33483,
+            "valid_tokens": 22341,
+            "raw_bytes": 69686,
+            "eval_batches": 9,
+            "eval_step_ms": 2.043,
+            "mode": "bpe"
+          },
+          "enwik8_val": {
+            "bpb": 2.9412,
+            "lm_loss_nats": 6.61749,
+            "valid_tokens": 23178,
+            "raw_bytes": 75235,
+            "eval_batches": 10,
+            "eval_step_ms": 2.047,
+            "mode": "bpe"
+          }
+        },
+        "router_health": {
+          "lm_loss": 6.165743350982666,
+          "ratio_loss": 0.0,
+          "mor_loss": 0.0,
+          "stages": {},
+          "depth": {},
+          "contraction": null
+        },
+        "pass": true
+      },
+      "looped_bpe_smol": {
+        "variant": "looped_bpe_smol",
+        "name": "looped_bpe_smol_b200_60m_iso_flop",
+        "unique_params": 31465984,
+        "unique_params_m": 31.466,
+        "effective_transformer_depth": 8,
+        "loop_depth": 2,
+        "seq_len": 640,
+        "main_seq_len": 640,
+        "mflops_per_byte": 114.248,
+        "steps": 250,
+        "batch_size": 4,
+        "total_train_bytes": 2092864,
+        "total_train_tokens": 639497,
+        "trainer_init_s": 2.04,
+        "ms_per_step": 13.764,
+        "train_bytes_per_sec": 608231.4,
+        "eval_step_ms": 6.776,
+        "cuda_graph": true,
+        "graph_nodes": 1001,
+        "total_accounted_bytes": 1170695836,
+        "total_accounted_mib": 1116.46,
+        "params_bytes": 62931968,
+        "grads_bytes": 125863936,
+        "slab_peak_bytes": 603852800,
+        "slab_savings_pct": 82.0,
+        "optimizer_state_bytes": 377625216,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 829
+        },
+        "train_loss_start": 12.5266,
+        "train_loss_end": 7.72197,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 12.5266,
+            "lr": 2e-05
+          },
+          {
+            "step": 5,
+            "loss": 11.67773,
+            "lr": 0.0001
+          },
+          {
+            "step": 10,
+            "loss": 8.8288,
+            "lr": 0.0002
+          },
+          {
+            "step": 25,
+            "loss": 7.33129,
+            "lr": 0.0005
+          },
+          {
+            "step": 50,
+            "loss": 7.79277,
+            "lr": 0.0005
+          },
+          {
+            "step": 75,
+            "loss": 7.48569,
+            "lr": 0.0005
+          },
+          {
+            "step": 100,
+            "loss": 7.70612,
+            "lr": 0.0005
+          },
+          {
+            "step": 125,
+            "loss": 7.21913,
+            "lr": 0.0005
+          },
+          {
+            "step": 150,
+            "loss": 7.28163,
+            "lr": 0.0005
+          },
+          {
+            "step": 175,
+            "loss": 7.46383,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 7.78101,
+            "lr": 0.0005
+          },
+          {
+            "step": 225,
+            "loss": 7.37373,
+            "lr": 0.000219
+          },
+          {
+            "step": 250,
+            "loss": 7.72197,
+            "lr": 6.6e-06
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 3.14241,
+          "fineweb_val": 3.06577,
+          "nemotron_code_val": 3.12633,
+          "enwik8_val": 3.34945
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 3.14241,
+            "lm_loss_nats": 7.25105,
+            "valid_tokens": 39630,
+            "raw_bytes": 131928,
+            "eval_batches": 16,
+            "eval_step_ms": 6.776,
+            "mode": "bpe"
+          },
+          "fineweb_val": {
+            "bpb": 3.06577,
+            "lm_loss_nats": 7.58622,
+            "valid_tokens": 18511,
+            "raw_bytes": 66083,
+            "eval_batches": 8,
+            "eval_step_ms": 6.778,
+            "mode": "bpe"
+          },
+          "nemotron_code_val": {
+            "bpb": 3.12633,
+            "lm_loss_nats": 6.75932,
+            "valid_tokens": 22341,
+            "raw_bytes": 69686,
+            "eval_batches": 9,
+            "eval_step_ms": 6.755,
+            "mode": "bpe"
+          },
+          "enwik8_val": {
+            "bpb": 3.34945,
+            "lm_loss_nats": 7.53604,
+            "valid_tokens": 23178,
+            "raw_bytes": 75235,
+            "eval_batches": 10,
+            "eval_step_ms": 6.753,
+            "mode": "bpe"
+          }
+        },
+        "router_health": {
+          "lm_loss": 7.075578689575195,
+          "ratio_loss": 0.0,
+          "mor_loss": 0.0,
+          "stages": {},
+          "depth": {
+            "loop_depth": 2,
+            "mean_expected_depth": 2.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 2.7631021115928546e-11,
+            "normalized_entropy": 3.9863137138648344e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 2,
+            "step_deltas": [
+              2675.288330078125,
+              431.65869140625
+            ],
+            "contraction_ratios": [
+              0.16135034364450895
+            ],
+            "mean_contraction_ratio": 0.16135034364450895,
+            "final_to_first_ratio": 0.16135034364450895,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "pass": true
+      },
+      "hnet1_smol": {
+        "variant": "hnet1_smol",
+        "name": "hnet1_smol_b200_60m_iso_flop",
+        "unique_params": 89717696,
+        "unique_params_m": 89.718,
+        "effective_transformer_depth": 12,
+        "loop_depth": 1,
+        "seq_len": 2048,
+        "main_seq_len": 512,
+        "mflops_per_byte": 113.947,
+        "steps": 250,
+        "batch_size": 4,
+        "total_train_bytes": 2047507,
+        "total_train_tokens": 2047507,
+        "trainer_init_s": 4.53,
+        "ms_per_step": 21.126,
+        "train_bytes_per_sec": 387669.8,
+        "eval_step_ms": 4.945,
+        "cuda_graph": true,
+        "graph_nodes": 2531,
+        "total_accounted_bytes": 2826254516,
+        "total_accounted_mib": 2695.33,
+        "params_bytes": 179435776,
+        "grads_bytes": 358870784,
+        "slab_peak_bytes": 1210838528,
+        "slab_savings_pct": 85.4,
+        "optimizer_state_bytes": 1076625024,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 1808
+        },
+        "train_loss_start": 5.67721,
+        "train_loss_end": 1.87686,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 5.67721,
+            "lr": 2e-05
+          },
+          {
+            "step": 5,
+            "loss": 4.68298,
+            "lr": 0.0001
+          },
+          {
+            "step": 10,
+            "loss": 4.31751,
+            "lr": 0.0002
+          },
+          {
+            "step": 25,
+            "loss": 3.51471,
+            "lr": 0.0005
+          },
+          {
+            "step": 50,
+            "loss": 2.92568,
+            "lr": 0.0005
+          },
+          {
+            "step": 75,
+            "loss": 2.77361,
+            "lr": 0.0005
+          },
+          {
+            "step": 100,
+            "loss": 2.80835,
+            "lr": 0.0005
+          },
+          {
+            "step": 125,
+            "loss": 2.40195,
+            "lr": 0.0005
+          },
+          {
+            "step": 150,
+            "loss": 2.53319,
+            "lr": 0.0005
+          },
+          {
+            "step": 175,
+            "loss": 2.15938,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 2.34792,
+            "lr": 0.0005
+          },
+          {
+            "step": 225,
+            "loss": 2.05536,
+            "lr": 0.000219
+          },
+          {
+            "step": 250,
+            "loss": 1.87686,
+            "lr": 6.6e-06
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 2.99375,
+          "fineweb_val": 3.04548,
+          "nemotron_code_val": 2.79485,
+          "enwik8_val": 3.18458
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 2.99375,
+            "lm_loss_nats": 2.07511,
+            "valid_tokens": 132020,
+            "raw_bytes": 132020,
+            "eval_batches": 17,
+            "eval_step_ms": 4.945,
+            "mode": "byte"
+          },
+          "fineweb_val": {
+            "bpb": 3.04548,
+            "lm_loss_nats": 2.11096,
+            "valid_tokens": 66128,
+            "raw_bytes": 66128,
+            "eval_batches": 9,
+            "eval_step_ms": 4.948,
+            "mode": "byte"
+          },
+          "nemotron_code_val": {
+            "bpb": 2.79485,
+            "lm_loss_nats": 1.93724,
+            "valid_tokens": 69757,
+            "raw_bytes": 69757,
+            "eval_batches": 9,
+            "eval_step_ms": 4.946,
+            "mode": "byte"
+          },
+          "enwik8_val": {
+            "bpb": 3.18458,
+            "lm_loss_nats": 2.20738,
+            "valid_tokens": 75237,
+            "raw_bytes": 75237,
+            "eval_batches": 10,
+            "eval_step_ms": 4.928,
+            "mode": "byte"
+          }
+        },
+        "router_health": {
+          "lm_loss": 2.378192901611328,
+          "ratio_loss": 0.03138548135757446,
+          "mor_loss": 0.0,
+          "stages": {
+            "s0": {
+              "mean_p_eff": 0.041566937463358045,
+              "p_eff_std": 0.1285170302957579,
+              "boundary_rate_F": 0.0244140625,
+              "empirical_compression": 40.96,
+              "target_ratio": 6.0,
+              "ratio_error": 34.96,
+              "mean_chunk_count": 50.0,
+              "m_cap": 512,
+              "capacity_utilization": 0.09765625,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 200.0,
+              "collapsed": false
+            }
+          },
+          "depth": {},
+          "contraction": null
+        },
+        "pass": true
+      },
+      "looped_hnet1_smol": {
+        "variant": "looped_hnet1_smol",
+        "name": "looped_hnet1_smol_b200_60m_iso_flop",
+        "unique_params": 32294592,
+        "unique_params_m": 32.295,
+        "effective_transformer_depth": 12,
+        "loop_depth": 3,
+        "seq_len": 2048,
+        "main_seq_len": 512,
+        "mflops_per_byte": 113.947,
+        "steps": 250,
+        "batch_size": 4,
+        "total_train_bytes": 2047507,
+        "total_train_tokens": 2047507,
+        "trainer_init_s": 3.18,
+        "ms_per_step": 24.664,
+        "train_bytes_per_sec": 332068.3,
+        "eval_step_ms": 9.641,
+        "cuda_graph": true,
+        "graph_nodes": 2346,
+        "total_accounted_bytes": 1802124992,
+        "total_accounted_mib": 1718.64,
+        "params_bytes": 64589568,
+        "grads_bytes": 129178368,
+        "slab_peak_bytes": 1220300288,
+        "slab_savings_pct": 85.9,
+        "optimizer_state_bytes": 387547776,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 1940
+        },
+        "train_loss_start": 5.40815,
+        "train_loss_end": 1.89125,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 5.40815,
+            "lr": 2e-05
+          },
+          {
+            "step": 5,
+            "loss": 4.62874,
+            "lr": 0.0001
+          },
+          {
+            "step": 10,
+            "loss": 4.25875,
+            "lr": 0.0002
+          },
+          {
+            "step": 25,
+            "loss": 3.51132,
+            "lr": 0.0005
+          },
+          {
+            "step": 50,
+            "loss": 2.9376,
+            "lr": 0.0005
+          },
+          {
+            "step": 75,
+            "loss": 2.76898,
+            "lr": 0.0005
+          },
+          {
+            "step": 100,
+            "loss": 2.77918,
+            "lr": 0.0005
+          },
+          {
+            "step": 125,
+            "loss": 2.40947,
+            "lr": 0.0005
+          },
+          {
+            "step": 150,
+            "loss": 2.5244,
+            "lr": 0.0005
+          },
+          {
+            "step": 175,
+            "loss": 2.17506,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 2.33578,
+            "lr": 0.0005
+          },
+          {
+            "step": 225,
+            "loss": 2.08477,
+            "lr": 0.000219
+          },
+          {
+            "step": 250,
+            "loss": 1.89125,
+            "lr": 6.6e-06
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 3.00608,
+          "fineweb_val": 3.07326,
+          "nemotron_code_val": 2.79836,
+          "enwik8_val": 3.19354
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 3.00608,
+            "lm_loss_nats": 2.08365,
+            "valid_tokens": 132020,
+            "raw_bytes": 132020,
+            "eval_batches": 17,
+            "eval_step_ms": 9.641,
+            "mode": "byte"
+          },
+          "fineweb_val": {
+            "bpb": 3.07326,
+            "lm_loss_nats": 2.13022,
+            "valid_tokens": 66128,
+            "raw_bytes": 66128,
+            "eval_batches": 9,
+            "eval_step_ms": 9.322,
+            "mode": "byte"
+          },
+          "nemotron_code_val": {
+            "bpb": 2.79836,
+            "lm_loss_nats": 1.93967,
+            "valid_tokens": 69757,
+            "raw_bytes": 69757,
+            "eval_batches": 9,
+            "eval_step_ms": 9.382,
+            "mode": "byte"
+          },
+          "enwik8_val": {
+            "bpb": 3.19354,
+            "lm_loss_nats": 2.21359,
+            "valid_tokens": 75237,
+            "raw_bytes": 75237,
+            "eval_batches": 10,
+            "eval_step_ms": 9.681,
+            "mode": "byte"
+          }
+        },
+        "router_health": {
+          "lm_loss": 2.391763925552368,
+          "ratio_loss": 0.030696412548422813,
+          "mor_loss": 0.0,
+          "stages": {
+            "s0": {
+              "mean_p_eff": 0.039742418797686696,
+              "p_eff_std": 0.12441883471137581,
+              "boundary_rate_F": 0.0224609375,
+              "empirical_compression": 44.52173913043478,
+              "target_ratio": 6.0,
+              "ratio_error": 38.52173913043478,
+              "mean_chunk_count": 46.0,
+              "m_cap": 512,
+              "capacity_utilization": 0.08984375,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 184.0,
+              "collapsed": false
+            }
+          },
+          "depth": {
+            "loop_depth": 3,
+            "mean_expected_depth": 3.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 5.526204223185709e-11,
+            "normalized_entropy": 5.030167858294522e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 3,
+            "step_deltas": [
+              4685.80517578125,
+              644.6740112304688,
+              10.050143241882324
+            ],
+            "contraction_ratios": [
+              0.13758019957007372,
+              0.015589496500254348
+            ],
+            "mean_contraction_ratio": 0.07658484803516404,
+            "final_to_first_ratio": 0.0021448060397019587,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "pass": true
+      },
+      "looped_hnet1_smol_ec": {
+        "variant": "looped_hnet1_smol_ec",
+        "name": "looped_hnet1_smol_b200_60m_iso_flop_ec",
+        "unique_params": 32294592,
+        "unique_params_m": 32.295,
+        "effective_transformer_depth": 12,
+        "loop_depth": 3,
+        "seq_len": 2048,
+        "main_seq_len": 512,
+        "mflops_per_byte": 113.947,
+        "steps": 250,
+        "batch_size": 4,
+        "total_train_bytes": 2047507,
+        "total_train_tokens": 2047507,
+        "trainer_init_s": 3.23,
+        "ms_per_step": 24.774,
+        "train_bytes_per_sec": 330596.3,
+        "eval_step_ms": 10.408,
+        "cuda_graph": true,
+        "graph_nodes": 2367,
+        "total_accounted_bytes": 1811586752,
+        "total_accounted_mib": 1727.66,
+        "params_bytes": 64589568,
+        "grads_bytes": 129178368,
+        "slab_peak_bytes": 1229762048,
+        "slab_savings_pct": 85.9,
+        "optimizer_state_bytes": 387547776,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 1961
+        },
+        "train_loss_start": 5.42029,
+        "train_loss_end": 1.92029,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 5.42029,
+            "lr": 2e-05
+          },
+          {
+            "step": 5,
+            "loss": 4.71891,
+            "lr": 0.0001
+          },
+          {
+            "step": 10,
+            "loss": 4.32047,
+            "lr": 0.0002
+          },
+          {
+            "step": 25,
+            "loss": 3.50313,
+            "lr": 0.0005
+          },
+          {
+            "step": 50,
+            "loss": 3.13613,
+            "lr": 0.0005
+          },
+          {
+            "step": 75,
+            "loss": 2.8744,
+            "lr": 0.0005
+          },
+          {
+            "step": 100,
+            "loss": 2.88314,
+            "lr": 0.0005
+          },
+          {
+            "step": 125,
+            "loss": 2.48359,
+            "lr": 0.0005
+          },
+          {
+            "step": 150,
+            "loss": 2.56486,
+            "lr": 0.0005
+          },
+          {
+            "step": 175,
+            "loss": 2.1975,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 2.36352,
+            "lr": 0.0005
+          },
+          {
+            "step": 225,
+            "loss": 2.10354,
+            "lr": 0.000219
+          },
+          {
+            "step": 250,
+            "loss": 1.92029,
+            "lr": 6.6e-06
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 3.02689,
+          "fineweb_val": 3.07982,
+          "nemotron_code_val": 2.83428,
+          "enwik8_val": 3.2037
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 3.02689,
+            "lm_loss_nats": 2.09808,
+            "valid_tokens": 132020,
+            "raw_bytes": 132020,
+            "eval_batches": 17,
+            "eval_step_ms": 10.408,
+            "mode": "byte"
+          },
+          "fineweb_val": {
+            "bpb": 3.07982,
+            "lm_loss_nats": 2.13477,
+            "valid_tokens": 66128,
+            "raw_bytes": 66128,
+            "eval_batches": 9,
+            "eval_step_ms": 10.479,
+            "mode": "byte"
+          },
+          "nemotron_code_val": {
+            "bpb": 2.83428,
+            "lm_loss_nats": 1.96457,
+            "valid_tokens": 69757,
+            "raw_bytes": 69757,
+            "eval_batches": 9,
+            "eval_step_ms": 9.913,
+            "mode": "byte"
+          },
+          "enwik8_val": {
+            "bpb": 3.2037,
+            "lm_loss_nats": 2.22063,
+            "valid_tokens": 75237,
+            "raw_bytes": 75237,
+            "eval_batches": 10,
+            "eval_step_ms": 10.39,
+            "mode": "byte"
+          }
+        },
+        "router_health": {
+          "lm_loss": 2.4079782962799072,
+          "ratio_loss": 0.03148374706506729,
+          "mor_loss": 0.0,
+          "stages": {
+            "s0": {
+              "mean_p_eff": 0.03692316636443138,
+              "p_eff_std": 0.13453342956475126,
+              "boundary_rate_F": 0.0260009765625,
+              "empirical_compression": 38.460093896713616,
+              "target_ratio": 6.0,
+              "ratio_error": 32.460093896713616,
+              "mean_chunk_count": 53.25,
+              "m_cap": 512,
+              "capacity_utilization": 0.10400390625,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 213.0,
+              "collapsed": false
+            }
+          },
+          "depth": {
+            "loop_depth": 3,
+            "mean_expected_depth": 2.0203819525545077,
+            "depth_std": 0.4942059063591121,
+            "mean_exit_probs": [
+              0.24050753357046298,
+              0.4986029817884517,
+              0.2608894851357138
+            ],
+            "mean_entropy_nats": 0.7190786658438345,
+            "normalized_entropy": 0.6545336086815499,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 3,
+            "step_deltas": [
+              9817.86328125,
+              7211.9091796875,
+              59.10942459106445
+            ],
+            "contraction_ratios": [
+              0.734570137420908,
+              0.008196085546604974
+            ],
+            "mean_contraction_ratio": 0.3713831114837565,
+            "final_to_first_ratio": 0.006020599686283134,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "pass": true
+      },
+      "looped_hnet2_smol": {
+        "variant": "looped_hnet2_smol",
+        "name": "looped_hnet2_smol_b200_60m_iso_flop",
+        "unique_params": 36911008,
+        "unique_params_m": 36.911,
+        "effective_transformer_depth": 16,
+        "loop_depth": 4,
+        "seq_len": 2048,
+        "main_seq_len": 384,
+        "mflops_per_byte": 113.248,
+        "steps": 250,
+        "batch_size": 4,
+        "total_train_bytes": 2047507,
+        "total_train_tokens": 2047507,
+        "trainer_init_s": 4.16,
+        "ms_per_step": 28.222,
+        "train_bytes_per_sec": 290195.6,
+        "eval_step_ms": 9.438,
+        "cuda_graph": true,
+        "graph_nodes": 3072,
+        "total_accounted_bytes": 2019066980,
+        "total_accounted_mib": 1925.53,
+        "params_bytes": 73822592,
+        "grads_bytes": 147644032,
+        "slab_peak_bytes": 1354136064,
+        "slab_savings_pct": 86.5,
+        "optimizer_state_bytes": 442945024,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 2597
+        },
+        "train_loss_start": 5.40399,
+        "train_loss_end": 1.80213,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 5.40399,
+            "lr": 2e-05
+          },
+          {
+            "step": 5,
+            "loss": 4.69578,
+            "lr": 0.0001
+          },
+          {
+            "step": 10,
+            "loss": 4.16153,
+            "lr": 0.0002
+          },
+          {
+            "step": 25,
+            "loss": 3.52003,
+            "lr": 0.0005
+          },
+          {
+            "step": 50,
+            "loss": 2.69488,
+            "lr": 0.0005
+          },
+          {
+            "step": 75,
+            "loss": 2.63771,
+            "lr": 0.0005
+          },
+          {
+            "step": 100,
+            "loss": 2.70821,
+            "lr": 0.0005
+          },
+          {
+            "step": 125,
+            "loss": 2.38912,
+            "lr": 0.0005
+          },
+          {
+            "step": 150,
+            "loss": 2.47905,
+            "lr": 0.0005
+          },
+          {
+            "step": 175,
+            "loss": 2.13155,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 2.2948,
+            "lr": 0.0005
+          },
+          {
+            "step": 225,
+            "loss": 2.02574,
+            "lr": 0.000219
+          },
+          {
+            "step": 250,
+            "loss": 1.80213,
+            "lr": 6.6e-06
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 2.90087,
+          "fineweb_val": 2.97401,
+          "nemotron_code_val": 2.68566,
+          "enwik8_val": 3.10301
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 2.90087,
+            "lm_loss_nats": 2.01073,
+            "valid_tokens": 132020,
+            "raw_bytes": 132020,
+            "eval_batches": 17,
+            "eval_step_ms": 9.438,
+            "mode": "byte"
+          },
+          "fineweb_val": {
+            "bpb": 2.97401,
+            "lm_loss_nats": 2.06143,
+            "valid_tokens": 66128,
+            "raw_bytes": 66128,
+            "eval_batches": 9,
+            "eval_step_ms": 9.408,
+            "mode": "byte"
+          },
+          "nemotron_code_val": {
+            "bpb": 2.68566,
+            "lm_loss_nats": 1.86156,
+            "valid_tokens": 69757,
+            "raw_bytes": 69757,
+            "eval_batches": 9,
+            "eval_step_ms": 9.588,
+            "mode": "byte"
+          },
+          "enwik8_val": {
+            "bpb": 3.10301,
+            "lm_loss_nats": 2.15084,
+            "valid_tokens": 75237,
+            "raw_bytes": 75237,
+            "eval_batches": 10,
+            "eval_step_ms": 9.414,
+            "mode": "byte"
+          }
+        },
+        "router_health": {
+          "lm_loss": 2.314185380935669,
+          "ratio_loss": 0.05959940701723099,
+          "mor_loss": 0.0,
+          "stages": {
+            "s0": {
+              "mean_p_eff": 0.05306132836267352,
+              "p_eff_std": 0.15395092551361195,
+              "boundary_rate_F": 0.0411376953125,
+              "empirical_compression": 24.30860534124629,
+              "target_ratio": 3.0,
+              "ratio_error": 21.30860534124629,
+              "mean_chunk_count": 84.25,
+              "m_cap": 1024,
+              "capacity_utilization": 0.082275390625,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 337.0,
+              "collapsed": false
+            },
+            "s1": {
+              "mean_p_eff": 0.03436020389199257,
+              "p_eff_std": 0.12481651512957,
+              "boundary_rate_F": 0.023681640625,
+              "empirical_compression": 42.22680412371134,
+              "target_ratio": 3.0,
+              "ratio_error": 39.22680412371134,
+              "mean_chunk_count": 24.25,
+              "m_cap": 384,
+              "capacity_utilization": 0.06315104166666667,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 97.0,
+              "collapsed": false
+            }
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 4.0,
+            "depth_std": 0.0,
+            "mean_exit_probs": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "mean_entropy_nats": 8.289306334778565e-11,
+            "normalized_entropy": 5.979470570797253e-11,
+            "exit_collapsed": true
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              1232.814208984375,
+              313.4400939941406,
+              5.988322734832764,
+              1.7034739255905151
+            ],
+            "contraction_ratios": [
+              0.2542476325385322,
+              0.019105158687658854,
+              0.28446595165650973
+            ],
+            "mean_contraction_ratio": 0.18593958096090027,
+            "final_to_first_ratio": 0.0013817766806840117,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "pass": true
+      }
+    },
+    "pass": true
+  },
+  "part_b_decode_2d": {
+    "target": "sm_100f",
+    "target_name": "B200",
+    "kv_mode": "shared_terminal",
+    "seq_len": 64,
+    "seed": 2026,
+    "max_conditional_depth": 1,
+    "all_zero_bit_parity": true,
+    "summary_sha256": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132",
+    "runs": [
+      {
+        "label": "s1_r1_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 1,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "conditional": 2,
+          "kernel": 2,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 1.0,
+        "total_core_iters": 31,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "257734bb78f831bd4c1e2c0f5a4943ffaa6eed14c4f987b4569df71fc19c267c",
+        "logits_sha256_eager": "257734bb78f831bd4c1e2c0f5a4943ffaa6eed14c4f987b4569df71fc19c267c",
+        "trace_sha256": "e91d07d12430ef37b8434579efc596a852224bcf1c2e29761d99a0baaf4920bc",
+        "us_per_byte": 218.457,
+        "eager_us_per_byte": 2026.051,
+        "bytes_per_sec": 4577.56,
+        "eager_bytes_per_sec": 493.57,
+        "speedup_vs_eager": 9.274
+      },
+      {
+        "label": "s1_r2_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 2,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "kernel": 2,
+          "child_graph": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 62,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "logits_sha256_eager": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "trace_sha256": "cc668322d3e010df541dbdc4575c8dde845038e0110195111786333e244df21a",
+        "us_per_byte": 297.219,
+        "eager_us_per_byte": 2379.413,
+        "bytes_per_sec": 3364.52,
+        "eager_bytes_per_sec": 420.27,
+        "speedup_vs_eager": 8.006
+      },
+      {
+        "label": "s1_r4_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 4,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "kernel": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 4.0,
+        "total_core_iters": 124,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7720c9e28dee5ed2460dd6762909954eaab55088e3901402c4ed2ca9e77bd75e",
+        "logits_sha256_eager": "7720c9e28dee5ed2460dd6762909954eaab55088e3901402c4ed2ca9e77bd75e",
+        "trace_sha256": "3fdf17bc37ca84279898f41c897178a19072e3455b2e78e3ecc911514e813345",
+        "us_per_byte": 454.851,
+        "eager_us_per_byte": 3123.377,
+        "bytes_per_sec": 2198.52,
+        "eager_bytes_per_sec": 320.17,
+        "speedup_vs_eager": 6.867
+      },
+      {
+        "label": "s1_r7_fixed_l2on",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "kernel": 2,
+          "child_graph": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 217,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "logits_sha256_eager": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "trace_sha256": "c3afb0d474f1d2d57ceca88191aa9056201bbd5f4f9b188ffe402978a0107664",
+        "us_per_byte": 691.301,
+        "eager_us_per_byte": 4365.657,
+        "bytes_per_sec": 1446.55,
+        "eager_bytes_per_sec": 229.06,
+        "speedup_vs_eager": 6.315
+      },
+      {
+        "label": "s1_r7_fixed_l2off",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": false,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "conditional": 2,
+          "kernel": 2,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 217,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "logits_sha256_eager": "1a69d0dd21c56ca1037a429a371ad2784a578316f2c3bd6e4a7cd82d9418f2c7",
+        "trace_sha256": "c3afb0d474f1d2d57ceca88191aa9056201bbd5f4f9b188ffe402978a0107664",
+        "us_per_byte": 691.262,
+        "eager_us_per_byte": 4316.086,
+        "bytes_per_sec": 1446.63,
+        "eager_bytes_per_sec": 231.69,
+        "speedup_vs_eager": 6.244
+      },
+      {
+        "label": "s1_r7_convergence_l2on",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "convergence",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "kernel": 2,
+          "conditional": 2,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 62,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "logits_sha256_eager": "4bfc5d8181640c99c475d2146be085c129265dd7ef87ef2288e482fb717e7bc7",
+        "trace_sha256": "cc668322d3e010df541dbdc4575c8dde845038e0110195111786333e244df21a",
+        "us_per_byte": 290.163,
+        "eager_us_per_byte": 2499.678,
+        "bytes_per_sec": 3446.34,
+        "eager_bytes_per_sec": 400.05,
+        "speedup_vs_eager": 8.615
+      },
+      {
+        "label": "s1_r7_ouro_l2on",
+        "num_stages": 1,
+        "r_max": 7,
+        "halt_mode": "ouro",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 4,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "kernel": 2,
+          "conditional": 2
+        },
+        "core_arena_bytes": 4461568,
+        "chunks_emitted": 31,
+        "main_skip_rate": 0.5156,
+        "iters_per_chunk": 3.6452,
+        "total_core_iters": 113,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "a3934040e19cc1883fd01ba2d01c099a3e48f1378f6c32cf63429501433d3b36",
+        "logits_sha256_eager": "a3934040e19cc1883fd01ba2d01c099a3e48f1378f6c32cf63429501433d3b36",
+        "trace_sha256": "ec1dad28162964f7cde700230c7b219d374c66546c665d6d873369fd5ac91954",
+        "us_per_byte": 423.993,
+        "eager_us_per_byte": 3109.314,
+        "bytes_per_sec": 2358.53,
+        "eager_bytes_per_sec": 321.61,
+        "speedup_vs_eager": 7.333
+      },
+      {
+        "label": "s2_r1_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 1,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "kernel": 4,
+          "conditional": 4,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 1.0,
+        "total_core_iters": 15,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "637c72c069f30ca463120364d63038d7a9f2166087a72fd4557ff0cc42add496",
+        "logits_sha256_eager": "637c72c069f30ca463120364d63038d7a9f2166087a72fd4557ff0cc42add496",
+        "trace_sha256": "4a70a03c4c46f821b19da1e7459c9105a66ae439f31a0bf82923998e9cc8e449",
+        "us_per_byte": 219.842,
+        "eager_us_per_byte": 2224.738,
+        "bytes_per_sec": 4548.73,
+        "eager_bytes_per_sec": 449.49,
+        "speedup_vs_eager": 10.12
+      },
+      {
+        "label": "s2_r2_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 2,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "conditional": 4,
+          "kernel": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 30,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "logits_sha256_eager": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "trace_sha256": "eb889b033757fabaefea1999efd6fc603119c41f5d30290b202cdf9cfa247790",
+        "us_per_byte": 258.448,
+        "eager_us_per_byte": 2384.136,
+        "bytes_per_sec": 3869.25,
+        "eager_bytes_per_sec": 419.44,
+        "speedup_vs_eager": 9.225
+      },
+      {
+        "label": "s2_r4_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 4,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "conditional": 4,
+          "kernel": 4,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 4.0,
+        "total_core_iters": 60,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "07bfdf52cc4bd0131400f3dfbeeaf501a9676e68f8e58beba78307b6a04ae940",
+        "logits_sha256_eager": "07bfdf52cc4bd0131400f3dfbeeaf501a9676e68f8e58beba78307b6a04ae940",
+        "trace_sha256": "e8908c60ae618c415b481c4c3f2ebfeed5e8c11283074a84e43002cacb2b7ef3",
+        "us_per_byte": 335.7,
+        "eager_us_per_byte": 2736.714,
+        "bytes_per_sec": 2978.85,
+        "eager_bytes_per_sec": 365.4,
+        "speedup_vs_eager": 8.152
+      },
+      {
+        "label": "s2_r7_fixed_l2on",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "kernel": 4,
+          "conditional": 4,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 105,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "logits_sha256_eager": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "trace_sha256": "a4ab7510b2e2050dc228cde68d19075ae5108c2f0d653d85a8e6faf6cdc9249d",
+        "us_per_byte": 451.514,
+        "eager_us_per_byte": 3265.858,
+        "bytes_per_sec": 2214.77,
+        "eager_bytes_per_sec": 306.2,
+        "speedup_vs_eager": 7.233
+      },
+      {
+        "label": "s2_r7_fixed_l2off",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "none",
+        "l2_pin": false,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "conditional": 4,
+          "kernel": 4,
+          "child_graph": 2
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 7.0,
+        "total_core_iters": 105,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "logits_sha256_eager": "cba07c403251cac10fcebce3cccd0a28705e59e4e75643ca424f71d220e14b7e",
+        "trace_sha256": "a4ab7510b2e2050dc228cde68d19075ae5108c2f0d653d85a8e6faf6cdc9249d",
+        "us_per_byte": 451.516,
+        "eager_us_per_byte": 3309.8,
+        "bytes_per_sec": 2214.76,
+        "eager_bytes_per_sec": 302.13,
+        "speedup_vs_eager": 7.33
+      },
+      {
+        "label": "s2_r7_convergence_l2on",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "convergence",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "child_graph": 2,
+          "kernel": 4,
+          "conditional": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 2.0,
+        "total_core_iters": 30,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "logits_sha256_eager": "7f3252fd2c1e09496f4869c00e452b000b5707942cc6080bfe570022bc30cbec",
+        "trace_sha256": "eb889b033757fabaefea1999efd6fc603119c41f5d30290b202cdf9cfa247790",
+        "us_per_byte": 256.375,
+        "eager_us_per_byte": 2401.063,
+        "bytes_per_sec": 3900.54,
+        "eager_bytes_per_sec": 416.48,
+        "speedup_vs_eager": 9.365
+      },
+      {
+        "label": "s2_r7_ouro_l2on",
+        "num_stages": 2,
+        "r_max": 7,
+        "halt_mode": "ouro",
+        "l2_pin": true,
+        "kv_mode": "shared_terminal",
+        "max_conditional_depth": 1,
+        "num_graph_stages": 6,
+        "parent_node_summary": {
+          "kernel": 4,
+          "child_graph": 2,
+          "conditional": 4
+        },
+        "core_arena_bytes": 10034688,
+        "chunks_emitted": 15,
+        "main_skip_rate": 0.7656,
+        "iters_per_chunk": 4.1333,
+        "total_core_iters": 62,
+        "eager_vs_async_max_diff": 0.0,
+        "logits_sha256_async": "7617cdd7b7f2cf62250432e5eda241ecd4f96d70dbfd12941a387852e4257a06",
+        "logits_sha256_eager": "7617cdd7b7f2cf62250432e5eda241ecd4f96d70dbfd12941a387852e4257a06",
+        "trace_sha256": "224aac70876584146c2bc86eef6630d2ad39823aab12010c868751a489f01421",
+        "us_per_byte": 337.535,
+        "eager_us_per_byte": 2783.491,
+        "bytes_per_sec": 2962.66,
+        "eager_bytes_per_sec": 359.26,
+        "speedup_vs_eager": 8.247
+      }
+    ],
+    "kv_collapse_table": {
+      "geometry": {
+        "num_dense_layers": 36,
+        "num_core_layers": 4,
+        "num_heads": 16,
+        "num_kv_heads": 4,
+        "head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "bpe_bytes_per_token": 4.0,
+        "hnet2_bytes_per_chunk": 9.0,
+        "seq_bytes": 16384,
+        "batch_size": 16
+      },
+      "rows": [
+        {
+          "architecture": "Dense-Byte-MHA-3B",
+          "kv_layers": 36,
+          "kv_elems_per_token": 4096,
+          "bytes_per_kv_token": 1.0,
+          "kv_bytes_per_raw_byte": 294912.0,
+          "kv_mib_at_b16_16kb": 73728.0,
+          "notes": "36L dense MHA on raw UTF-8 bytes (no GQA, no chunking, no looping)",
+          "vs_byte_mha_x": 1.0,
+          "vs_bpe_smol3_x": 0.062
+        },
+        {
+          "architecture": "BPE-SmolLM3-3B",
+          "kv_layers": 36,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 4.0,
+          "kv_bytes_per_raw_byte": 18432.0,
+          "kv_mib_at_b16_16kb": 4608.0,
+          "notes": "36L 4:1 GQA on BPE tokens (~4 bytes/token)",
+          "vs_byte_mha_x": 16.0,
+          "vs_bpe_smol3_x": 1.0
+        },
+        {
+          "architecture": "HNet2-SmolLM3-3B",
+          "kv_layers": 36,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 9.0,
+          "kv_bytes_per_raw_byte": 8192.0,
+          "kv_mib_at_b16_16kb": 2048.0,
+          "notes": "36L 4:1 GQA + 2-stage Mamba-2 Dynamic Chunking (~9 bytes/chunk, O(1) enc/dec state)",
+          "vs_byte_mha_x": 36.0,
+          "vs_bpe_smol3_x": 2.25
+        },
+        {
+          "architecture": "Looped-BPE-Smol-3B",
+          "kv_layers": 12,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 4.0,
+          "kv_bytes_per_raw_byte": 6144.0,
+          "kv_mib_at_b16_16kb": 1536.0,
+          "notes": "Prelude(4L) + Core(4L x 7 shared_terminal) + Coda(4L) = 12 KV layers on BPE",
+          "vs_byte_mha_x": 48.0,
+          "vs_bpe_smol3_x": 3.0
+        },
+        {
+          "architecture": "Looped-HNet2-Smol-3B (shared_terminal)",
+          "kv_layers": 4,
+          "kv_elems_per_token": 1024,
+          "bytes_per_kv_token": 9.0,
+          "kv_bytes_per_raw_byte": 910.2222,
+          "kv_mib_at_b16_16kb": 227.556,
+          "notes": "m4-[m1-Core(4L x 9 shared_terminal)-m1]-m4: only 4 KV layers at 9x chunk rate",
+          "vs_byte_mha_x": 324.0,
+          "vs_bpe_smol3_x": 20.25
+        },
+        {
+          "architecture": "Looped-HNet2-Smol-3B (looped_mla)",
+          "kv_layers": 4,
+          "kv_elems_per_token": 576,
+          "bytes_per_kv_token": 9.0,
+          "kv_bytes_per_raw_byte": 512.0,
+          "kv_mib_at_b16_16kb": 128.0,
+          "notes": "m4-[m1-Core(4L x 9 looped_mla 512+64)-m1]-m4: 9x spatial x 9x depth x MLA compression",
+          "vs_byte_mha_x": 576.0,
+          "vs_bpe_smol3_x": 36.0
+        }
+      ],
+      "shared_terminal_vs_byte_mha_x": 324.0,
+      "shared_terminal_vs_bpe_x": 20.25,
+      "looped_mla_vs_byte_mha_x": 576.0,
+      "looped_mla_vs_bpe_x": 36.0
+    },
+    "l2_residency_table": [
+      {
+        "preset": "decode2d_1stage_gpu",
+        "num_stages": 1,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 256,
+        "arena_bytes": 4461568,
+        "arena_mib": 4.255,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 6.65
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 3.38
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 2.22
+          }
+        }
+      },
+      {
+        "preset": "decode2d_2stage_gpu",
+        "num_stages": 2,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 384,
+        "arena_bytes": 10034688,
+        "arena_mib": 9.57,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 14.95
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 7.6
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 4.98
+          }
+        }
+      },
+      {
+        "preset": "decode2d_proxy_135m",
+        "num_stages": 2,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 576,
+        "arena_bytes": 28323072,
+        "arena_mib": 27.011,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 42.2
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 21.44
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 14.07
+          }
+        }
+      },
+      {
+        "preset": "decode2d_proxy_135m",
+        "num_stages": 2,
+        "kv_mode": "looped_mla",
+        "num_core_layers": 4,
+        "d_main": 576,
+        "arena_bytes": 33926400,
+        "arena_mib": 32.355,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 50.55
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 25.68
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": true,
+            "l2_utilization_pct": 16.85
+          }
+        }
+      },
+      {
+        "preset": "decode2d_smol3_3b_plan",
+        "num_stages": 2,
+        "kv_mode": "shared_terminal",
+        "num_core_layers": 4,
+        "d_main": 2048,
+        "arena_bytes": 624992256,
+        "arena_mib": 596.039,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 931.31
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 473.05
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 310.44
+          }
+        }
+      },
+      {
+        "preset": "decode2d_smol3_3b_plan",
+        "num_stages": 2,
+        "kv_mode": "looped_mla",
+        "num_core_layers": 4,
+        "d_main": 2048,
+        "arena_bytes": 835756032,
+        "arena_mib": 797.039,
+        "per_device": {
+          "rtx5070ti": {
+            "l2_capacity_mib": 64,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 1245.37
+          },
+          "b200": {
+            "l2_capacity_mib": 126,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 632.57
+          },
+          "b300": {
+            "l2_capacity_mib": 192,
+            "fits_entire_core_in_l2": false,
+            "l2_utilization_pct": 415.12
+          }
+        }
+      }
+    ]
+  },
+  "pass": true,
+  "git_sha_sleek": "025f642304fe",
+  "git_sha_experiments": "8f037d57c2b4",
+  "modal_wall_s": 93.52,
+  "usd_per_s": 0.0021,
+  "modal_est_usd": 0.1964,
+  "cross_card_decode_parity": {
+    "cards_present": [
+      "B200",
+      "B300",
+      "RTX_5070_Ti"
+    ],
+    "way_count": 3,
+    "summary_sha256_by_card": {
+      "RTX_5070_Ti": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132",
+      "B200": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132",
+      "B300": "a97ec73cffb18a0970769ed479dbd5f8082ff9e7d5aae2899d6683740cf1b132"
+    },
+    "common_cases_checked": 14,
+    "all_match": true,
+    "mismatches": {}
+  }
+}

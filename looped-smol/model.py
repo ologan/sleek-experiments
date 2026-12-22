@@ -148,6 +148,8 @@ def _smol_transformer_block_2d(
     rope_cos: ag.Var | None,
     rope_sin: ag.Var | None,
     block_mask: Any | None,
+    doc_id: ag.Var | None = None,
+    dynamic_attn_fn: Callable[..., ag.Var] | None = None,
 ) -> ag.Var:
     """Single SmolLM3 decoder block operating on flattened ``[B*S, D]`` activations."""
     b, s = int(batch_size), int(seq_len)
@@ -179,7 +181,9 @@ def _smol_transformer_block_2d(
     k4 = ag.transpose(ag.reshape(k, (b, s, hkv, dh)), 1, 2)
     v4 = ag.transpose(ag.reshape(v, (b, s, hkv, dh)), 1, 2)
 
-    if block_mask is not None:
+    if dynamic_attn_fn is not None and doc_id is not None:
+        attn_4d = dynamic_attn_fn(q4, k4, v4, doc_id, causal=True)
+    elif block_mask is not None:
         attn_4d = ag.attention(q4, k4, v4, block_mask=block_mask)
     else:
         attn_4d = ag.attention(q4, k4, v4, causal=True)
@@ -294,6 +298,8 @@ class LoopedSmolCore:
         rope_sin: ag.Var | None = None,
         block_mask: Any | None = None,
         prefix: str = "core_",
+        doc_id: ag.Var | None = None,
+        dynamic_attn_fn: Callable[..., ag.Var] | None = None,
     ) -> CoreStepState:
         """Trace the full recurrent Core and return both output ``[B, S, D]`` and step state."""
         if h.ndim != 3:
@@ -334,6 +340,8 @@ class LoopedSmolCore:
                     rope_cos=cos2,
                     rope_sin=sin2,
                     block_mask=block_mask,
+                    doc_id=doc_id,
+                    dynamic_attn_fn=dynamic_attn_fn,
                 )
             return cur
 
@@ -410,6 +418,8 @@ class LoopedSmolCore:
         rope_sin: ag.Var | None = None,
         block_mask: Any | None = None,
         prefix: str = "core_",
+        doc_id: ag.Var | None = None,
+        dynamic_attn_fn: Callable[..., ag.Var] | None = None,
     ) -> ag.Var:
         """Conforming ``CoreBlockProtocol.forward_train([B, S, D]) -> [B, S, D]``."""
         return self.forward_train_with_state(
@@ -419,6 +429,8 @@ class LoopedSmolCore:
             rope_sin=rope_sin,
             block_mask=block_mask,
             prefix=prefix,
+            doc_id=doc_id,
+            dynamic_attn_fn=dynamic_attn_fn,
         ).hidden
 
 
@@ -461,6 +473,8 @@ class DenseSmolCore:
         rope_sin: ag.Var | None = None,
         block_mask: Any | None = None,
         prefix: str = "core_",
+        doc_id: ag.Var | None = None,
+        dynamic_attn_fn: Callable[..., ag.Var] | None = None,
     ) -> ag.Var:
         return self._inner.forward_train(
             h,
@@ -469,6 +483,8 @@ class DenseSmolCore:
             rope_sin=rope_sin,
             block_mask=block_mask,
             prefix=prefix,
+            doc_id=doc_id,
+            dynamic_attn_fn=dynamic_attn_fn,
         )
 
 

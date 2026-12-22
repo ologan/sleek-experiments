@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import math
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -563,6 +564,7 @@ class SmolCoreHNetAdapter:
         *,
         prefix: str = "core_",
         add_final_norm: bool = True,
+        use_dynamic_doc_mask: bool | None = None,
     ) -> None:
         if not isinstance(core, CoreBlockProtocol):
             raise TypeError(
@@ -571,7 +573,21 @@ class SmolCoreHNetAdapter:
         self.core = core
         self.prefix = str(prefix)
         self.add_final_norm = bool(add_final_norm)
-        self._accepts_doc_id = isinstance(core, SmolDynamicDocCore)
+
+        sig_params = inspect.signature(core.forward_train).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        self._accepts_doc_id = has_var_kw or ("doc_id" in sig_params)
+        self._accepts_dynamic_attn_fn = has_var_kw or ("dynamic_attn_fn" in sig_params)
+
+        if use_dynamic_doc_mask is None:
+            want_dyn = isinstance(core, SmolDynamicDocCore) and bool(core.use_dynamic_doc_mask)
+        else:
+            want_dyn = bool(use_dynamic_doc_mask)
+
+        if isinstance(core, SmolDynamicDocCore):
+            self._use_dynamic_doc_mask = bool(want_dyn and core.use_dynamic_doc_mask)
+        else:
+            self._use_dynamic_doc_mask = bool(want_dyn and self._accepts_doc_id)
 
     @property
     def spec(self) -> Any:
@@ -606,7 +622,10 @@ class SmolCoreHNetAdapter:
     ) -> ag.Var:
         if x.ndim != 3:
             raise ValueError(f"SmolCoreHNetAdapter expects [B, M_cap, D_main], got {x.shape}")
-        if self._accepts_doc_id:
+        if self._use_dynamic_doc_mask and doc_id is not None:
+            extra_kw: dict[str, Any] = {"doc_id": doc_id}
+            if self._accepts_dynamic_attn_fn:
+                extra_kw["dynamic_attn_fn"] = dynamic_doc_attention
             out_3d = self.core.forward_train(
                 x,
                 params,
@@ -614,7 +633,7 @@ class SmolCoreHNetAdapter:
                 rope_sin=rope_sin,
                 block_mask=None,
                 prefix=self.prefix,
-                doc_id=doc_id,
+                **extra_kw,
             )
         else:
             # Strict Round 103/104 frozen CoreBlockProtocol dispatch (works identically for
@@ -665,7 +684,7 @@ class SmolCoreHNetAdapter:
         inj_a = float(getattr(core_cfg, "inject_alpha", 1.0))
         inj_b = float(getattr(core_cfg, "inject_beta", 1.0))
         use_ouro = bool(getattr(core_cfg, "use_ouro_exit_gate", False))
-        use_dyn_doc = bool(self._accepts_doc_id and getattr(self.core, "use_dynamic_doc_mask", False) and doc_id is not None)
+        use_dyn_doc = bool(self._use_dynamic_doc_mask and doc_id is not None)
 
         cos64 = None if rope_cos is None else np.asarray(rope_cos, dtype=np.float64)
         sin64 = None if rope_sin is None else np.asarray(rope_sin, dtype=np.float64)
@@ -791,6 +810,7 @@ class HNetSmolModel:
                 self.core,
                 prefix="core_",
                 add_final_norm=bool(cfg.add_main_final_norm),
+                use_dynamic_doc_mask=self.use_dynamic_doc_mask,
             )
             self.hnet_cfg: Any = to_hnet_config(cfg, use_dynamic_doc_mask=self.use_dynamic_doc_mask)
             self.hnet: Any = HNetModel(self.hnet_cfg, main_core=self.adapter)
@@ -965,7 +985,12 @@ class HNetSmolModel:
         d = int(c.hidden_size)
         param_keys = tuple(self.param_specs().keys())
         ign = int(ignore_index)
-        accepts_doc = isinstance(self.core, SmolDynamicDocCore)
+        core_adapter = SmolCoreHNetAdapter(
+            self.core,
+            prefix="core_",
+            add_final_norm=False,
+            use_dynamic_doc_mask=self.use_dynamic_doc_mask,
+        )
 
         def smol_loss_fn(**kwargs: ag.Var) -> ag.Var:
             params = {k: kwargs[k] for k in param_keys}
@@ -976,25 +1001,13 @@ class HNetSmolModel:
                 pos=kwargs["embed_pos"] if use_embedding_segments else None,
             )
             h_3d = ag.reshape(emb, (b, s, d))
-            if accepts_doc:
-                h_3d = self.core.forward_train(
-                    h_3d,
-                    params,
-                    rope_cos=kwargs["rope_cos"],
-                    rope_sin=kwargs["rope_sin"],
-                    block_mask=None,
-                    prefix="core_",
-                    doc_id=kwargs.get("doc_id"),
-                )
-            else:
-                h_3d = self.core.forward_train(
-                    h_3d,
-                    params,
-                    rope_cos=kwargs["rope_cos"],
-                    rope_sin=kwargs["rope_sin"],
-                    block_mask=None,
-                    prefix="core_",
-                )
+            h_3d = core_adapter(
+                h_3d,
+                doc_id=kwargs.get("doc_id"),
+                params=params,
+                rope_cos=kwargs["rope_cos"],
+                rope_sin=kwargs["rope_sin"],
+            )
             h_final = ag.rms_norm(ag.reshape(h_3d, (b * s, d)), params["final_norm"], eps=c.rms_norm_eps)
             lm_w = params["embed_weight"] if c.tie_word_embeddings else params["lm_head_weight"]
             return ag.linear_cross_entropy(
@@ -1132,7 +1145,12 @@ class HNetSmolModel:
         d = int(self.cfg.hidden_size)
         emb_w = np.asarray(params["embed_weight"], dtype=np.float64)
         x0 = emb_w[inp_2d.reshape(b * l_dim)].reshape(b, l_dim, d)
-        core_adapter = SmolCoreHNetAdapter(self.core, prefix="core_", add_final_norm=False)
+        core_adapter = SmolCoreHNetAdapter(
+            self.core,
+            prefix="core_",
+            add_final_norm=False,
+            use_dynamic_doc_mask=self.use_dynamic_doc_mask,
+        )
         h_core = core_adapter.forward_numpy(
             x0,
             doc_id=(doc if self.use_dynamic_doc_mask else None),

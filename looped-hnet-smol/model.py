@@ -1,0 +1,4182 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Zero-PyTorch **Looped H-Net Smol** Architecture, Pure-PTX Helpers, Native ``ag.Trainer`` & Oracle.
+
+Clean-room Blackwell implementation unifying:
+  - All 6 controlled Round 104 variants: ``bpe_smol``, ``looped_bpe_smol``, ``hnet1_smol``,
+    ``hnet2_smol``, ``looped_hnet1_smol``, ``looped_hnet2_smol``.
+  - All 4 RQ2 depth-routing regimes: ``fixed``, ``ouro`` (survival exit gate + valid-masked KL
+    prior), ``fixed_prior`` (Popescu et al. 2026 decoupled fixed-prior mixture), and
+    ``entropy_coupled`` (zero-parameter Axis-1 -> Axis-2 spatial-surprise Boltzmann depth routing).
+  - All 6 RQ3 design/failure-mode switches: Prelude/Coda layers (``0/1``), TBPTT
+    ``detach_prelude`` (``True/False``), ``injection_mode`` (``none`` / ``huginn`` /
+    ``loopformer``), ``core_lr_scale``, ``pos_mode`` (``chunk_index_3_1`` / ``byte_offset_3_1`` /
+    ``pure_nope`` / ``all_rope``), and static-capacity ``m_cap_ratio``.
+  - Native Phase 0 ``ag.Trainer`` with ``ag.wsd_lr``, ``(loss, aux_dict)`` telemetry,
+    ``eval_step(return_aux=True)``, ``verify_graph_parity(strict=True)``, and test-time loop-depth
+    override ``build_eval_model_with_depth(r_test)`` sharing 100% identical parameter shapes.
+  - Exact ``float64`` NumPy reference oracle ``forward_ref_f64`` and ``$0.00`` CPU 3B VRAM
+    planner ``plan_vram_3b_matrix``.
+
+Hard Invariants:
+  - 100% PyTorch-free (``SLEEK_DSL_BLOCK=torch``), zero ``torch``, zero private ``sleek._*``.
+  - Hermetic sibling loading of ``../hnet-repro/`` & ``../looped-smol/`` via
+    ``_isolated_short_names`` without clobbering ``sys.modules["config"]`` or ``sys.modules["model"]``.
+  - Every custom GPU helper is pure PTX 8.8/9.5 compiled with ``allow_spill=False, lint=True``,
+    zero dynamic allocations, zero host syncs, and zero non-deterministic float atomics.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import math
+import struct
+import sys
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import numpy as np
+import sleek.autograd as ag
+from sleek.ptx import (
+    NativeKernel,
+    compile_ptx_to_cubin,
+    dtype_name,
+    emit_cta_reduce_sum_256,
+    emit_ld_elem,
+    emit_st_elem,
+    get_native_kernel,
+    resolve_stream,
+    resolve_target,
+)
+
+# ---------------------------------------------------------------------------
+# Hermetic Local & Sibling Module Loaders (Zero sys.modules Shadowing!)
+# ---------------------------------------------------------------------------
+
+_THIS_DIR = Path(__file__).resolve().parent
+_EXPERIMENTS_DIR = _THIS_DIR.parent
+_HNET_REPRO_DIR = _EXPERIMENTS_DIR / "hnet-repro"
+_LOOPED_SMOL_DIR = _EXPERIMENTS_DIR / "looped-smol"
+
+_TRANSIENT_SHORT_NAMES: tuple[str, ...] = (
+    "config",
+    "protocols",
+    "model",
+    "ptx_helpers",
+    "mamba2_block",
+    "dc",
+    "hnet_model",
+)
+
+
+def _load_local_module(mod_name: str) -> ModuleType:
+    path = _THIS_DIR / f"{mod_name}.py"
+    ns_key = f"looped_hnet_smol.{mod_name}"
+    cached = sys.modules.get(ns_key)
+    if cached is not None:
+        return cached
+    existing = sys.modules.get(mod_name)
+    existing_file = getattr(existing, "__file__", None) if existing is not None else None
+    if existing is not None and existing_file and Path(existing_file).resolve() == path:
+        sys.modules[ns_key] = existing
+        return existing
+    spec = importlib.util.spec_from_file_location(ns_key, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not locate local module {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[ns_key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@contextlib.contextmanager
+def _isolated_short_names(names: Sequence[str]) -> Iterator[None]:
+    sentinel = object()
+    saved: dict[str, Any] = {nm: sys.modules.get(nm, sentinel) for nm in names}
+    try:
+        yield
+    finally:
+        for nm, prev in saved.items():
+            if prev is sentinel:
+                sys.modules.pop(nm, None)
+            else:
+                sys.modules[nm] = prev
+
+
+def _load_sibling_group(
+    group_key: str,
+    directory: Path,
+    ordered_names: Sequence[str],
+) -> dict[str, ModuleType]:
+    prefix = f"_lhns_dep_{group_key}_"
+    if all((prefix + nm) in sys.modules for nm in ordered_names):
+        return {nm: sys.modules[prefix + nm] for nm in ordered_names}
+
+    loaded: dict[str, ModuleType] = {}
+    with _isolated_short_names(_TRANSIENT_SHORT_NAMES):
+        for nm in ordered_names:
+            ns_key = prefix + nm
+            existing = sys.modules.get(ns_key)
+            if existing is not None:
+                mod = existing
+            else:
+                path = directory / f"{nm}.py"
+                spec = importlib.util.spec_from_file_location(ns_key, path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Could not load sibling module {path}")
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[ns_key] = mod
+                sys.modules[nm] = mod
+                spec.loader.exec_module(mod)
+            sys.modules[nm] = mod
+            loaded[nm] = mod
+    return loaded
+
+
+def load_hnet_repro_modules() -> dict[str, ModuleType]:
+    """Hermetically load ``hnet-repro`` primitives without mutating ``sys.modules``."""
+    return _load_sibling_group(
+        "hnet_repro",
+        _HNET_REPRO_DIR,
+        ("config", "ptx_helpers", "mamba2_block", "dc", "hnet_model"),
+    )
+
+
+def load_looped_smol_modules() -> dict[str, ModuleType]:
+    """Hermetically load ``looped-smol`` protocols without mutating ``sys.modules``."""
+    return _load_sibling_group("looped_smol", _LOOPED_SMOL_DIR, ("protocols",))
+
+
+_cfg_mod = _load_local_module("config")
+LoopedHNetConfig = _cfg_mod.LoopedHNetConfig
+StageSpec = _cfg_mod.StageSpec
+VARIANTS = _cfg_mod.VARIANTS
+get_preset = _cfg_mod.get_preset
+
+_hr_mods = load_hnet_repro_modules()
+_hr_cfg = _hr_mods["config"]
+_hr_dc = _hr_mods["dc"]
+_hr_m2 = _hr_mods["mamba2_block"]
+_hr_mdl = _hr_mods["hnet_model"]
+
+HNetMamba2Config = _hr_cfg.HNetMamba2Config
+HNetStageConfig = _hr_cfg.HNetStageConfig
+RoutingModule = _hr_dc.RoutingModule
+ChunkLayer = _hr_dc.ChunkLayer
+DeChunkLayer = _hr_dc.DeChunkLayer
+dynamic_doc_attention = _hr_dc.dynamic_doc_attention
+dynamic_doc_attention_f64 = _hr_dc.dynamic_doc_attention_f64
+mamba2_block_forward = _hr_m2.mamba2_block_forward
+mamba2_block_prefill_numpy = _hr_m2.mamba2_block_prefill_numpy
+mamba2_init_params = _hr_m2.mamba2_init_params
+mamba2_param_specs = _hr_m2.mamba2_param_specs
+mamba2_param_wd_scales = _hr_m2.mamba2_param_wd_scales
+
+_ls_mods = load_looped_smol_modules()
+CoreBlockProtocol = _ls_mods["protocols"].CoreBlockProtocol
+CoreSpec = _ls_mods["protocols"].CoreSpec
+
+__all__ = [
+    "LoopedHNetSmolModel",
+    "batch_to_cuda",
+    "compose_byte_offsets",
+    "entropy_coupled_depth_weights",
+    "gather_rope_by_pos",
+    "load_hnet_repro_modules",
+    "load_looped_smol_modules",
+    "params_to_cuda",
+    "plan_vram_3b_matrix",
+]
+
+
+# ---------------------------------------------------------------------------
+# Pure-PTX 8.8/9.5 Zero-Spill Deterministic GPU Helpers (Public sleek.ptx Only)
+# ---------------------------------------------------------------------------
+
+_FP32_OR_BF16 = ("float32", "bfloat16")
+
+
+def _ptx_ver(target: str) -> str:
+    t = str(target).strip()
+    return "9.5" if t.startswith(("sm_107", "sm_110")) else "8.8"
+
+
+def _f32_hex(val: float) -> str:
+    bits = struct.unpack("<I", struct.pack("<f", float(val)))[0]
+    return f"0f{bits:08X}"
+
+
+def _elem_shift(dt: str) -> int:
+    if dt == "float32":
+        return 2
+    if dt == "bfloat16":
+        return 1
+    raise TypeError(f"Unsupported dtype {dt!r}; expected float32 or bfloat16")
+
+
+def _check_dt(x: Any, name: str) -> str:
+    dt = dtype_name(x)
+    if dt not in _FP32_OR_BF16:
+        raise TypeError(f"{name} must be float32 or bfloat16, got {dt!r}")
+    return dt
+
+
+def _load_r104_kernel(key: tuple[Any, ...], kname: str, ptx_src: str, target: str) -> NativeKernel:
+    def _compile() -> bytes:
+        cubin, _ = compile_ptx_to_cubin(ptx_src, target=target, allow_spill=False, lint=True)
+        return cubin
+
+    return get_native_kernel("r104_lhns", (*key, target), kname, _compile)
+
+
+# --- 1. r104_gather_rope_by_pos & r104_compose_byte_offsets ---
+
+
+def _gather_rope_by_pos_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_gather_rope_by_pos"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_cos_tab,",
+        "    .param .u64 p_sin_tab,",
+        "    .param .u64 p_pos,",
+        "    .param .u64 p_cos_out,",
+        "    .param .u64 p_sin_out,",
+        "    .param .u32 p_Lfull,",
+        "    .param .u32 p_H",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_neg, %p_hi;",
+        "    .reg .u32 %r_row, %r_bx, %r_tid, %r_h, %r_H, %r_Lfull, %r_Lmax, %r_idx;",
+        "    .reg .s32 %r_pos;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr, %rd_s_off, %rd_d_off, %rd_h;",
+        "    .reg .f32 %f_c, %f_s;",
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_bx, %ctaid.y;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_h, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_H, [p_H];",
+        "    setp.ge.u32 %p_oob, %r_h, %r_H;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_Lfull, [p_Lfull];",
+        "    sub.u32 %r_Lmax, %r_Lfull, 1;",
+        "    cvt.u64.u32 %rd_off, %r_row;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_pos];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %r_pos, [%rd_ptr];",
+        "    setp.lt.s32 %p_neg, %r_pos, 0;",
+        "    selp.s32 %r_pos, 0, %r_pos, %p_neg;",
+        "    cvt.u32.s32 %r_idx, %r_pos;",
+        "    setp.gt.u32 %p_hi, %r_idx, %r_Lmax;",
+        "    selp.u32 %r_idx, %r_Lmax, %r_idx, %p_hi;",
+        "",
+        "    cvt.u64.u32 %rd_h, %r_h;",
+        "    mul.wide.u32 %rd_s_off, %r_idx, %r_H;",
+        "    add.u64 %rd_s_off, %rd_s_off, %rd_h;",
+        "    shl.b64 %rd_s_off, %rd_s_off, 2;",
+        "    mul.wide.u32 %rd_d_off, %r_row, %r_H;",
+        "    add.u64 %rd_d_off, %rd_d_off, %rd_h;",
+        "    shl.b64 %rd_d_off, %rd_d_off, 2;",
+        "",
+        "    ld.param.u64 %rd_base, [p_cos_tab];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_s_off;",
+        "    ld.global.f32 %f_c, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_cos_out];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_d_off;",
+        "    st.global.f32 [%rd_ptr], %f_c;",
+        "",
+        "    ld.param.u64 %rd_base, [p_sin_tab];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_s_off;",
+        "    ld.global.f32 %f_s, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_sin_out];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_d_off;",
+        "    st.global.f32 [%rd_ptr], %f_s;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _compose_byte_offsets_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_compose_byte_offsets"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_s0,",
+        "    .param .u64 p_s1,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_M0,",
+        "    .param .u32 p_M1",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_neg, %p_hi;",
+        "    .reg .u32 %r_b, %r_bx, %r_tid, %r_j, %r_M0, %r_M1, %r_M0max, %r_idx;",
+        "    .reg .s32 %r_v1, %r_out;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_j, %rd_ptr;",
+        "",
+        "    mov.u32 %r_b, %ctaid.x;",
+        "    mov.u32 %r_bx, %ctaid.y;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_j, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M1, [p_M1];",
+        "    setp.ge.u32 %p_oob, %r_j, %r_M1;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    mul.wide.u32 %rd_off, %r_b, %r_M1;",
+        "    cvt.u64.u32 %rd_j, %r_j;",
+        "    add.u64 %rd_off, %rd_off, %rd_j;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_s1];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %r_v1, [%rd_ptr];",
+        "    setp.lt.s32 %p_neg, %r_v1, 0;",
+        "    @%p_neg bra WRITE_NEG;",
+        "",
+        "    ld.param.u32 %r_M0, [p_M0];",
+        "    sub.u32 %r_M0max, %r_M0, 1;",
+        "    cvt.u32.s32 %r_idx, %r_v1;",
+        "    setp.gt.u32 %p_hi, %r_idx, %r_M0max;",
+        "    selp.u32 %r_idx, %r_M0max, %r_idx, %p_hi;",
+        "    mul.wide.u32 %rd_j, %r_b, %r_M0;",
+        "    cvt.u64.u32 %rd_ptr, %r_idx;",
+        "    add.u64 %rd_j, %rd_j, %rd_ptr;",
+        "    shl.b64 %rd_j, %rd_j, 2;",
+        "    ld.param.u64 %rd_base, [p_s0];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_j;",
+        "    ld.global.s32 %r_out, [%rd_ptr];",
+        "    bra STORE;",
+        "",
+        "WRITE_NEG:",
+        "    mov.s32 %r_out, -1;",
+        "STORE:",
+        "    ld.param.u64 %rd_base, [p_out];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.s32 [%rd_ptr], %r_out;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+# --- 2. r104_loopformer_mix (fwd + bwd_h + bwd_s) ---
+
+
+def _loopformer_mix_fwd_ptx(target: str, *, dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    sh = _elem_shift(dt)
+    kname = f"r104_lf_mix_fwd_{dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_hcur,",
+        "    .param .u64 p_hpre,",
+        "    .param .u64 p_alpha,",
+        "    .param .u64 p_beta,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_i, %r_N, %r_k;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr, %rd_k;",
+        "    .reg .f32 %f_a, %f_b, %f_hc, %f_hp, %f_y;",
+        *(["    .reg .b16 %h0;"] if dt == "bfloat16" else []),
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_i, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    setp.ge.u32 %p_oob, %r_i, %r_N;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    ld.param.u64 %rd_base, [p_alpha];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_k;",
+        "    ld.global.f32 %f_a, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_beta];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_k;",
+        "    ld.global.f32 %f_b, [%rd_ptr];",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_i;",
+        f"    shl.b64 %rd_off, %rd_off, {sh};",
+        "    ld.param.u64 %rd_base, [p_hcur];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_ld_elem(dt, "%f_hc", "%rd_ptr", "%h0"),
+        "    ld.param.u64 %rd_base, [p_hpre];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_ld_elem(dt, "%f_hp", "%rd_ptr", "%h0"),
+        "    mul.f32 %f_y, %f_a, %f_hc;",
+        "    fma.rn.f32 %f_y, %f_b, %f_hp, %f_y;",
+        "    ld.param.u64 %rd_base, [p_out];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_st_elem(dt, "%f_y", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _loopformer_mix_bwd_h_ptx(target: str, *, dy_dt: str, dh_dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    dysh, dhsh = _elem_shift(dy_dt), _elem_shift(dh_dt)
+    need_h16 = "bfloat16" in (dy_dt, dh_dt)
+    kname = f"r104_lf_mix_bwdh_{dy_dt}_{dh_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_alpha,",
+        "    .param .u64 p_beta,",
+        "    .param .u64 p_dhcur,",
+        "    .param .u64 p_dhpre,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_null;",
+        "    .reg .u32 %r_bx, %r_tid, %r_i, %r_N, %r_k;",
+        "    .reg .u64 %rd_base, %rd_off_dy, %rd_off_dh, %rd_ptr, %rd_k;",
+        "    .reg .f32 %f_a, %f_b, %f_dy, %f_v;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_i, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    setp.ge.u32 %p_oob, %r_i, %r_N;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    ld.param.u64 %rd_base, [p_alpha];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_k;",
+        "    ld.global.f32 %f_a, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_beta];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_k;",
+        "    ld.global.f32 %f_b, [%rd_ptr];",
+        "",
+        "    cvt.u64.u32 %rd_off_dy, %r_i;",
+        f"    shl.b64 %rd_off_dy, %rd_off_dy, {dysh};",
+        "    ld.param.u64 %rd_base, [p_dy];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off_dy;",
+        *emit_ld_elem(dy_dt, "%f_dy", "%rd_ptr", "%h0"),
+        "    cvt.u64.u32 %rd_off_dh, %r_i;",
+        f"    shl.b64 %rd_off_dh, %rd_off_dh, {dhsh};",
+        "",
+        "    ld.param.u64 %rd_base, [p_dhcur];",
+        "    setp.eq.u64 %p_null, %rd_base, 0;",
+        "    @%p_null bra DO_PRE;",
+        "    mul.f32 %f_v, %f_dy, %f_a;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off_dh;",
+        *emit_st_elem(dh_dt, "%f_v", "%rd_ptr", "%h0"),
+        "DO_PRE:",
+        "    ld.param.u64 %rd_base, [p_dhpre];",
+        "    setp.eq.u64 %p_null, %rd_base, 0;",
+        "    @%p_null bra DONE;",
+        "    mul.f32 %f_v, %f_dy, %f_b;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off_dh;",
+        *emit_st_elem(dh_dt, "%f_v", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _loopformer_mix_bwd_s_ptx(target: str, *, h_dt: str, dy_dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    hsh, dysh = _elem_shift(h_dt), _elem_shift(dy_dt)
+    need_h16 = "bfloat16" in (h_dt, dy_dt)
+    kname = f"r104_lf_mix_bwds_{h_dt}_{dy_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_hcur,",
+        "    .param .u64 p_hpre,",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_da,",
+        "    .param .u64 p_db,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_a[8];",
+        "    .shared .align 4 .f32 sm_b[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0, %p_null, %p_zdone, %p_match;",
+        "    .reg .u32 %r_tid, %r_i, %r_N, %r_R, %r_k, %r_j, %lane, %warp;",
+        "    .reg .u64 %rd_i, %rd_off, %rd_hc, %rd_hp, %rd_dy, %rd_da, %rd_db, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_hc, %f_hp, %f_dy, %f_sa, %f_sb, %f_z, %sh;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    ld.param.u64 %rd_hc, [p_hcur];",
+        "    ld.param.u64 %rd_hp, [p_hpre];",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "",
+        "    mov.f32 %f_sa, 0f00000000;",
+        "    mov.f32 %f_sb, 0f00000000;",
+        "    mov.u32 %r_i, %r_tid;",
+        "LOOP_I:",
+        "    setp.ge.u32 %p_done, %r_i, %r_N;",
+        "    @%p_done bra END_I;",
+        "    cvt.u64.u32 %rd_i, %r_i;",
+        f"    shl.b64 %rd_off, %rd_i, {dysh};",
+        "    add.u64 %rd_ptr, %rd_dy, %rd_off;",
+        *emit_ld_elem(dy_dt, "%f_dy", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_i, {hsh};",
+        "    add.u64 %rd_ptr, %rd_hc, %rd_off;",
+        *emit_ld_elem(h_dt, "%f_hc", "%rd_ptr", "%h0"),
+        "    add.u64 %rd_ptr, %rd_hp, %rd_off;",
+        *emit_ld_elem(h_dt, "%f_hp", "%rd_ptr", "%h0"),
+        "    fma.rn.f32 %f_sa, %f_dy, %f_hc, %f_sa;",
+        "    fma.rn.f32 %f_sb, %f_dy, %f_hp, %f_sb;",
+        "    add.u32 %r_i, %r_i, 256;",
+        "    bra LOOP_I;",
+        "END_I:",
+        *emit_cta_reduce_sum_256("%f_sa", "sm_a", label="AFTER_LF_A"),
+        *emit_cta_reduce_sum_256("%f_sb", "sm_b", label="AFTER_LF_B"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_da, [p_da];",
+        "    ld.param.u64 %rd_db, [p_db];",
+        "    mov.u32 %r_j, 0;",
+        "LOOP_Z:",
+        "    setp.ge.u32 %p_zdone, %r_j, %r_R;",
+        "    @%p_zdone bra DONE;",
+        "    cvt.u64.u32 %rd_off, %r_j;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    setp.eq.u32 %p_match, %r_j, %r_k;",
+        "    setp.eq.u64 %p_null, %rd_da, 0;",
+        "    @%p_null bra WR_B;",
+        "    selp.f32 %f_z, %f_sa, 0f00000000, %p_match;",
+        "    add.u64 %rd_ptr, %rd_da, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_z;",
+        "WR_B:",
+        "    setp.eq.u64 %p_null, %rd_db, 0;",
+        "    @%p_null bra NEXT_Z;",
+        "    selp.f32 %f_z, %f_sb, 0f00000000, %p_match;",
+        "    add.u64 %rd_ptr, %rd_db, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_z;",
+        "NEXT_Z:",
+        "    add.u32 %r_j, %r_j, 1;",
+        "    bra LOOP_Z;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+# --- 3. r104_row_dot_bias (Ouro gate without TMA N=1 violation) ---
+
+
+def _row_dot_bias_fwd_ptx(target: str, *, x_dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    xsh = _elem_shift(x_dt)
+    kname = f"r104_row_dot_fwd_{x_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_w,",
+        "    .param .u64 p_b,",
+        "    .param .u64 p_z,",
+        "    .param .u32 p_D",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_dot[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0;",
+        "    .reg .u32 %r_row, %r_tid, %r_D, %r_d, %lane, %warp;",
+        "    .reg .u64 %rd_xrow, %rd_w, %rd_b, %rd_z, %rd_off, %rd_d, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_x, %f_w, %f_b, %f_acc, %sh;",
+        *(["    .reg .b16 %h0;"] if x_dt == "bfloat16" else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    mul.wide.u32 %rd_off, %r_row, %r_D;",
+        f"    shl.b64 %rd_off, %rd_off, {xsh};",
+        "    ld.param.u64 %rd_xrow, [p_x];",
+        "    add.u64 %rd_xrow, %rd_xrow, %rd_off;",
+        "    ld.param.u64 %rd_w, [p_w];",
+        "",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_D:",
+        "    setp.ge.u32 %p_done, %r_d, %r_D;",
+        "    @%p_done bra END_D;",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        f"    shl.b64 %rd_off, %rd_d, {xsh};",
+        "    add.u64 %rd_ptr, %rd_xrow, %rd_off;",
+        *emit_ld_elem(x_dt, "%f_x", "%rd_ptr", "%h0"),
+        "    shl.b64 %rd_off, %rd_d, 2;",
+        "    add.u64 %rd_ptr, %rd_w, %rd_off;",
+        "    ld.global.f32 %f_w, [%rd_ptr];",
+        "    fma.rn.f32 %f_acc, %f_x, %f_w, %f_acc;",
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_D;",
+        "END_D:",
+        *emit_cta_reduce_sum_256("%f_acc", "sm_dot", label="AFTER_RDB_FWD"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_b, [p_b];",
+        "    ld.global.f32 %f_b, [%rd_b];",
+        "    add.f32 %f_acc, %f_acc, %f_b;",
+        "    ld.param.u64 %rd_z, [p_z];",
+        "    cvt.u64.u32 %rd_off, %r_row;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_z, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_acc;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _row_dot_bias_bwd_x_ptx(target: str, *, dx_dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    dxsh = _elem_shift(dx_dt)
+    kname = f"r104_row_dot_bwdx_{dx_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dz,",
+        "    .param .u64 p_w,",
+        "    .param .u64 p_dx,",
+        "    .param .u32 p_D",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_row, %r_bx, %r_tid, %r_d, %r_D;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_d, %rd_ptr;",
+        "    .reg .f32 %f_dz, %f_w, %f_dx;",
+        *(["    .reg .b16 %h0;"] if dx_dt == "bfloat16" else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_bx, %ctaid.y;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_d, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    setp.ge.u32 %p_oob, %r_d, %r_D;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u64 %rd_base, [p_dz];",
+        "    cvt.u64.u32 %rd_off, %r_row;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_dz, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_w];",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        "    shl.b64 %rd_off, %rd_d, 2;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_w, [%rd_ptr];",
+        "    mul.f32 %f_dx, %f_dz, %f_w;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {dxsh};",
+        "    ld.param.u64 %rd_base, [p_dx];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_st_elem(dx_dt, "%f_dx", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _row_dot_bias_bwd_w_ptx(target: str, *, x_dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    xsh = _elem_shift(x_dt)
+    kname = f"r104_row_dot_bwdw_{x_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_dz,",
+        "    .param .u64 p_dw,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_D",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_w[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0;",
+        "    .reg .u32 %r_d, %r_tid, %r_m, %r_M, %r_D, %lane, %warp;",
+        "    .reg .u64 %rd_x, %rd_dz, %rd_dw, %rd_d, %rd_off, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_x, %f_dz, %f_acc, %sh;",
+        *(["    .reg .b16 %h0;"] if x_dt == "bfloat16" else []),
+        "",
+        "    mov.u32 %r_d, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    ld.param.u64 %rd_x, [p_x];",
+        "    ld.param.u64 %rd_dz, [p_dz];",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        "",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_m, %r_tid;",
+        "LOOP_M:",
+        "    setp.ge.u32 %p_done, %r_m, %r_M;",
+        "    @%p_done bra END_M;",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_dz, %rd_off;",
+        "    ld.global.f32 %f_dz, [%rd_ptr];",
+        "    mul.wide.u32 %rd_off, %r_m, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {xsh};",
+        "    add.u64 %rd_ptr, %rd_x, %rd_off;",
+        *emit_ld_elem(x_dt, "%f_x", "%rd_ptr", "%h0"),
+        "    fma.rn.f32 %f_acc, %f_dz, %f_x, %f_acc;",
+        "    add.u32 %r_m, %r_m, 256;",
+        "    bra LOOP_M;",
+        "END_M:",
+        *emit_cta_reduce_sum_256("%f_acc", "sm_w", label="AFTER_RDB_W"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_dw, [p_dw];",
+        "    shl.b64 %rd_off, %rd_d, 2;",
+        "    add.u64 %rd_ptr, %rd_dw, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_acc;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _row_dot_bias_bwd_b_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_row_dot_bwdb"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dz,",
+        "    .param .u64 p_db,",
+        "    .param .u32 p_M",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_b[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0;",
+        "    .reg .u32 %r_tid, %r_m, %r_M, %lane, %warp;",
+        "    .reg .u64 %rd_dz, %rd_db, %rd_off, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_dz, %f_acc, %sh;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u64 %rd_dz, [p_dz];",
+        "",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_m, %r_tid;",
+        "LOOP_M:",
+        "    setp.ge.u32 %p_done, %r_m, %r_M;",
+        "    @%p_done bra END_M;",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_dz, %rd_off;",
+        "    ld.global.f32 %f_dz, [%rd_ptr];",
+        "    add.f32 %f_acc, %f_acc, %f_dz;",
+        "    add.u32 %r_m, %r_m, 256;",
+        "    bra LOOP_M;",
+        "END_M:",
+        *emit_cta_reduce_sum_256("%f_acc", "sm_b", label="AFTER_RDB_B"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_db, [p_db];",
+        "    st.global.f32 [%rd_db], %f_acc;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+# --- 4. r104_kl_term_1step (valid-masked smooth Ouro KL-to-prior) ---
+
+
+def _kl_term_fwd_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_kl_term_fwd"
+    ln2_hex = _f32_hex(math.log(2.0))
+    eps_hex = _f32_hex(1e-6)
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_pk,",
+        "    .param .u64 p_doc,",
+        "    .param .u64 p_loss,",
+        "    .param .u64 p_nval,",
+        "    .param .u32 p_M,",
+        "    .param .f32 p_log_pi,",
+        "    .param .f32 p_weight",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_kl[8];",
+        "    .shared .align 4 .f32 sm_nv[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0, %p_hasdoc, %p_skip, %p_vpos;",
+        "    .reg .u32 %r_tid, %r_m, %r_M, %lane, %warp;",
+        "    .reg .s32 %r_doc;",
+        "    .reg .u64 %rd_pk, %rd_doc, %rd_off, %rd_ptr, %rd_out, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_p, %f_ps, %f_lg, %f_log_pi, %f_w, %f_kl, %f_nv, %f_res, %sh;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u64 %rd_pk, [p_pk];",
+        "    ld.param.u64 %rd_doc, [p_doc];",
+        "    setp.ne.u64 %p_hasdoc, %rd_doc, 0;",
+        "    ld.param.f32 %f_log_pi, [p_log_pi];",
+        "    ld.param.f32 %f_w, [p_weight];",
+        "",
+        "    mov.f32 %f_kl, 0f00000000;",
+        "    mov.f32 %f_nv, 0f00000000;",
+        "    mov.u32 %r_m, %r_tid;",
+        "LOOP_M:",
+        "    setp.ge.u32 %p_done, %r_m, %r_M;",
+        "    @%p_done bra END_M;",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    @!%p_hasdoc bra IS_VALID;",
+        "    add.u64 %rd_ptr, %rd_doc, %rd_off;",
+        "    ld.global.s32 %r_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_skip, %r_doc, 0;",
+        "    @%p_skip bra NEXT_M;",
+        "IS_VALID:",
+        "    add.u64 %rd_ptr, %rd_pk, %rd_off;",
+        "    ld.global.f32 %f_p, [%rd_ptr];",
+        f"    add.f32 %f_ps, %f_p, {eps_hex};",
+        "    lg2.approx.f32 %f_lg, %f_ps;",
+        f"    mul.f32 %f_lg, %f_lg, {ln2_hex};",
+        "    sub.f32 %f_lg, %f_lg, %f_log_pi;",
+        "    fma.rn.f32 %f_kl, %f_p, %f_lg, %f_kl;",
+        "    add.f32 %f_nv, %f_nv, 0f3F800000;",
+        "NEXT_M:",
+        "    add.u32 %r_m, %r_m, 256;",
+        "    bra LOOP_M;",
+        "END_M:",
+        *emit_cta_reduce_sum_256("%f_kl", "sm_kl", label="AFTER_KL_SUM"),
+        *emit_cta_reduce_sum_256("%f_nv", "sm_nv", label="AFTER_KL_NV"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    setp.gt.f32 %p_vpos, %f_nv, 0f00000000;",
+        "    @!%p_vpos bra ZERO_OUT;",
+        "    div.rn.f32 %f_res, %f_kl, %f_nv;",
+        "    mul.f32 %f_res, %f_res, %f_w;",
+        "    bra STORE_OUT;",
+        "ZERO_OUT:",
+        "    mov.f32 %f_res, 0f00000000;",
+        "STORE_OUT:",
+        "    ld.param.u64 %rd_out, [p_loss];",
+        "    st.global.f32 [%rd_out], %f_res;",
+        "    ld.param.u64 %rd_out, [p_nval];",
+        "    st.global.f32 [%rd_out], %f_nv;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _kl_term_bwd_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_kl_term_bwd"
+    ln2_hex = _f32_hex(math.log(2.0))
+    eps_hex = _f32_hex(1e-6)
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_pk,",
+        "    .param .u64 p_doc,",
+        "    .param .u64 p_nval,",
+        "    .param .u64 p_dloss,",
+        "    .param .u64 p_dpk,",
+        "    .param .u32 p_M,",
+        "    .param .f32 p_log_pi,",
+        "    .param .f32 p_weight",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_hasdoc, %p_skip, %p_vzero;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M;",
+        "    .reg .s32 %r_doc;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_p, %f_ps, %f_lg, %f_rat, %f_log_pi, %f_w, %f_dl, %f_nv, %f_sc, %f_out;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_nval];",
+        "    ld.global.f32 %f_nv, [%rd_base];",
+        "    setp.le.f32 %p_vzero, %f_nv, 0f00000000;",
+        "    @%p_vzero bra WRITE_ZERO;",
+        "",
+        "    ld.param.u64 %rd_base, [p_doc];",
+        "    setp.ne.u64 %p_hasdoc, %rd_base, 0;",
+        "    @!%p_hasdoc bra DO_GRAD;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %r_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_skip, %r_doc, 0;",
+        "    @%p_skip bra WRITE_ZERO;",
+        "",
+        "DO_GRAD:",
+        "    ld.param.u64 %rd_base, [p_dloss];",
+        "    ld.global.f32 %f_dl, [%rd_base];",
+        "    ld.param.f32 %f_w, [p_weight];",
+        "    ld.param.f32 %f_log_pi, [p_log_pi];",
+        "    mul.f32 %f_sc, %f_dl, %f_w;",
+        "    div.rn.f32 %f_sc, %f_sc, %f_nv;",
+        "    ld.param.u64 %rd_base, [p_pk];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_p, [%rd_ptr];",
+        f"    add.f32 %f_ps, %f_p, {eps_hex};",
+        "    lg2.approx.f32 %f_lg, %f_ps;",
+        f"    mul.f32 %f_lg, %f_lg, {ln2_hex};",
+        "    sub.f32 %f_lg, %f_lg, %f_log_pi;",
+        "    div.rn.f32 %f_rat, %f_p, %f_ps;",
+        "    add.f32 %f_out, %f_lg, %f_rat;",
+        "    mul.f32 %f_out, %f_out, %f_sc;",
+        "    bra STORE;",
+        "",
+        "WRITE_ZERO:",
+        "    mov.f32 %f_out, 0f00000000;",
+        "STORE:",
+        "    ld.param.u64 %rd_base, [p_dpk];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_out;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+# --- 5. r104_entropy_coupled_weights (Zero-param Axis-1 -> Axis-2 Boltzmann depth) ---
+
+
+def _entropy_coupled_weights_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_entropy_coupled_weights"
+    log2e_hex = _f32_hex(1.0 / math.log(2.0))
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_starts,",
+        "    .param .u64 p_ends,",
+        "    .param .u64 p_doc,",
+        "    .param .u64 p_pchunk,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_R,",
+        "    .param .f32 p_inv_ntgt,",
+        "    .param .f32 p_inv_temp",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_inv, %p_done, %p_gt, %p_r1;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M, %r_R, %r_k, %r_rm1;",
+        "    .reg .s32 %r_st, %r_en, %r_doc, %r_len;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_out, %rd_k, %rd_ptr;",
+        "    .reg .f32 %f_len, %f_inv_n, %f_inv_t, %f_slen, %f_p, %f_sprob, %f_s;",
+        "    .reg .f32 %f_rm1, %f_u, %f_diff, %f_logit, %f_mx, %f_sum, %f_ex, %f_w, %f_unif;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    mul.wide.u32 %rd_off, %r_m, %r_R;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_out, %rd_out, %rd_off;",
+        "",
+        "    setp.le.u32 %p_r1, %r_R, 1;",
+        "    @%p_r1 bra WRITE_R1;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_doc];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %r_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_inv, %r_doc, 0;",
+        "    @%p_inv bra WRITE_UNIF;",
+        "",
+        "    ld.param.u64 %rd_base, [p_starts];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %r_st, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_ends];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %r_en, [%rd_ptr];",
+        "    sub.s32 %r_len, %r_en, %r_st;",
+        "    max.s32 %r_len, %r_len, 1;",
+        "    cvt.rn.f32.s32 %f_len, %r_len;",
+        "    ld.param.f32 %f_inv_n, [p_inv_ntgt];",
+        "    sub.f32 %f_slen, %f_len, 0f3F800000;",
+        "    mul.f32 %f_slen, %f_slen, %f_inv_n;",
+        "    sub.f32 %f_slen, 0f3F800000, %f_slen;",
+        "    max.f32 %f_slen, %f_slen, 0f00000000;",
+        "    min.f32 %f_slen, %f_slen, 0f3F800000;",
+        "",
+        "    ld.param.u64 %rd_base, [p_pchunk];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_p, [%rd_ptr];",
+        "    sub.f32 %f_sprob, %f_p, 0f3F000000;",
+        "    mul.f32 %f_sprob, %f_sprob, 0f40000000;",
+        "    max.f32 %f_sprob, %f_sprob, 0f00000000;",
+        "    min.f32 %f_sprob, %f_sprob, 0f3F800000;",
+        "",
+        "    mul.f32 %f_s, %f_slen, 0f3F400000;",
+        "    fma.rn.f32 %f_s, %f_sprob, 0f3E800000, %f_s;",
+        "    max.f32 %f_s, %f_s, 0f00000000;",
+        "    min.f32 %f_s, %f_s, 0f3F800000;",
+        "",
+        "    sub.u32 %r_rm1, %r_R, 1;",
+        "    cvt.rn.f32.u32 %f_rm1, %r_rm1;",
+        "    ld.param.f32 %f_inv_t, [p_inv_temp];",
+        "",
+        "    // Pass 1: max logit",
+        "    mov.f32 %f_mx, 0fFF7FFFFF;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_MAX:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra END_MAX;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    div.rn.f32 %f_u, %f_u, %f_rm1;",
+        "    sub.f32 %f_diff, %f_u, %f_s;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_inv_t;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    setp.gt.f32 %p_gt, %f_logit, %f_mx;",
+        "    selp.f32 %f_mx, %f_logit, %f_mx, %p_gt;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_MAX;",
+        "END_MAX:",
+        "",
+        "    // Pass 2: sum exp(logit - max)",
+        "    mov.f32 %f_sum, 0f00000000;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_SUM:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra END_SUM;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    div.rn.f32 %f_u, %f_u, %f_rm1;",
+        "    sub.f32 %f_diff, %f_u, %f_s;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_inv_t;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    sub.f32 %f_logit, %f_logit, %f_mx;",
+        f"    mul.f32 %f_logit, %f_logit, {log2e_hex};",
+        "    ex2.approx.f32 %f_ex, %f_logit;",
+        "    add.f32 %f_sum, %f_sum, %f_ex;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_SUM;",
+        "END_SUM:",
+        "",
+        "    // Pass 3: write normalized weights",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_WR:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra DONE;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    div.rn.f32 %f_u, %f_u, %f_rm1;",
+        "    sub.f32 %f_diff, %f_u, %f_s;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_inv_t;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    sub.f32 %f_logit, %f_logit, %f_mx;",
+        f"    mul.f32 %f_logit, %f_logit, {log2e_hex};",
+        "    ex2.approx.f32 %f_ex, %f_logit;",
+        "    div.rn.f32 %f_w, %f_ex, %f_sum;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    add.u64 %rd_ptr, %rd_out, %rd_k;",
+        "    st.global.f32 [%rd_ptr], %f_w;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_WR;",
+        "",
+        "WRITE_R1:",
+        "    st.global.f32 [%rd_out], 0f3F800000;",
+        "    bra DONE;",
+        "",
+        "WRITE_UNIF:",
+        "    cvt.rn.f32.u32 %f_unif, %r_R;",
+        "    rcp.rn.f32 %f_unif, %f_unif;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_UNIF:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra DONE;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    add.u64 %rd_ptr, %rd_out, %rd_k;",
+        "    st.global.f32 [%rd_ptr], %f_unif;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_UNIF;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+# --- 6. Column Extract / Pack / Const Fill / Telemetry PTX Helpers ---
+
+
+def _extract_col_f32_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_extract_col_f32"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_src,",
+        "    .param .u64 p_dst,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M, %r_R, %r_k;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_k, %rd_ptr;",
+        "    .reg .f32 %f_v;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    mul.wide.u32 %rd_off, %r_m, %r_R;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    add.u64 %rd_off, %rd_off, %rd_k;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_src];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_v, [%rd_ptr];",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_dst];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_v;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _write_col_k_f32_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_write_col_k_f32"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_src,",
+        "    .param .u64 p_dst,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M, %r_R, %r_k;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_k, %rd_ptr;",
+        "    .reg .f32 %f_v;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_src];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_v, [%rd_ptr];",
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    mul.wide.u32 %rd_off, %r_m, %r_R;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    add.u64 %rd_off, %rd_off, %rd_k;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_dst];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_v;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _fill_col_const_f32_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_fill_col_const_f32"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dst,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_k,",
+        "    .param .f32 p_val",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M, %r_R, %r_k;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_k, %rd_ptr;",
+        "    .reg .f32 %f_v;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    ld.param.f32 %f_v, [p_val];",
+        "    mul.wide.u32 %rd_off, %r_m, %r_R;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    add.u64 %rd_off, %rd_off, %rd_k;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_dst];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_v;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _raw_boundary_sum_ptx(target: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    kname = "r104_raw_boundary_sum"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_bmask,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_L",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_s[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0;",
+        "    .reg .u32 %r_b, %r_tid, %r_t, %r_L, %lane, %warp;",
+        "    .reg .s32 %r_v;",
+        "    .reg .u64 %rd_row, %rd_off, %rd_ptr, %rd_out, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_v, %f_acc, %sh;",
+        "",
+        "    mov.u32 %r_b, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_L, [p_L];",
+        "    mul.wide.u32 %rd_off, %r_b, %r_L;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_row, [p_bmask];",
+        "    add.u64 %rd_row, %rd_row, %rd_off;",
+        "",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_t, %r_tid;",
+        "LOOP_T:",
+        "    setp.ge.u32 %p_done, %r_t, %r_L;",
+        "    @%p_done bra END_T;",
+        "    cvt.u64.u32 %rd_off, %r_t;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_row, %rd_off;",
+        "    ld.global.s32 %r_v, [%rd_ptr];",
+        "    cvt.rn.f32.s32 %f_v, %r_v;",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    add.u32 %r_t, %r_t, 256;",
+        "    bra LOOP_T;",
+        "END_T:",
+        *emit_cta_reduce_sum_256("%f_acc", "sm_s", label="AFTER_RBS"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    cvt.u64.u32 %rd_off, %r_b;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_out, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_acc;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _step_delta_l2_ptx(target: str, *, dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    sh = _elem_shift(dt)
+    kname = f"r104_step_delta_l2_{dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_hcur,",
+        "    .param .u64 p_hprev,",
+        "    .param .u64 p_doc,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_D",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_sq[8];",
+        "    .reg .pred %p_mdone, %p_ddone, %p_l0, %p_t0, %p_hasdoc, %p_skip, %p_vpos;",
+        "    .reg .u32 %r_tid, %r_m, %r_M, %r_d, %r_D, %lane, %warp;",
+        "    .reg .s32 %r_doc;",
+        "    .reg .u64 %rd_hc, %rd_hp, %rd_doc, %rd_row, %rd_off, %rd_d, %rd_ptr, %rd_out, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_a, %f_b, %f_df, %f_sq, %f_norm, %f_tot, %f_cnt, %f_res, %sh;",
+        *(["    .reg .b16 %h0;"] if dt == "bfloat16" else []),
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    ld.param.u64 %rd_hc, [p_hcur];",
+        "    ld.param.u64 %rd_hp, [p_hprev];",
+        "    ld.param.u64 %rd_doc, [p_doc];",
+        "    setp.ne.u64 %p_hasdoc, %rd_doc, 0;",
+        "",
+        "    mov.f32 %f_tot, 0f00000000;",
+        "    mov.f32 %f_cnt, 0f00000000;",
+        "    mov.u32 %r_m, 0;",
+        "LOOP_M:",
+        "    setp.ge.u32 %p_mdone, %r_m, %r_M;",
+        "    @%p_mdone bra END_M;",
+        "    @!%p_hasdoc bra ROW_VALID;",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_doc, %rd_off;",
+        "    ld.global.s32 %r_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_skip, %r_doc, 0;",
+        "    @%p_skip bra NEXT_M;",
+        "ROW_VALID:",
+        "    mul.wide.u32 %rd_row, %r_m, %r_D;",
+        "    mov.f32 %f_sq, 0f00000000;",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_D:",
+        "    setp.ge.u32 %p_ddone, %r_d, %r_D;",
+        "    @%p_ddone bra END_D;",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        "    add.u64 %rd_off, %rd_row, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {sh};",
+        "    add.u64 %rd_ptr, %rd_hc, %rd_off;",
+        *emit_ld_elem(dt, "%f_a", "%rd_ptr", "%h0"),
+        "    add.u64 %rd_ptr, %rd_hp, %rd_off;",
+        *emit_ld_elem(dt, "%f_b", "%rd_ptr", "%h0"),
+        "    sub.f32 %f_df, %f_a, %f_b;",
+        "    fma.rn.f32 %f_sq, %f_df, %f_df, %f_sq;",
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_D;",
+        "END_D:",
+        *emit_cta_reduce_sum_256("%f_sq", "sm_sq", label="AFTER_DL2"),
+        "    bar.sync 0;",
+        "    sqrt.rn.f32 %f_norm, %f_sq;",
+        "    add.f32 %f_tot, %f_tot, %f_norm;",
+        "    add.f32 %f_cnt, %f_cnt, 0f3F800000;",
+        "NEXT_M:",
+        "    add.u32 %r_m, %r_m, 1;",
+        "    bra LOOP_M;",
+        "END_M:",
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    setp.gt.f32 %p_vpos, %f_cnt, 0f00000000;",
+        "    @!%p_vpos bra ZERO_RES;",
+        "    div.rn.f32 %f_res, %f_tot, %f_cnt;",
+        "    bra STORE_RES;",
+        "ZERO_RES:",
+        "    mov.f32 %f_res, 0f00000000;",
+        "STORE_RES:",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    st.global.f32 [%rd_out], %f_res;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Traced sleek.autograd Custom-VJP Operations (Exact CPU f64 + Pure-PTX GPU)
+# ---------------------------------------------------------------------------
+
+
+def gather_rope_by_pos(cos_full: ag.Var, sin_full: ag.Var, pos_ids: ag.Var) -> tuple[ag.Var, ag.Var]:
+    """Gather per-chunk physical byte-offset RoPE ``(cos_full[pos], sin_full[pos]) -> [B*S, H]``."""
+    if cos_full.ndim != 2 or sin_full.ndim != 2 or cos_full.shape != sin_full.shape:
+        raise ValueError(f"gather_rope_by_pos expects 2-D matching cos/sin, got {cos_full.shape}, {sin_full.shape}")
+    if pos_ids.ndim != 2:
+        raise ValueError(f"gather_rope_by_pos expects 2-D [B, S] pos_ids, got {pos_ids.shape}")
+    l_full, h_dim = int(cos_full.shape[0]), int(cos_full.shape[1])
+    b_dim, s_dim = int(pos_ids.shape[0]), int(pos_ids.shape[1])
+    m_rows = b_dim * s_dim
+
+    c_sg = ag.stop_gradient(cos_full)
+    s_sg = ag.stop_gradient(sin_full)
+    p_sg = ag.stop_gradient(pos_ids)
+    cn, sn, pn = c_sg.name, s_sg.name, p_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        idx = np.clip(ctx[pn].astype(np.int64).reshape(m_rows), 0, l_full - 1)
+        ctx[outs[0]][...] = ctx[cn][idx].astype(ctx[outs[0]].dtype, copy=False)
+        ctx[outs[1]][...] = ctx[sn][idx].astype(ctx[outs[1]].dtype, copy=False)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kname, ptx = _gather_rope_by_pos_ptx(tgt)
+        nk = _load_r104_kernel(("gather_rope",), kname, ptx, tgt)
+        nk.launch(
+            grid=(m_rows, (h_dim + 255) // 256, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], ctx[ins[2]], ctx[outs[0]], ctx[outs[1]], ("u32", l_full), ("u32", h_dim)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    c_out, s_out = ag.custom_vjp(
+        "r104_gather_rope_by_pos",
+        inputs=(c_sg, s_sg, p_sg),
+        out_specs=(("rope_cos_g", (m_rows, h_dim), "float32"), ("rope_sin_g", (m_rows, h_dim), "float32")),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return c_out, s_out
+
+
+def compose_byte_offsets(s0_starts: ag.Var, s1_starts: ag.Var) -> ag.Var:
+    """Map stage-1 chunk starts through stage-0 chunk starts to recover physical byte offsets."""
+    if s0_starts.ndim != 2 or s1_starts.ndim != 2 or s0_starts.shape[0] != s1_starts.shape[0]:
+        raise ValueError(f"compose_byte_offsets shape mismatch: {s0_starts.shape} vs {s1_starts.shape}")
+    b_dim, m0 = int(s0_starts.shape[0]), int(s0_starts.shape[1])
+    m1 = int(s1_starts.shape[1])
+    a_sg = ag.stop_gradient(s0_starts)
+    b_sg = ag.stop_gradient(s1_starts)
+    an, bn = a_sg.name, b_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        s0 = ctx[an].astype(np.int32)
+        s1 = ctx[bn].astype(np.int32)
+        out = np.full((b_dim, m1), -1, dtype=np.int32)
+        for bi in range(b_dim):
+            valid = s1[bi] >= 0
+            if np.any(valid):
+                idx = np.clip(s1[bi, valid], 0, m0 - 1)
+                out[bi, valid] = s0[bi, idx]
+        ctx[outs[0]][...] = out
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kname, ptx = _compose_byte_offsets_ptx(tgt)
+        nk = _load_r104_kernel(("compose_off",), kname, ptx, tgt)
+        nk.launch(
+            grid=(b_dim, (m1 + 255) // 256, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], ctx[outs[0]], ("u32", m0), ("u32", m1)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (out,) = ag.custom_vjp(
+        "r104_compose_byte_offsets",
+        inputs=(a_sg, b_sg),
+        out_specs=(("byte_starts", (b_dim, m1), "int32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return out
+
+
+def _loopformer_mix(
+    h_cur: ag.Var,
+    h_pre: ag.Var,
+    step_alpha: ag.Var,
+    step_beta: ag.Var,
+    *,
+    step_idx: int,
+) -> ag.Var:
+    """Time-conditioned scalar shortcut mix ``alpha[k] * h_cur + beta[k] * h_pre``."""
+    if h_cur.shape != h_pre.shape or h_cur.ndim != 2:
+        raise ValueError(f"loopformer_mix expects matching 2-D tensors, got {h_cur.shape}, {h_pre.shape}")
+    r_param = int(step_alpha.shape[0])
+    k_eff = min(int(step_idx), r_param - 1)
+    n_elems = int(h_cur.shape[0]) * int(h_cur.shape[1])
+    dt = h_cur.dtype
+    hcn, hpn, an, bn = h_cur.name, h_pre.name, step_alpha.name, step_beta.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        a = float(ctx[an].reshape(-1)[k_eff])
+        b = float(ctx[bn].reshape(-1)[k_eff])
+        y = a * ctx[hcn].astype(np.float64) + b * ctx[hpn].astype(np.float64)
+        ctx[outs[0]][...] = y.astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        a = float(ctx[an].reshape(-1)[k_eff])
+        b = float(ctx[bn].reshape(-1)[k_eff])
+        if dins[0] is not None:
+            ctx[dins[0]][...] = (dy * a).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = (dy * b).astype(ctx[dins[1]].dtype)
+        if dins[2] is not None:
+            ctx[dins[2]].fill(0.0)
+            ctx[dins[2]][k_eff] = float(np.sum(dy * ctx[hcn].astype(np.float64)))
+        if dins[3] is not None:
+            ctx[dins[3]].fill(0.0)
+            ctx[dins[3]][k_eff] = float(np.sum(dy * ctx[hpn].astype(np.float64)))
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        hdt = _check_dt(ctx[ins[0]], "h_cur")
+        kname, ptx = _loopformer_mix_fwd_ptx(tgt, dt=hdt)
+        nk = _load_r104_kernel(("lf_fwd", hdt), kname, ptx, tgt)
+        nk.launch(
+            grid=((n_elems + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], ctx[ins[2]], ctx[ins[3]], ctx[outs[0]], ("u32", n_elems), ("u32", k_eff)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        tgt = str(resolve_target(None))
+        st = resolve_stream(ref=ctx[douts[0]])
+        null = ("u64", 0)
+        dy_t = ctx[douts[0]]
+        dy_dt = _check_dt(dy_t, "dy")
+        if dins[0] is not None or dins[1] is not None:
+            dh_ref = ctx[dins[0]] if dins[0] is not None else ctx[dins[1]]  # type: ignore[index]
+            dh_dt = _check_dt(dh_ref, "dh")
+            kn, ptx = _loopformer_mix_bwd_h_ptx(tgt, dy_dt=dy_dt, dh_dt=dh_dt)
+            nk = _load_r104_kernel(("lf_bwdh", dy_dt, dh_dt), kn, ptx, tgt)
+            nk.launch(
+                grid=((n_elems + 255) // 256, 1, 1),
+                block=(256, 1, 1),
+                args=[
+                    dy_t,
+                    ctx[ins[2]],
+                    ctx[ins[3]],
+                    ctx[dins[0]] if dins[0] is not None else null,
+                    ctx[dins[1]] if dins[1] is not None else null,
+                    ("u32", n_elems),
+                    ("u32", k_eff),
+                ],
+                stream=st,
+            )
+        if dins[2] is not None or dins[3] is not None:
+            h_dt = _check_dt(ctx[ins[0]], "h_cur")
+            kn, ptx = _loopformer_mix_bwd_s_ptx(tgt, h_dt=h_dt, dy_dt=dy_dt)
+            nk = _load_r104_kernel(("lf_bwds", h_dt, dy_dt), kn, ptx, tgt)
+            nk.launch(
+                grid=(1, 1, 1),
+                block=(256, 1, 1),
+                args=[
+                    ctx[ins[0]],
+                    ctx[ins[1]],
+                    dy_t,
+                    ctx[dins[2]] if dins[2] is not None else null,
+                    ctx[dins[3]] if dins[3] is not None else null,
+                    ("u32", n_elems),
+                    ("u32", r_param),
+                    ("u32", k_eff),
+                ],
+                stream=st,
+            )
+
+    (out,) = ag.custom_vjp(
+        f"r104_lf_mix_k{k_eff}",
+        inputs=(h_cur, h_pre, step_alpha, step_beta),
+        out_specs=(("lf_mix", h_cur.shape, dt),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(0, 1, 2, 3),
+        deterministic=True,
+    )
+    return out
+
+
+def _row_dot_bias(x: ag.Var, w: ag.Var, b: ag.Var) -> ag.Var:
+    """Compute ``z[m, 0] = sum_d(x[m, d] * w[d]) + b[0]`` in FP32 (TMA-safe Ouro exit gate)."""
+    if x.ndim != 2 or w.ndim != 1 or b.ndim != 1 or int(x.shape[1]) != int(w.shape[0]):
+        raise ValueError(f"row_dot_bias shape mismatch: x={x.shape}, w={w.shape}, b={b.shape}")
+    m_rows, d_dim = int(x.shape[0]), int(x.shape[1])
+    xn, wn, bn = x.name, w.name, b.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        xv = ctx[xn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        bv = float(ctx[bn].reshape(-1)[0])
+        z = (xv @ wv + bv).reshape(m_rows, 1)
+        ctx[outs[0]][...] = z.astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dz = ctx[douts[0]].astype(np.float64).reshape(m_rows)
+        if dins[0] is not None:
+            wv = ctx[wn].astype(np.float64)
+            ctx[dins[0]][...] = (dz[:, None] * wv[None, :]).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            xv = ctx[xn].astype(np.float64)
+            ctx[dins[1]][...] = (dz @ xv).astype(ctx[dins[1]].dtype)
+        if dins[2] is not None:
+            ctx[dins[2]][0] = float(np.sum(dz))
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        xdt = _check_dt(ctx[ins[0]], "x")
+        kn, ptx = _row_dot_bias_fwd_ptx(tgt, x_dt=xdt)
+        nk = _load_r104_kernel(("rdb_fwd", xdt), kn, ptx, tgt)
+        nk.launch(
+            grid=(m_rows, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], ctx[ins[2]], ctx[outs[0]], ("u32", d_dim)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        tgt = str(resolve_target(None))
+        st = resolve_stream(ref=ctx[douts[0]])
+        dz_t = ctx[douts[0]]
+        if dins[0] is not None:
+            dxdt = _check_dt(ctx[dins[0]], "dx")
+            kn, ptx = _row_dot_bias_bwd_x_ptx(tgt, dx_dt=dxdt)
+            nk = _load_r104_kernel(("rdb_bwdx", dxdt), kn, ptx, tgt)
+            nk.launch(
+                grid=(m_rows, (d_dim + 255) // 256, 1),
+                block=(256, 1, 1),
+                args=[dz_t, ctx[ins[1]], ctx[dins[0]], ("u32", d_dim)],
+                stream=st,
+            )
+        if dins[1] is not None:
+            xdt = _check_dt(ctx[ins[0]], "x")
+            kn, ptx = _row_dot_bias_bwd_w_ptx(tgt, x_dt=xdt)
+            nk = _load_r104_kernel(("rdb_bwdw", xdt), kn, ptx, tgt)
+            nk.launch(
+                grid=(d_dim, 1, 1),
+                block=(256, 1, 1),
+                args=[ctx[ins[0]], dz_t, ctx[dins[1]], ("u32", m_rows), ("u32", d_dim)],
+                stream=st,
+            )
+        if dins[2] is not None:
+            kn, ptx = _row_dot_bias_bwd_b_ptx(tgt)
+            nk = _load_r104_kernel(("rdb_bwdb",), kn, ptx, tgt)
+            nk.launch(
+                grid=(1, 1, 1),
+                block=(256, 1, 1),
+                args=[dz_t, ctx[dins[2]], ("u32", m_rows)],
+                stream=st,
+            )
+
+    (z,) = ag.custom_vjp(
+        "r104_row_dot_bias",
+        inputs=(x, w, b),
+        out_specs=(("gate_z", (m_rows, 1), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(0, 1),
+        deterministic=True,
+    )
+    return z
+
+
+def _row_scale_fwd_ptx(target: str, *, dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    sh = _elem_shift(dt)
+    kname = f"r104_row_scale_fwd_{dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_h,",
+        "    .param .u64 p_p,",
+        "    .param .u64 p_y,",
+        "    .param .u32 p_D",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_row, %r_bx, %r_tid, %r_d, %r_D;",
+        "    .reg .u64 %rd_d, %rd_off, %rd_poff, %rd_base, %rd_ptr;",
+        "    .reg .f32 %f_h, %f_p, %f_y;",
+        *(["    .reg .b16 %h0;"] if dt == "bfloat16" else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_bx, %ctaid.y;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_d, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    setp.ge.u32 %p_oob, %r_d, %r_D;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_poff, %r_row;",
+        "    shl.b64 %rd_poff, %rd_poff, 2;",
+        "    ld.param.u64 %rd_base, [p_p];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_poff;",
+        "    ld.global.f32 %f_p, [%rd_ptr];",
+        "",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {sh};",
+        "    ld.param.u64 %rd_base, [p_h];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_ld_elem(dt, "%f_h", "%rd_ptr", "%h0"),
+        "    mul.f32 %f_y, %f_h, %f_p;",
+        "    ld.param.u64 %rd_base, [p_y];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_st_elem(dt, "%f_y", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _row_scale_bwd_ptx(target: str, *, h_dt: str, dy_dt: str, dh_dt: str) -> tuple[str, str]:
+    tgt = str(target).strip()
+    hsh, dysh, dhsh = _elem_shift(h_dt), _elem_shift(dy_dt), _elem_shift(dh_dt)
+    need_h16 = "bfloat16" in (h_dt, dy_dt, dh_dt)
+    kname = f"r104_row_scale_bwd_{h_dt}_{dy_dt}_{dh_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_h,",
+        "    .param .u64 p_p,",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_dh,",
+        "    .param .u64 p_dp,",
+        "    .param .u32 p_D",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_rs[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0, %p_dh_ok, %p_dp_null;",
+        "    .reg .u32 %r_row, %r_tid, %r_D, %r_d, %lane, %warp;",
+        "    .reg .u64 %rd_base, %rd_h_row, %rd_dy_row, %rd_dh_row, %rd_d, %rd_off, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_p, %f_h, %f_dy, %f_dh, %f_acc, %sh;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_row;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_p];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_p, [%rd_ptr];",
+        "",
+        "    mul.wide.u32 %rd_base, %r_row, %r_D;",
+        "    ld.param.u64 %rd_h_row, [p_h];",
+        f"    shl.b64 %rd_off, %rd_base, {hsh};",
+        "    add.u64 %rd_h_row, %rd_h_row, %rd_off;",
+        "    ld.param.u64 %rd_dy_row, [p_dy];",
+        f"    shl.b64 %rd_off, %rd_base, {dysh};",
+        "    add.u64 %rd_dy_row, %rd_dy_row, %rd_off;",
+        "    ld.param.u64 %rd_dh_row, [p_dh];",
+        "    setp.ne.u64 %p_dh_ok, %rd_dh_row, 0;",
+        f"    shl.b64 %rd_off, %rd_base, {dhsh};",
+        "    add.u64 %rd_dh_row, %rd_dh_row, %rd_off;",
+        "",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_D:",
+        "    setp.ge.u32 %p_done, %r_d, %r_D;",
+        "    @%p_done bra END_D;",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        f"    shl.b64 %rd_off, %rd_d, {dysh};",
+        "    add.u64 %rd_ptr, %rd_dy_row, %rd_off;",
+        *emit_ld_elem(dy_dt, "%f_dy", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_d, {hsh};",
+        "    add.u64 %rd_ptr, %rd_h_row, %rd_off;",
+        *emit_ld_elem(h_dt, "%f_h", "%rd_ptr", "%h0"),
+        "    fma.rn.f32 %f_acc, %f_dy, %f_h, %f_acc;",
+        "    @!%p_dh_ok bra NEXT_D;",
+        "    mul.f32 %f_dh, %f_dy, %f_p;",
+        f"    shl.b64 %rd_off, %rd_d, {dhsh};",
+        "    add.u64 %rd_ptr, %rd_dh_row, %rd_off;",
+        *emit_st_elem(dh_dt, "%f_dh", "%rd_ptr", "%h0"),
+        "NEXT_D:",
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_D;",
+        "END_D:",
+        *emit_cta_reduce_sum_256("%f_acc", "sm_rs", label="AFTER_RS_BWD"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_base, [p_dp];",
+        "    setp.eq.u64 %p_dp_null, %rd_base, 0;",
+        "    @%p_dp_null bra DONE;",
+        "    cvt.u64.u32 %rd_off, %r_row;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_acc;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _row_scale_2d(h: ag.Var, p: ag.Var, *, b_dim: int, s_dim: int) -> ag.Var:
+    """Scale each row ``y[m, d] = h[m, d] * p[m, 0]`` with deterministic zero-atomic GPU PTX."""
+    _ = (b_dim, s_dim)
+    m_rows, d_dim = int(h.shape[0]), int(h.shape[1])
+    hn, pn = h.name, p.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        hv = ctx[hn].astype(np.float64)
+        pv = ctx[pn].astype(np.float64).reshape(m_rows, 1)
+        ctx[outs[0]][...] = (hv * pv).astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            pv = ctx[pn].astype(np.float64).reshape(m_rows, 1)
+            ctx[dins[0]][...] = (dy * pv).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            hv = ctx[hn].astype(np.float64)
+            ctx[dins[1]][...] = np.sum(dy * hv, axis=-1, keepdims=True).astype(ctx[dins[1]].dtype)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        hdt = _check_dt(ctx[ins[0]], "h")
+        kn, ptx = _row_scale_fwd_ptx(tgt, dt=hdt)
+        nk = _load_r104_kernel(("rscale_fwd", hdt), kn, ptx, tgt)
+        nk.launch(
+            grid=(m_rows, (d_dim + 255) // 256, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], ctx[outs[0]], ("u32", d_dim)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is None and dins[1] is None:
+            return
+        tgt = str(resolve_target(None))
+        hdt = _check_dt(ctx[ins[0]], "h")
+        dydt = _check_dt(ctx[douts[0]], "dy")
+        dhdt = _check_dt(ctx[dins[0]], "dh") if dins[0] is not None else dydt
+        kn, ptx = _row_scale_bwd_ptx(tgt, h_dt=hdt, dy_dt=dydt, dh_dt=dhdt)
+        nk = _load_r104_kernel(("rscale_bwd", hdt, dydt, dhdt), kn, ptx, tgt)
+        null = ("u64", 0)
+        nk.launch(
+            grid=(m_rows, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[douts[0]],
+                ctx[dins[0]] if dins[0] is not None else null,
+                ctx[dins[1]] if dins[1] is not None else null,
+                ("u32", d_dim),
+            ],
+            stream=resolve_stream(ref=ctx[douts[0]]),
+        )
+
+    (y,) = ag.custom_vjp(
+        "r104_row_scale",
+        inputs=(h, p),
+        out_specs=(("row_scaled", h.shape, h.dtype),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(0, 1),
+        deterministic=True,
+    )
+    return y
+
+
+def _kl_term_1step(
+    p_k: ag.Var,
+    doc_id: ag.Var | None,
+    *,
+    prior_prob: float,
+    weight: float,
+) -> ag.Var:
+    """Smooth valid-masked KL contribution ``weight * mean_valid(p_k * (log(p_k + 1e-6) - log(pi_k)))``."""
+    m_rows = int(math.prod(p_k.shape))
+    log_pi = math.log(max(float(prior_prob), 1e-12))
+    w_val = float(weight)
+    eps = 1e-6
+
+    inputs: tuple[ag.Var, ...]
+    if doc_id is not None:
+        doc_sg = ag.stop_gradient(doc_id)
+        inputs = (p_k, doc_sg)
+        dn: str | None = doc_sg.name
+        saved_in: tuple[int, ...] = (0, 1)
+    else:
+        inputs = (p_k,)
+        dn = None
+        saved_in = (0,)
+    pn = p_k.name
+    nval_box: list[str] = []
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        pv = ctx[pn].astype(np.float64).reshape(m_rows)
+        if dn is not None:
+            valid = (ctx[dn].reshape(m_rows) >= 0).astype(np.float64)
+        else:
+            valid = np.ones((m_rows,), dtype=np.float64)
+        nv = float(np.sum(valid))
+        ctx[outs[1]][0] = nv
+        if nv <= 0.0:
+            ctx[outs[0]][0] = 0.0
+            return
+        term = valid * pv * (np.log(pv + eps) - log_pi)
+        ctx[outs[0]][0] = w_val * float(np.sum(term)) / nv
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is None:
+            return
+        nv = float(ctx[nval_box[0]].reshape(-1)[0])
+        if nv <= 0.0:
+            ctx[dins[0]].fill(0.0)
+            return
+        dl = float(ctx[douts[0]].reshape(-1)[0])
+        pv = ctx[pn].astype(np.float64).reshape(m_rows)
+        if dn is not None:
+            valid = (ctx[dn].reshape(m_rows) >= 0).astype(np.float64)
+        else:
+            valid = np.ones((m_rows,), dtype=np.float64)
+        ps = pv + eps
+        dp = (dl * w_val / nv) * valid * (np.log(ps) - log_pi + pv / ps)
+        ctx[dins[0]][...] = dp.reshape(ctx[dins[0]].shape).astype(ctx[dins[0]].dtype)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _kl_term_fwd_ptx(tgt)
+        nk = _load_r104_kernel(("kl_fwd",), kn, ptx, tgt)
+        doc_arg = ctx[ins[1]] if len(ins) > 1 else ("u64", 0)
+        nk.launch(
+            grid=(1, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                doc_arg,
+                ctx[outs[0]],
+                ctx[outs[1]],
+                ("u32", m_rows),
+                ("f32", log_pi),
+                ("f32", w_val),
+            ],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is None:
+            return
+        tgt = str(resolve_target(None))
+        kn, ptx = _kl_term_bwd_ptx(tgt)
+        nk = _load_r104_kernel(("kl_bwd",), kn, ptx, tgt)
+        doc_arg = ctx[ins[1]] if len(ins) > 1 else ("u64", 0)
+        nk.launch(
+            grid=((m_rows + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                doc_arg,
+                ctx[outs[1]],
+                ctx[douts[0]],
+                ctx[dins[0]],
+                ("u32", m_rows),
+                ("f32", log_pi),
+                ("f32", w_val),
+            ],
+            stream=resolve_stream(ref=ctx[douts[0]]),
+        )
+
+    loss_v, nval_v = ag.custom_vjp(
+        "r104_kl_term_1step",
+        inputs=inputs,
+        out_specs=(("kl_loss", (1,), "float32"), ("kl_nval", (1,), "float32")),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=saved_in,
+        saved_output_indices=(1,),
+        deterministic=True,
+    )
+    nval_box.append(nval_v.name)
+    return loss_v
+
+
+def entropy_coupled_depth_weights_numpy(
+    chunk_starts: np.ndarray,
+    chunk_ends: np.ndarray,
+    chunk_doc_id: np.ndarray,
+    p_chunk: np.ndarray,
+    *,
+    target_ratio: float,
+    loop_depth: int,
+    temp: float = 0.15,
+) -> np.ndarray:
+    """Exact ``float64`` oracle for zero-param Axis-1 -> Axis-2 spatial-surprise depth weights."""
+    st = np.asarray(chunk_starts, dtype=np.int64)
+    en = np.asarray(chunk_ends, dtype=np.int64)
+    doc = np.asarray(chunk_doc_id, dtype=np.int64)
+    pc = np.asarray(p_chunk, dtype=np.float64).reshape(st.shape)
+    b_dim, s_dim = st.shape
+    r = int(loop_depth)
+    if r <= 1:
+        return np.ones((b_dim, s_dim, 1), dtype=np.float64)
+
+    lens = np.maximum(en - st, 1).astype(np.float64)
+    s_len = np.clip(1.0 - (lens - 1.0) / max(1.0, float(target_ratio)), 0.0, 1.0)
+    s_prob = np.clip(2.0 * (pc - 0.5), 0.0, 1.0)
+    surprise = np.clip(0.75 * s_len + 0.25 * s_prob, 0.0, 1.0)
+
+    u = np.linspace(0.0, 1.0, r, dtype=np.float64)[None, None, :]  # [1, 1, r]
+    logits = -((u - surprise[:, :, None]) ** 2) / float(temp)
+    logits -= np.max(logits, axis=-1, keepdims=True)
+    ex = np.exp(logits)
+    w = ex / np.sum(ex, axis=-1, keepdims=True)
+    unif = np.full((1, 1, r), 1.0 / float(r), dtype=np.float64)
+    return np.where((doc >= 0)[:, :, None], w, unif)
+
+
+def entropy_coupled_depth_weights(
+    chunk_starts: ag.Var,
+    chunk_ends: ag.Var,
+    chunk_doc_id: ag.Var,
+    p_chunk: ag.Var,
+    *,
+    target_ratio: float,
+    loop_depth: int,
+    temp: float = 0.15,
+) -> ag.Var:
+    """Zero-parameter Axis-1 -> Axis-2 Boltzmann depth weights ``f32[B, S, r]`` (detached inputs)."""
+    b_dim, s_dim = int(chunk_starts.shape[0]), int(chunk_starts.shape[1])
+    m_rows = b_dim * s_dim
+    r = int(loop_depth)
+    inv_ntgt = 1.0 / max(1.0, float(target_ratio))
+    inv_temp = 1.0 / float(temp)
+
+    st_sg = ag.stop_gradient(chunk_starts)
+    en_sg = ag.stop_gradient(chunk_ends)
+    doc_sg = ag.stop_gradient(chunk_doc_id)
+    pc_sg = ag.stop_gradient(p_chunk)
+    stn, enn, docn, pcn = st_sg.name, en_sg.name, doc_sg.name, pc_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        w = entropy_coupled_depth_weights_numpy(
+            ctx[stn], ctx[enn], ctx[docn], ctx[pcn], target_ratio=target_ratio, loop_depth=r, temp=temp
+        )
+        ctx[outs[0]][...] = w.astype(ctx[outs[0]].dtype)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _entropy_coupled_weights_ptx(tgt)
+        nk = _load_r104_kernel(("ent_coup",), kn, ptx, tgt)
+        nk.launch(
+            grid=((m_rows + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[ins[2]],
+                ctx[ins[3]],
+                ctx[outs[0]],
+                ("u32", m_rows),
+                ("u32", r),
+                ("f32", inv_ntgt),
+                ("f32", inv_temp),
+            ],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (weights,) = ag.custom_vjp(
+        "r104_entropy_coupled_weights",
+        inputs=(st_sg, en_sg, doc_sg, pc_sg),
+        out_specs=(("ent_weights", (b_dim, s_dim, r), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return weights
+
+
+def _extract_col_f32(mat_3d: ag.Var, col_idx: int) -> ag.Var:
+    b_dim, s_dim, r_dim = (int(v) for v in mat_3d.shape)
+    m_rows = b_dim * s_dim
+    k = int(col_idx)
+    m_sg = ag.stop_gradient(mat_3d)
+    mn = m_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        ctx[outs[0]][...] = ctx[mn][:, :, k].reshape(m_rows, 1).astype(ctx[outs[0]].dtype, copy=False)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _extract_col_f32_ptx(tgt)
+        nk = _load_r104_kernel(("extract_col",), kn, ptx, tgt)
+        nk.launch(
+            grid=((m_rows + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[outs[0]], ("u32", m_rows), ("u32", r_dim), ("u32", k)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (col,) = ag.custom_vjp(
+        f"r104_extract_col_{k}",
+        inputs=(m_sg,),
+        out_specs=((f"col_{k}", (m_rows, 1), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return col
+
+
+def _pack_cols_to_3d(cols: Sequence[ag.Var], *, b_dim: int, s_dim: int) -> ag.Var:
+    """Pack ``r`` detached ``f32[B*S, 1]`` vectors into ``f32[B, S, r]`` aux tensor."""
+    r_dim = len(cols)
+    m_rows = b_dim * s_dim
+    sg_cols = tuple(ag.stop_gradient(c) for c in cols)
+    cnames = tuple(c.name for c in sg_cols)
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        arr = np.empty((m_rows, r_dim), dtype=np.float32)
+        for k, nm in enumerate(cnames):
+            arr[:, k] = ctx[nm].reshape(m_rows)
+        ctx[outs[0]][...] = arr.reshape(b_dim, s_dim, r_dim)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _write_col_k_f32_ptx(tgt)
+        nk = _load_r104_kernel(("write_col_k",), kn, ptx, tgt)
+        st = resolve_stream(ref=ctx[ins[0]])
+        for k in range(r_dim):
+            nk.launch(
+                grid=((m_rows + 255) // 256, 1, 1),
+                block=(256, 1, 1),
+                args=[ctx[ins[k]], ctx[outs[0]], ("u32", m_rows), ("u32", r_dim), ("u32", k)],
+                stream=st,
+            )
+
+    (packed,) = ag.custom_vjp(
+        "r104_pack_exit_probs",
+        inputs=sg_cols,
+        out_specs=(("exit_probs", (b_dim, s_dim, r_dim), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return packed
+
+
+def _pack_scalars_to_1d(scalars: Sequence[ag.Var]) -> ag.Var:
+    """Pack ``r`` detached ``f32[1]`` scalars into ``f32[r]`` aux vector."""
+    r_dim = len(scalars)
+    sg_s = tuple(ag.stop_gradient(v) for v in scalars)
+    snames = tuple(v.name for v in sg_s)
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        for k, nm in enumerate(snames):
+            ctx[outs[0]][k] = float(ctx[nm].reshape(-1)[0])
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _write_col_k_f32_ptx(tgt)
+        nk = _load_r104_kernel(("write_col_k",), kn, ptx, tgt)
+        st = resolve_stream(ref=ctx[ins[0]])
+        for k in range(r_dim):
+            nk.launch(
+                grid=(1, 1, 1),
+                block=(256, 1, 1),
+                args=[ctx[ins[k]], ctx[outs[0]], ("u32", 1), ("u32", r_dim), ("u32", k)],
+                stream=st,
+            )
+
+    (out,) = ag.custom_vjp(
+        "r104_pack_step_deltas",
+        inputs=sg_s,
+        out_specs=(("step_deltas", (r_dim,), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return out
+
+
+def _const_exit_probs(ref: ag.Var, weights: Sequence[float], *, b_dim: int, s_dim: int) -> ag.Var:
+    """Emit constant ``f32[B, S, r]`` exit probability distribution for ``fixed`` / ``fixed_prior``."""
+    w_tuple = tuple(float(v) for v in weights)
+    r_dim = len(w_tuple)
+    m_rows = b_dim * s_dim
+    ref_sg = ag.stop_gradient(ref)
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        arr = np.broadcast_to(np.asarray(w_tuple, dtype=np.float32)[None, None, :], (b_dim, s_dim, r_dim))
+        ctx[outs[0]][...] = arr
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _fill_col_const_f32_ptx(tgt)
+        nk = _load_r104_kernel(("fill_col_const",), kn, ptx, tgt)
+        st = resolve_stream(ref=ctx[ins[0]])
+        for k, wv in enumerate(w_tuple):
+            nk.launch(
+                grid=((m_rows + 255) // 256, 1, 1),
+                block=(256, 1, 1),
+                args=[ctx[outs[0]], ("u32", m_rows), ("u32", r_dim), ("u32", k), ("f32", wv)],
+                stream=st,
+            )
+
+    (out,) = ag.custom_vjp(
+        "r104_const_exit_probs",
+        inputs=(ref_sg,),
+        out_specs=(("exit_probs", (b_dim, s_dim, r_dim), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return out
+
+
+def _zero_scalar(ref: ag.Var, *, name: str = "zero_scalar") -> ag.Var:
+    """Emit a detached ``f32[1]`` zero scalar aux tensor (zero host sync, static-slab safe)."""
+    ref_sg = ag.stop_gradient(ref)
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        ctx[outs[0]][0] = 0.0
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _fill_col_const_f32_ptx(tgt)
+        nk = _load_r104_kernel(("fill_col_const",), kn, ptx, tgt)
+        nk.launch(
+            grid=(1, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[outs[0]], ("u32", 1), ("u32", 1), ("u32", 0), ("f32", 0.0)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (out,) = ag.custom_vjp(
+        f"r104_{name}",
+        inputs=(ref_sg,),
+        out_specs=((name, (1,), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return out
+
+
+def _raw_boundary_sum(b_mask_i32: ag.Var) -> ag.Var:
+    """Per-batch raw pre-cap boundary count ``f32[B]`` for exact ``M_cap`` overflow monitoring."""
+    b_dim, l_dim = int(b_mask_i32.shape[0]), int(b_mask_i32.shape[1])
+    b_sg = ag.stop_gradient(b_mask_i32)
+    bn = b_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        ctx[outs[0]][...] = np.sum(ctx[bn], axis=1, dtype=np.float64).astype(np.float32)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _raw_boundary_sum_ptx(tgt)
+        nk = _load_r104_kernel(("raw_bsum",), kn, ptx, tgt)
+        nk.launch(
+            grid=(b_dim, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[outs[0]], ("u32", l_dim)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (out,) = ag.custom_vjp(
+        "r104_raw_boundary_sum",
+        inputs=(b_sg,),
+        out_specs=(("raw_b_sum", (b_dim,), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return out
+
+
+def _step_delta_l2(h_cur: ag.Var, h_prev: ag.Var, doc_id: ag.Var | None) -> ag.Var:
+    """Detached valid-masked mean L2 trajectory delta ``mean_m ||h_cur[m] - h_prev[m]||_2``."""
+    m_rows, d_dim = int(h_cur.shape[0]), int(h_cur.shape[1])
+    hc_sg = ag.stop_gradient(h_cur)
+    hp_sg = ag.stop_gradient(h_prev)
+    if doc_id is not None:
+        doc_sg = ag.stop_gradient(doc_id)
+        inputs: tuple[ag.Var, ...] = (hc_sg, hp_sg, doc_sg)
+        dn: str | None = doc_sg.name
+    else:
+        inputs = (hc_sg, hp_sg)
+        dn = None
+    hcn, hpn = hc_sg.name, hp_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        diff = ctx[hcn].astype(np.float64) - ctx[hpn].astype(np.float64)
+        norms = np.sqrt(np.sum(diff * diff, axis=-1))
+        if dn is not None:
+            valid = ctx[dn].reshape(m_rows) >= 0
+            ctx[outs[0]][0] = float(np.mean(norms[valid])) if np.any(valid) else 0.0
+        else:
+            ctx[outs[0]][0] = float(np.mean(norms)) if m_rows > 0 else 0.0
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        dt = _check_dt(ctx[ins[0]], "h_cur")
+        kn, ptx = _step_delta_l2_ptx(tgt, dt=dt)
+        nk = _load_r104_kernel(("step_dl2", dt), kn, ptx, tgt)
+        doc_arg = ctx[ins[2]] if len(ins) > 2 else ("u64", 0)
+        nk.launch(
+            grid=(1, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], doc_arg, ctx[outs[0]], ("u32", m_rows), ("u32", d_dim)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (out,) = ag.custom_vjp(
+        "r104_step_delta_l2",
+        inputs=inputs,
+        out_specs=(("step_delta", (1,), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Internal Transformer Block, Init & Float64 Reference Helpers
+# ---------------------------------------------------------------------------
+
+
+def _truncated_normal(rng: np.random.Generator, shape: tuple[int, ...], std: float) -> np.ndarray:
+    arr = rng.normal(loc=0.0, scale=float(std), size=shape)
+    bound = 2.0 * float(std)
+    return np.clip(arr, -bound, bound).astype(np.float32)
+
+
+def _rms_norm_f64(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+    ms = np.mean(x * x, axis=-1, keepdims=True)
+    return (x / np.sqrt(ms + float(eps))) * w
+
+
+def _silu_f64(x: np.ndarray) -> np.ndarray:
+    e = np.exp(-np.abs(x))
+    inv = 1.0 / (1.0 + e)
+    sig = np.where(x >= 0.0, inv, e * inv)
+    return x * sig
+
+
+def _sigmoid_f64(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(np.clip(-x, -88.0, 88.0)))
+
+
+def _rope_f64(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
+    """Exact float64 interleaved-pair RoPE supporting both ``[T, H]`` and ``[B*T, H]`` tables."""
+    orig_shape = x.shape
+    m_rows = int(math.prod(orig_shape[:-1]))
+    c_cols = int(orig_shape[-1])
+    t_len, h_len = cos.shape
+    d_head = 2 * h_len
+    n_heads = c_cols // d_head
+    n_rep = m_rows // t_len
+    xv = x.reshape(n_rep, t_len, n_heads, h_len, 2)
+    cv = cos.reshape(1, t_len, 1, h_len)
+    sv = sin.reshape(1, t_len, 1, h_len)
+    xe, xo = xv[..., 0], xv[..., 1]
+    y = np.empty_like(xv)
+    y[..., 0] = cv * xe - sv * xo
+    y[..., 1] = sv * xe + cv * xo
+    return y.reshape(orig_shape)
+
+
+def _to_hnet_stage_cfg(st: StageSpec) -> Any:
+    m2 = HNetMamba2Config(
+        d_model=int(st.d_model),
+        d_state=int(st.d_state),
+        d_conv=int(st.d_conv),
+        expand=int(st.expand),
+        headdim=int(st.headdim),
+        ngroups=int(st.ngroups),
+        chunk_size=int(st.chunk_size),
+        rms_norm_eps=float(st.rms_norm_eps),
+        init_std=float(st.init_std),
+    )
+    return HNetStageConfig(
+        stage_idx=int(st.stage_idx),
+        d_model=int(st.d_model),
+        d_next=int(st.d_next),
+        num_encoder_layers=int(st.num_encoder_layers),
+        num_decoder_layers=int(st.num_decoder_layers),
+        target_ratio=float(st.target_ratio),
+        max_chunks=int(st.max_chunks),
+        lr_multiplier=float(st.lr_multiplier),
+        mamba2=m2,
+        ratio_loss_weight=float(st.ratio_loss_weight),
+        residual_proj_init=str(st.residual_proj_init),
+        rms_norm_eps=float(st.rms_norm_eps),
+        init_std=float(st.init_std),
+    )
+
+
+def _layer_param_specs(cfg: LoopedHNetConfig, *, layer_prefix: str, dtype: str) -> dict[str, tuple[tuple[int, ...], str]]:
+    d = int(cfg.hidden_size)
+    hq_d = int(cfg.num_attention_heads) * int(cfg.head_dim)
+    hkv_d = int(cfg.num_key_value_heads) * int(cfg.head_dim)
+    inter = int(cfg.intermediate_size)
+    specs: dict[str, tuple[tuple[int, ...], str]] = {
+        f"{layer_prefix}norm1": ((d,), dtype),
+        f"{layer_prefix}wq": ((hq_d, d), dtype),
+        f"{layer_prefix}wk": ((hkv_d, d), dtype),
+        f"{layer_prefix}wv": ((hkv_d, d), dtype),
+        f"{layer_prefix}wo": ((d, hq_d), dtype),
+    }
+    if cfg.qk_norm:
+        specs[f"{layer_prefix}q_norm"] = ((int(cfg.head_dim),), dtype)
+        specs[f"{layer_prefix}k_norm"] = ((int(cfg.head_dim),), dtype)
+    specs[f"{layer_prefix}norm2"] = ((d,), dtype)
+    specs[f"{layer_prefix}wgate"] = ((inter, d), dtype)
+    specs[f"{layer_prefix}wup"] = ((inter, d), dtype)
+    specs[f"{layer_prefix}wdown"] = ((d, inter), dtype)
+    return specs
+
+
+def _layer_wd_scales(cfg: LoopedHNetConfig, *, layer_prefix: str) -> dict[str, float]:
+    scales: dict[str, float] = {
+        f"{layer_prefix}norm1": 0.0,
+        f"{layer_prefix}wq": 1.0,
+        f"{layer_prefix}wk": 1.0,
+        f"{layer_prefix}wv": 1.0,
+        f"{layer_prefix}wo": 1.0,
+        f"{layer_prefix}norm2": 0.0,
+        f"{layer_prefix}wgate": 1.0,
+        f"{layer_prefix}wup": 1.0,
+        f"{layer_prefix}wdown": 1.0,
+    }
+    if cfg.qk_norm:
+        scales[f"{layer_prefix}q_norm"] = 0.0
+        scales[f"{layer_prefix}k_norm"] = 0.0
+    return scales
+
+
+def _smol_block_2d(
+    x: ag.Var,
+    *,
+    cfg: LoopedHNetConfig,
+    b_dim: int,
+    s_dim: int,
+    use_rope: bool,
+    params: dict[str, ag.Var],
+    layer_prefix: str,
+    rope_cos: ag.Var | None,
+    rope_sin: ag.Var | None,
+    doc_id: ag.Var | None,
+) -> ag.Var:
+    m_rows = b_dim * s_dim
+    hq = int(cfg.num_attention_heads)
+    hkv = int(cfg.num_key_value_heads)
+    dh = int(cfg.head_dim)
+
+    h = ag.rms_norm(x, params[f"{layer_prefix}norm1"], eps=cfg.rms_norm_eps)
+    q = ag.linear(h, params[f"{layer_prefix}wq"])
+    k = ag.linear(h, params[f"{layer_prefix}wk"])
+    v = ag.linear(h, params[f"{layer_prefix}wv"])
+
+    if cfg.qk_norm:
+        q = ag.reshape(
+            ag.rms_norm(ag.reshape(q, (m_rows * hq, dh)), params[f"{layer_prefix}q_norm"], eps=cfg.rms_norm_eps),
+            (m_rows, hq * dh),
+        )
+        k = ag.reshape(
+            ag.rms_norm(ag.reshape(k, (m_rows * hkv, dh)), params[f"{layer_prefix}k_norm"], eps=cfg.rms_norm_eps),
+            (m_rows, hkv * dh),
+        )
+
+    if use_rope:
+        if rope_cos is None or rope_sin is None:
+            raise ValueError(f"layer {layer_prefix!r} requires RoPE but rope_cos/rope_sin were None")
+        q = ag.rope(q, rope_cos, rope_sin)
+        k = ag.rope(k, rope_cos, rope_sin)
+
+    q4 = ag.transpose(ag.reshape(q, (b_dim, s_dim, hq, dh)), 1, 2)
+    k4 = ag.transpose(ag.reshape(k, (b_dim, s_dim, hkv, dh)), 1, 2)
+    v4 = ag.transpose(ag.reshape(v, (b_dim, s_dim, hkv, dh)), 1, 2)
+
+    if cfg.use_dynamic_doc_mask and doc_id is not None:
+        attn_4d = dynamic_doc_attention(q4, k4, v4, doc_id, causal=True)
+    else:
+        attn_4d = ag.attention(q4, k4, v4, causal=True)
+
+    attn_2d = ag.reshape(ag.transpose(attn_4d, 1, 2), (m_rows, hq * dh))
+    x = ag.add(x, ag.linear(attn_2d, params[f"{layer_prefix}wo"]))
+
+    h2 = ag.rms_norm(x, params[f"{layer_prefix}norm2"], eps=cfg.rms_norm_eps)
+    gate = ag.linear(h2, params[f"{layer_prefix}wgate"])
+    up = ag.linear(h2, params[f"{layer_prefix}wup"])
+    mlp = ag.linear(ag.swiglu(gate, up), params[f"{layer_prefix}wdown"])
+    return ag.add(x, mlp)
+
+
+def _smol_block_f64(
+    x: np.ndarray,
+    *,
+    cfg: LoopedHNetConfig,
+    b_dim: int,
+    s_dim: int,
+    use_rope: bool,
+    params: Mapping[str, np.ndarray],
+    layer_prefix: str,
+    rope_cos: np.ndarray | None,
+    rope_sin: np.ndarray | None,
+    doc_id: np.ndarray | None,
+) -> np.ndarray:
+    m_rows = b_dim * s_dim
+    hq = int(cfg.num_attention_heads)
+    hkv = int(cfg.num_key_value_heads)
+    dh = int(cfg.head_dim)
+    eps = float(cfg.rms_norm_eps)
+
+    h = _rms_norm_f64(x, np.asarray(params[f"{layer_prefix}norm1"], dtype=np.float64), eps)
+    q = h @ np.asarray(params[f"{layer_prefix}wq"], dtype=np.float64).T
+    k = h @ np.asarray(params[f"{layer_prefix}wk"], dtype=np.float64).T
+    v = h @ np.asarray(params[f"{layer_prefix}wv"], dtype=np.float64).T
+
+    if cfg.qk_norm:
+        q = _rms_norm_f64(
+            q.reshape(m_rows * hq, dh), np.asarray(params[f"{layer_prefix}q_norm"], dtype=np.float64), eps
+        ).reshape(m_rows, hq * dh)
+        k = _rms_norm_f64(
+            k.reshape(m_rows * hkv, dh), np.asarray(params[f"{layer_prefix}k_norm"], dtype=np.float64), eps
+        ).reshape(m_rows, hkv * dh)
+
+    if use_rope:
+        assert rope_cos is not None and rope_sin is not None
+        q = _rope_f64(q, rope_cos, rope_sin)
+        k = _rope_f64(k, rope_cos, rope_sin)
+
+    q4 = q.reshape(b_dim, s_dim, hq, dh).transpose(0, 2, 1, 3)
+    k4 = k.reshape(b_dim, s_dim, hkv, dh).transpose(0, 2, 1, 3)
+    v4 = v.reshape(b_dim, s_dim, hkv, dh).transpose(0, 2, 1, 3)
+    doc_eff = (
+        np.asarray(doc_id, dtype=np.int32)
+        if (cfg.use_dynamic_doc_mask and doc_id is not None)
+        else np.zeros((b_dim, s_dim), dtype=np.int32)
+    )
+    attn_4d, _ = dynamic_doc_attention_f64(q4, k4, v4, doc_eff, causal=True)
+    attn_2d = attn_4d.transpose(0, 2, 1, 3).reshape(m_rows, hq * dh)
+    x = x + attn_2d @ np.asarray(params[f"{layer_prefix}wo"], dtype=np.float64).T
+
+    h2 = _rms_norm_f64(x, np.asarray(params[f"{layer_prefix}norm2"], dtype=np.float64), eps)
+    gate = h2 @ np.asarray(params[f"{layer_prefix}wgate"], dtype=np.float64).T
+    up = h2 @ np.asarray(params[f"{layer_prefix}wup"], dtype=np.float64).T
+    return x + (_silu_f64(gate) * up) @ np.asarray(params[f"{layer_prefix}wdown"], dtype=np.float64).T
+
+
+# ---------------------------------------------------------------------------
+# Unified Zero-PyTorch Looped H-Net Smol Model
+# ---------------------------------------------------------------------------
+
+
+def params_to_cuda(
+    params: Mapping[str, np.ndarray],
+    param_specs: Mapping[str, tuple[tuple[int, ...], str]] | None = None,
+    *,
+    dtype: str = "bfloat16",
+) -> dict[str, Any]:
+    """Upload CPU FP32 NumPy parameters to CUDA ``sleek.Tensor`` respecting per-parameter dtypes."""
+    import sleek
+    from sleek.quant import f32_to_bf16_u16
+
+    out: dict[str, Any] = {}
+    for k, arr in params.items():
+        k_dt = param_specs[k][1] if (param_specs is not None and k in param_specs) else str(dtype)
+        arr_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+        if k_dt == "bfloat16":
+            u16 = f32_to_bf16_u16(arr_f32)
+            out[k] = sleek.from_numpy(u16).to("cuda").view(sleek.bfloat16).reshape(arr_f32.shape)
+        elif k_dt == "float32":
+            out[k] = sleek.from_numpy(arr_f32).to("cuda")
+        else:
+            raise ValueError(f"unsupported CUDA parameter dtype {k_dt!r} for {k!r}")
+    return out
+
+
+def batch_to_cuda(batch: Mapping[str, np.ndarray]) -> dict[str, Any]:
+    """Upload a prepared NumPy batch dict (``int32`` + ``float32``) to CUDA ``sleek.Tensor``s."""
+    import sleek
+
+    return {k: sleek.from_numpy(np.ascontiguousarray(v)).to("cuda") for k, v in batch.items()}
+
+
+class LoopedHNetSmolModel:
+    """Unified Round 104 zero-PyTorch model covering all 6 variants, 4 RQ2 regimes & 6 RQ3 ablations."""
+
+    def __init__(self, cfg: LoopedHNetConfig) -> None:
+        self.cfg = cfg
+        self._stage_cfgs: tuple[Any, ...] = tuple(_to_hnet_stage_cfg(st) for st in cfg.stages)
+
+    # ------------------------------------------------------------------
+    # Parameter Specs, Initialization, Per-Component LR & WD Scales
+    # ------------------------------------------------------------------
+
+    def param_specs(self, *, dtype: str | None = None) -> dict[str, tuple[tuple[int, ...], str]]:
+        c = self.cfg
+        dt = c.dtype if dtype is None else str(dtype)
+        specs: dict[str, tuple[tuple[int, ...], str]] = {}
+
+        if c.is_hierarchical:
+            d0 = int(c.stages[0].d_model)
+            specs["byte_embed"] = ((int(c.vocab_size), d0), dt)
+            for st_cfg in self._stage_cfgs:
+                si = st_cfg.stage_idx
+                for li in range(st_cfg.num_encoder_layers):
+                    specs.update(mamba2_param_specs(st_cfg.mamba2, prefix=f"s{si}_enc{li}_", dtype=dt))
+                specs.update(RoutingModule.param_specs(st_cfg, prefix=f"s{si}_router_", dtype=dt))
+                specs.update(DeChunkLayer.param_specs(st_cfg, prefix=f"s{si}_dechunk_", dtype=dt))
+                for li in range(st_cfg.num_decoder_layers):
+                    specs.update(mamba2_param_specs(st_cfg.mamba2, prefix=f"s{si}_dec{li}_", dtype=dt))
+        else:
+            specs["embed_weight"] = ((int(c.vocab_size), int(c.hidden_size)), dt)
+
+        # Prelude -> Core -> Coda
+        for i in range(int(c.num_prelude_layers)):
+            specs.update(_layer_param_specs(c, layer_prefix=f"pre_l{i}_", dtype=dt))
+        for i in range(int(c.num_core_layers)):
+            specs.update(_layer_param_specs(c, layer_prefix=f"core_l{i}_", dtype=dt))
+        if c.has_input_injection:
+            specs["core_adapt_norm"] = ((int(c.hidden_size),), dt)
+        if c.has_loopformer_scalars:
+            r_p = c.effective_train_loop_depth
+            specs["core_step_alpha"] = ((r_p,), "float32")
+            specs["core_step_beta"] = ((r_p,), "float32")
+        if c.has_ouro_gate:
+            specs["core_exit_gate_w"] = ((int(c.hidden_size),), "float32")
+            specs["core_exit_gate_b"] = ((1,), "float32")
+        for i in range(int(c.num_coda_layers)):
+            specs.update(_layer_param_specs(c, layer_prefix=f"coda_l{i}_", dtype=dt))
+        if c.is_hierarchical and c.add_main_final_norm:
+            specs["core_final_norm"] = ((int(c.hidden_size),), dt)
+
+        d_out = int(c.stages[0].d_model) if c.is_hierarchical else int(c.hidden_size)
+        specs["final_norm"] = ((d_out,), dt)
+        if not c.tie_word_embeddings:
+            lm_key = "lm_head" if c.is_hierarchical else "lm_head_weight"
+            specs[lm_key] = ((int(c.vocab_size), d_out), dt)
+        return specs
+
+    def init_params(self, *, seed: int = 0) -> dict[str, np.ndarray]:
+        c = self.cfg
+        base_seed = int(seed)
+        rng = np.random.default_rng(base_seed)
+        std = float(c.init_std)
+        params: dict[str, np.ndarray] = {}
+
+        if c.is_hierarchical:
+            d0 = int(c.stages[0].d_model)
+            params["byte_embed"] = _truncated_normal(rng, (int(c.vocab_size), d0), std)
+            for st_cfg in self._stage_cfgs:
+                si = st_cfg.stage_idx
+                for li in range(st_cfg.num_encoder_layers):
+                    params.update(
+                        mamba2_init_params(st_cfg.mamba2, prefix=f"s{si}_enc{li}_", seed=base_seed + 100 * (si + 1) + li)
+                    )
+                params.update(RoutingModule.init_params(st_cfg, prefix=f"s{si}_router_"))
+                params.update(
+                    DeChunkLayer.init_params(st_cfg, prefix=f"s{si}_dechunk_", seed=base_seed + 100 * (si + 1) + 50)
+                )
+                for li in range(st_cfg.num_decoder_layers):
+                    params.update(
+                        mamba2_init_params(
+                            st_cfg.mamba2, prefix=f"s{si}_dec{li}_", seed=base_seed + 100 * (si + 1) + 70 + li
+                        )
+                    )
+        else:
+            params["embed_weight"] = _truncated_normal(rng, (int(c.vocab_size), int(c.hidden_size)), std)
+
+        rng_tr = np.random.default_rng(base_seed + 907)
+        for sec, count in (("pre_l", c.num_prelude_layers), ("core_l", c.num_core_layers), ("coda_l", c.num_coda_layers)):
+            for i in range(int(count)):
+                lspecs = _layer_param_specs(c, layer_prefix=f"{sec}{i}_", dtype="float32")
+                for nm, (sh, _dt) in lspecs.items():
+                    params[nm] = np.ones(sh, dtype=np.float32) if "norm" in nm else _truncated_normal(rng_tr, sh, std)
+
+        if c.has_input_injection:
+            params["core_adapt_norm"] = np.ones((int(c.hidden_size),), dtype=np.float32)
+        if c.has_loopformer_scalars:
+            r_p = c.effective_train_loop_depth
+            params["core_step_alpha"] = np.ones((r_p,), dtype=np.float32)
+            beta_init = np.full((r_p,), 0.5, dtype=np.float32)
+            beta_init[0] = 1.0
+            params["core_step_beta"] = beta_init
+        if c.has_ouro_gate:
+            params["core_exit_gate_w"] = _truncated_normal(
+                rng_tr, (int(c.hidden_size),), 1.0 / math.sqrt(float(c.hidden_size))
+            )
+            params["core_exit_gate_b"] = np.full((1,), float(c.ouro_gate_bias_init), dtype=np.float32)
+        if c.is_hierarchical and c.add_main_final_norm:
+            params["core_final_norm"] = np.ones((int(c.hidden_size),), dtype=np.float32)
+
+        d_out = int(c.stages[0].d_model) if c.is_hierarchical else int(c.hidden_size)
+        params["final_norm"] = np.ones((d_out,), dtype=np.float32)
+        if not c.tie_word_embeddings:
+            lm_key = "lm_head" if c.is_hierarchical else "lm_head_weight"
+            params[lm_key] = _truncated_normal(rng, (int(c.vocab_size), d_out), std)
+        return params
+
+    def param_lr_scales(self) -> dict[str, float]:
+        """Exact per-stage H-Net LR multipliers + RQ3d ``core_lr_scale``."""
+        c = self.cfg
+        specs = self.param_specs(dtype="float32")
+        main_m = float(c.main_lr_multiplier)
+        core_m = main_m * float(c.core_lr_scale)
+        s0_m = float(c.stages[0].lr_multiplier) if c.is_hierarchical else main_m
+        scales: dict[str, float] = {}
+        for name in specs:
+            if name in ("byte_embed", "final_norm", "lm_head") and c.is_hierarchical:
+                scales[name] = s0_m
+            elif name in ("embed_weight", "final_norm", "lm_head_weight"):
+                scales[name] = main_m
+            elif name.startswith("s0_"):
+                scales[name] = float(c.stages[0].lr_multiplier)
+            elif name.startswith("s1_"):
+                scales[name] = float(c.stages[1].lr_multiplier)
+            elif name == "core_final_norm" or name.startswith(("pre_", "coda_")):
+                scales[name] = main_m
+            elif name.startswith("core_"):
+                scales[name] = core_m
+            else:
+                scales[name] = main_m
+        return scales
+
+    def param_wd_scales(self) -> dict[str, float]:
+        """Zero WD on embeddings, norms, biases, SSM scalars, and LoopFormer step scalars."""
+        c = self.cfg
+        emb_wd = 0.0 if c.no_weight_decay_on_embeddings else 1.0
+        scales: dict[str, float] = {}
+        if c.is_hierarchical:
+            scales["byte_embed"] = emb_wd
+            for st_cfg in self._stage_cfgs:
+                si = st_cfg.stage_idx
+                for li in range(st_cfg.num_encoder_layers):
+                    scales.update(mamba2_param_wd_scales(st_cfg.mamba2, prefix=f"s{si}_enc{li}_"))
+                scales.update(RoutingModule.param_wd_scales(st_cfg, prefix=f"s{si}_router_"))
+                scales.update(DeChunkLayer.param_wd_scales(st_cfg, prefix=f"s{si}_dechunk_"))
+                for li in range(st_cfg.num_decoder_layers):
+                    scales.update(mamba2_param_wd_scales(st_cfg.mamba2, prefix=f"s{si}_dec{li}_"))
+        else:
+            scales["embed_weight"] = emb_wd
+
+        for i in range(int(c.num_prelude_layers)):
+            scales.update(_layer_wd_scales(c, layer_prefix=f"pre_l{i}_"))
+        for i in range(int(c.num_core_layers)):
+            scales.update(_layer_wd_scales(c, layer_prefix=f"core_l{i}_"))
+        if c.has_input_injection:
+            scales["core_adapt_norm"] = 0.0
+        if c.has_loopformer_scalars:
+            scales["core_step_alpha"] = 0.0
+            scales["core_step_beta"] = 0.0
+        if c.has_ouro_gate:
+            scales["core_exit_gate_w"] = 1.0
+            scales["core_exit_gate_b"] = 0.0
+        for i in range(int(c.num_coda_layers)):
+            scales.update(_layer_wd_scales(c, layer_prefix=f"coda_l{i}_"))
+        if c.is_hierarchical and c.add_main_final_norm:
+            scales["core_final_norm"] = 0.0
+        scales["final_norm"] = 0.0
+        if not c.tie_word_embeddings:
+            lm_key = "lm_head" if c.is_hierarchical else "lm_head_weight"
+            scales[lm_key] = emb_wd
+        return scales
+
+    # ------------------------------------------------------------------
+    # Batch Specs & Preparation (PackedBatch OR Raw Windows)
+    # ------------------------------------------------------------------
+
+    def _rope_table_len(self) -> int:
+        c = self.cfg
+        if c.pos_mode == "byte_offset_3_1":
+            return int(c.seq_len)
+        return int(c.main_seq_len)
+
+    def batch_specs(
+        self,
+        *,
+        batch_size: int | None = None,
+        use_embedding_segments: bool = False,
+    ) -> dict[str, tuple[tuple[int, ...], str]]:
+        c = self.cfg
+        b = int(c.batch_size if batch_size is None else batch_size)
+        l_dim = int(c.seq_len)
+        m = b * l_dim
+        specs: dict[str, tuple[tuple[int, ...], str]] = {
+            "input_ids": ((m,), "int32"),
+            "target_ids": ((m,), "int32"),
+        }
+        if c.is_hierarchical or c.use_dynamic_doc_mask:
+            specs["doc_id"] = ((b, l_dim), "int32")
+        if c.any_uses_rope():
+            t_rope = self._rope_table_len()
+            specs["rope_cos"] = ((t_rope, c.head_dim // 2), "float32")
+            specs["rope_sin"] = ((t_rope, c.head_dim // 2), "float32")
+            if (not c.is_hierarchical) and c.pos_mode == "byte_offset_3_1":
+                specs["pos_ids"] = ((b, l_dim), "int32")
+        if use_embedding_segments:
+            specs["embed_offsets"] = ((int(c.vocab_size) + 1,), "int32")
+            specs["embed_pos"] = ((m,), "int32")
+        return specs
+
+    def prepare_batch_numpy(
+        self,
+        source: Any,
+        *,
+        doc_id: np.ndarray | None = None,
+        pos_ids: np.ndarray | None = None,
+        use_embedding_segments: bool = False,
+    ) -> dict[str, np.ndarray]:
+        """Convert a ``data_pipeline.PackedBatch`` OR ``int[B, seq_len + 1]`` array to a model batch dict."""
+        c = self.cfg
+        l_dim = int(c.seq_len)
+
+        if hasattr(source, "input_ids") and hasattr(source, "targets") and hasattr(source, "doc_id"):
+            inp_2d = np.ascontiguousarray(source.input_ids, dtype=np.int32)
+            tgt_2d = np.ascontiguousarray(source.targets, dtype=np.int32)
+            doc_2d = np.ascontiguousarray(source.doc_id, dtype=np.int32)
+            pos_2d = (
+                np.ascontiguousarray(source.pos_ids, dtype=np.int32)
+                if getattr(source, "pos_ids", None) is not None
+                else None
+            )
+            if inp_2d.ndim != 2 or inp_2d.shape[1] != l_dim:
+                raise ValueError(f"PackedBatch seq_len {inp_2d.shape} != cfg.seq_len {l_dim}")
+            b = int(inp_2d.shape[0])
+            inp = inp_2d.reshape(b * l_dim)
+            tgt = tgt_2d.reshape(b * l_dim)
+        else:
+            arr = np.asarray(source, dtype=np.int32)
+            if arr.ndim == 1:
+                arr = arr[None, :]
+            b, l_plus_1 = arr.shape
+            if l_plus_1 != l_dim + 1:
+                raise ValueError(f"seqs must have length seq_len + 1 = {l_dim + 1}, got {l_plus_1}")
+            inp = np.ascontiguousarray(arr[:, :-1].reshape(b * l_dim), dtype=np.int32)
+            tgt = np.ascontiguousarray(arr[:, 1:].reshape(b * l_dim), dtype=np.int32)
+            doc_2d = (
+                np.zeros((b, l_dim), dtype=np.int32)
+                if doc_id is None
+                else np.ascontiguousarray(doc_id, dtype=np.int32).reshape(b, l_dim)
+            )
+            pos_2d = (
+                None
+                if pos_ids is None
+                else np.ascontiguousarray(pos_ids, dtype=np.int32).reshape(b, l_dim)
+            )
+
+        batch: dict[str, np.ndarray] = {
+            "input_ids": inp,
+            "target_ids": tgt,
+        }
+        if c.is_hierarchical or c.use_dynamic_doc_mask:
+            batch["doc_id"] = doc_2d
+        if c.any_uses_rope():
+            cos, sin = ag.rope_cos_sin(self._rope_table_len(), int(c.head_dim), theta=float(c.rope_theta))
+            batch["rope_cos"] = cos
+            batch["rope_sin"] = sin
+            if (not c.is_hierarchical) and c.pos_mode == "byte_offset_3_1":
+                if pos_2d is None:
+                    pos_2d = np.broadcast_to(np.arange(l_dim, dtype=np.int32)[None, :], (b, l_dim)).copy()
+                batch["pos_ids"] = pos_2d
+        if use_embedding_segments:
+            off, pos = ag.prepare_embedding_segments(inp, int(c.vocab_size))
+            batch["embed_offsets"] = off
+            batch["embed_pos"] = pos
+        return batch
+
+    # ------------------------------------------------------------------
+    # Traced Core (Prelude -> Recurrent Core x r -> Coda) + Depth Routing
+    # ------------------------------------------------------------------
+
+    def _run_main_core_var(
+        self,
+        x_3d: ag.Var,
+        *,
+        params: dict[str, ag.Var],
+        doc_id: ag.Var | None,
+        rope_cos: ag.Var | None,
+        rope_sin: ag.Var | None,
+        chunk_starts: ag.Var | None,
+        chunk_ends: ag.Var | None,
+        p_chunk: ag.Var | None,
+        target_ratio: float,
+        aux: dict[str, ag.Var],
+    ) -> tuple[ag.Var, ag.Var]:
+        c = self.cfg
+        b_dim, s_dim, d_dim = (int(v) for v in x_3d.shape)
+        m_rows = b_dim * s_dim
+
+        x_2d = ag.reshape(x_3d, (m_rows, d_dim))
+
+        # 1. Optional Prelude layers (RQ3a)
+        pre_sched = c.prelude_rope_schedule()
+        for i in range(int(c.num_prelude_layers)):
+            if c.checkpoint_core:
+                with ag.region(f"pre_l{i}", recompute=True):
+                    x_2d = _smol_block_2d(
+                        x_2d,
+                        cfg=c,
+                        b_dim=b_dim,
+                        s_dim=s_dim,
+                        use_rope=pre_sched[i],
+                        params=params,
+                        layer_prefix=f"pre_l{i}_",
+                        rope_cos=rope_cos,
+                        rope_sin=rope_sin,
+                        doc_id=doc_id,
+                    )
+            else:
+                x_2d = _smol_block_2d(
+                    x_2d,
+                    cfg=c,
+                    b_dim=b_dim,
+                    s_dim=s_dim,
+                    use_rope=pre_sched[i],
+                    params=params,
+                    layer_prefix=f"pre_l{i}_",
+                    rope_cos=rope_cos,
+                    rope_sin=rope_sin,
+                    doc_id=doc_id,
+                )
+
+        # 2. Recurrent Core (r >= 1) with RQ2 depth modes, RQ3b TBPTT & RQ3c injection
+        r = int(c.loop_depth)
+        bptt_k = c.effective_bptt_steps
+        detach_after = r - bptt_k
+        core_sched = c.core_rope_schedule()
+
+        def _core_pass(h_in: ag.Var) -> ag.Var:
+            cur = h_in
+            for li in range(int(c.num_core_layers)):
+                cur = _smol_block_2d(
+                    cur,
+                    cfg=c,
+                    b_dim=b_dim,
+                    s_dim=s_dim,
+                    use_rope=core_sched[li],
+                    params=params,
+                    layer_prefix=f"core_l{li}_",
+                    rope_cos=rope_cos,
+                    rope_sin=rope_sin,
+                    doc_id=doc_id,
+                )
+            return cur
+
+        # Precompute spatial-surprise depth weights for entropy_coupled (zero extra params!)
+        ent_weights_3d: ag.Var | None = None
+        if c.depth_mode == "entropy_coupled" and r >= 2:
+            if chunk_starts is not None and chunk_ends is not None and doc_id is not None and p_chunk is not None:
+                ent_weights_3d = entropy_coupled_depth_weights(
+                    chunk_starts,
+                    chunk_ends,
+                    doc_id,
+                    p_chunk,
+                    target_ratio=target_ratio,
+                    loop_depth=r,
+                    temp=c.entropy_temp,
+                )
+            else:
+                # Non-hierarchical fallback (e.g. looped_bpe_smol with entropy_coupled):
+                # length=1, P=0.5 -> s_j = 0.75 Boltzmann distribution over k
+                u = np.linspace(0.0, 1.0, r, dtype=np.float64)
+                lg = -((u - 0.75) ** 2) / float(c.entropy_temp)
+                lg -= np.max(lg)
+                ex = np.exp(lg)
+                w_fb = (ex / np.sum(ex)).tolist()
+                ent_weights_3d = _const_exit_probs(x_2d, w_fb, b_dim=b_dim, s_dim=s_dim)
+
+        fixed_prior_w = c.fixed_prior_weights(r) if (c.depth_mode == "fixed_prior" and r >= 2) else ()
+        ouro_prior_w = c.ouro_prior_weights(r) if (c.depth_mode == "ouro" and r >= 2) else ()
+
+        h_pre = x_2d
+        h_pre_active = h_pre
+        h_cur = x_2d
+        accum_h: ag.Var | None = None
+        survival: ag.Var | None = None
+        ouro_probs: list[ag.Var] = []
+        step_deltas_list: list[ag.Var] = []
+        mor_loss_terms: list[ag.Var] = []
+
+        emit_loop_telemetry = c.is_looped
+
+        for step_idx in range(r):
+            h_prev = h_cur
+            # Input injection (RQ3c)
+            if c.has_input_injection:
+                if c.injection_mode == "loopformer":
+                    mixed = _loopformer_mix(
+                        h_cur,
+                        h_pre_active,
+                        params["core_step_alpha"],
+                        params["core_step_beta"],
+                        step_idx=step_idx,
+                    )
+                    step_in = ag.rms_norm(mixed, params["core_adapt_norm"], eps=c.rms_norm_eps)
+                else:
+                    ha = h_cur if c.inject_alpha == 1.0 else ag.scale(h_cur, float(c.inject_alpha))
+                    hb = h_pre_active if c.inject_beta == 1.0 else ag.scale(h_pre_active, float(c.inject_beta))
+                    step_in = ag.rms_norm(ag.add(ha, hb), params["core_adapt_norm"], eps=c.rms_norm_eps)
+            else:
+                step_in = h_cur
+
+            if c.checkpoint_core:
+                with ag.region(f"core_loop_{step_idx}", recompute=True):
+                    h_cur = _core_pass(step_in)
+            else:
+                h_cur = _core_pass(step_in)
+
+            if emit_loop_telemetry:
+                step_deltas_list.append(_step_delta_l2(h_cur, h_prev, doc_id))
+
+            # RQ2 Depth Aggregation
+            if r >= 2 and c.depth_mode == "ouro":
+                w_gate = params["core_exit_gate_w"]
+                b_gate = params["core_exit_gate_b"]
+                if step_idx < r - 1:
+                    z_k = _row_dot_bias(h_cur, w_gate, b_gate)
+                    q_k = ag.sigmoid(z_k)
+                    one_minus_q_k = ag.sigmoid(ag.neg(z_k))
+                    if survival is None:
+                        p_k = q_k
+                        survival = one_minus_q_k
+                    else:
+                        p_k = ag.mul(survival, q_k)
+                        survival = ag.mul(survival, one_minus_q_k)
+                else:
+                    assert survival is not None
+                    p_k = survival
+                ouro_probs.append(p_k)
+                contrib = _row_scale_2d(h_cur, p_k, b_dim=b_dim, s_dim=s_dim)
+                accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
+                if c.mor_loss_weight > 0.0:
+                    mor_loss_terms.append(
+                        _kl_term_1step(p_k, doc_id, prior_prob=ouro_prior_w[step_idx], weight=c.mor_loss_weight)
+                    )
+            elif r >= 2 and c.depth_mode == "fixed_prior":
+                contrib = ag.scale(h_cur, float(fixed_prior_w[step_idx]))
+                accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
+            elif r >= 2 and c.depth_mode == "entropy_coupled":
+                assert ent_weights_3d is not None
+                w_k = _extract_col_f32(ent_weights_3d, step_idx)
+                contrib = _row_scale_2d(h_cur, w_k, b_dim=b_dim, s_dim=s_dim)
+                accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
+
+            # RQ3b Truncated BPTT via ag.stop_gradient after step (r - bptt_k - 1)
+            if detach_after > 0 and (step_idx + 1) == detach_after:
+                h_cur = ag.stop_gradient(h_cur)
+                if c.detach_prelude:
+                    h_pre_active = ag.stop_gradient(h_pre)
+                if accum_h is not None:
+                    accum_h = ag.stop_gradient(accum_h)
+                if survival is not None:
+                    survival = ag.stop_gradient(survival)
+
+        out_2d = accum_h if (accum_h is not None and r >= 2) else h_cur
+
+        # Assemble mor_loss and exit_probs / step_deltas telemetry
+        if mor_loss_terms:
+            mor_loss = mor_loss_terms[0]
+            for term in mor_loss_terms[1:]:
+                mor_loss = ag.add(mor_loss, term)
+        else:
+            mor_loss = _zero_scalar(out_2d, name="mor_loss")
+
+        if emit_loop_telemetry:
+            if r == 1:
+                aux["exit_probs"] = _const_exit_probs(out_2d, (1.0,), b_dim=b_dim, s_dim=s_dim)
+            elif c.depth_mode == "ouro":
+                aux["exit_probs"] = _pack_cols_to_3d(ouro_probs, b_dim=b_dim, s_dim=s_dim)
+            elif c.depth_mode == "fixed_prior":
+                aux["exit_probs"] = _const_exit_probs(out_2d, fixed_prior_w, b_dim=b_dim, s_dim=s_dim)
+            elif c.depth_mode == "entropy_coupled":
+                assert ent_weights_3d is not None
+                aux["exit_probs"] = ent_weights_3d
+            else:
+                one_hot = [0.0] * (r - 1) + [1.0]
+                aux["exit_probs"] = _const_exit_probs(out_2d, one_hot, b_dim=b_dim, s_dim=s_dim)
+            aux["step_deltas"] = _pack_scalars_to_1d(step_deltas_list)
+
+        # 3. Optional Coda layers (RQ3a)
+        coda_sched = c.coda_rope_schedule()
+        for i in range(int(c.num_coda_layers)):
+            if c.checkpoint_core:
+                with ag.region(f"coda_l{i}", recompute=True):
+                    out_2d = _smol_block_2d(
+                        out_2d,
+                        cfg=c,
+                        b_dim=b_dim,
+                        s_dim=s_dim,
+                        use_rope=coda_sched[i],
+                        params=params,
+                        layer_prefix=f"coda_l{i}_",
+                        rope_cos=rope_cos,
+                        rope_sin=rope_sin,
+                        doc_id=doc_id,
+                    )
+            else:
+                out_2d = _smol_block_2d(
+                    out_2d,
+                    cfg=c,
+                    b_dim=b_dim,
+                    s_dim=s_dim,
+                    use_rope=coda_sched[i],
+                    params=params,
+                    layer_prefix=f"coda_l{i}_",
+                    rope_cos=rope_cos,
+                    rope_sin=rope_sin,
+                    doc_id=doc_id,
+                )
+
+        if c.is_hierarchical and c.add_main_final_norm:
+            out_2d = ag.rms_norm(out_2d, params["core_final_norm"], eps=c.rms_norm_eps)
+
+        return ag.reshape(out_2d, (b_dim, s_dim, d_dim)), mor_loss
+
+    # ------------------------------------------------------------------
+    # Traced Recursive H-Net Stages + Loss Function
+    # ------------------------------------------------------------------
+
+    def _forward_stage_var(
+        self,
+        stage_idx: int,
+        x: ag.Var,
+        doc_id: ag.Var,
+        params: dict[str, ag.Var],
+        rope_cos_in: ag.Var | None,
+        rope_sin_in: ag.Var | None,
+        ratio_losses: list[ag.Var],
+        aux: dict[str, ag.Var],
+        mor_box: list[ag.Var],
+        prev_byte_starts: ag.Var | None = None,
+    ) -> ag.Var:
+        st_cfg = self._stage_cfgs[stage_idx]
+        si = st_cfg.stage_idx
+        h = x
+        for li in range(st_cfg.num_encoder_layers):
+            h = mamba2_block_forward(h, params, st_cfg.mamba2, prefix=f"s{si}_enc{li}_", doc_id=doc_id)
+
+        routing = RoutingModule.route_forward(h, doc_id, params, st_cfg, prefix=f"s{si}_router_")
+        ratio_losses.append(routing.ratio_loss)
+
+        aux[f"s{si}_b_mask"] = routing.b_mask_i32
+        aux[f"s{si}_p_eff"] = ag.stop_gradient(routing.p_eff)
+        aux[f"s{si}_chunk_counts"] = routing.chunk_counts
+        aux[f"s{si}_chunk_starts"] = routing.chunk_starts
+        aux[f"s{si}_chunk_ends"] = routing.chunk_ends
+        aux[f"s{si}_chunk_doc_id"] = routing.chunk_doc_id
+        aux[f"s{si}_raw_b_sum"] = _raw_boundary_sum(routing.b_mask_i32)
+
+        byte_starts = (
+            routing.chunk_starts
+            if prev_byte_starts is None
+            else compose_byte_offsets(prev_byte_starts, routing.chunk_starts)
+        )
+
+        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward(h, routing, st_cfg)
+
+        if stage_idx + 1 < len(self._stage_cfgs):
+            z_main = self._forward_stage_var(
+                stage_idx + 1,
+                x_next,
+                chunk_doc_id,
+                params,
+                rope_cos_in,
+                rope_sin_in,
+                ratio_losses,
+                aux,
+                mor_box,
+                prev_byte_starts=byte_starts,
+            )
+        else:
+            if self.cfg.any_uses_rope():
+                if self.cfg.pos_mode == "byte_offset_3_1":
+                    assert rope_cos_in is not None and rope_sin_in is not None
+                    cos_c, sin_c = gather_rope_by_pos(rope_cos_in, rope_sin_in, byte_starts)
+                else:
+                    cos_c, sin_c = rope_cos_in, rope_sin_in
+            else:
+                cos_c, sin_c = None, None
+
+            z_main, mor_loss = self._run_main_core_var(
+                x_next,
+                params=params,
+                doc_id=chunk_doc_id,
+                rope_cos=cos_c,
+                rope_sin=sin_c,
+                chunk_starts=routing.chunk_starts,
+                chunk_ends=routing.chunk_ends,
+                p_chunk=p_chunk,
+                target_ratio=float(st_cfg.target_ratio),
+                aux=aux,
+            )
+            mor_box.append(mor_loss)
+
+        h_dec = DeChunkLayer.forward(
+            z_main,
+            h,
+            p_chunk,
+            routing,
+            params,
+            st_cfg,
+            prefix=f"s{si}_dechunk_",
+            ste_mode=self.cfg.ste_mode,
+        )
+        for li in range(st_cfg.num_decoder_layers):
+            h_dec = mamba2_block_forward(h_dec, params, st_cfg.mamba2, prefix=f"s{si}_dec{li}_", doc_id=doc_id)
+        return h_dec
+
+    def make_loss_fn(
+        self,
+        *,
+        batch_size: int | None = None,
+        dtype: str | None = None,
+        ignore_index: int = -100,
+        use_embedding_segments: bool = False,
+        return_aux: bool = True,
+    ) -> Callable[..., ag.Var | tuple[ag.Var, dict[str, ag.Var]]]:
+        """Build a native Phase 0 ``ag.Trainer`` / ``ag.value_and_grad`` loss function."""
+        c = self.cfg
+        b_dim = int(c.batch_size if batch_size is None else batch_size)
+        l_dim = int(c.seq_len)
+        ign = int(ignore_index)
+        param_keys = tuple(self.param_specs(dtype=dtype).keys())
+        has_rope = c.any_uses_rope()
+
+        def loss_fn(**kwargs: ag.Var) -> ag.Var | tuple[ag.Var, dict[str, ag.Var]]:
+            params = {k: kwargs[k] for k in param_keys}
+            aux: dict[str, ag.Var] = {}
+            rope_cos = kwargs["rope_cos"] if has_rope else None
+            rope_sin = kwargs["rope_sin"] if has_rope else None
+            emb_off = kwargs["embed_offsets"] if use_embedding_segments else None
+            emb_pos = kwargs["embed_pos"] if use_embedding_segments else None
+
+            if c.is_hierarchical:
+                d0 = int(c.stages[0].d_model)
+                emb = ag.embedding(params["byte_embed"], kwargs["input_ids"], offsets=emb_off, pos=emb_pos)
+                x0 = ag.reshape(emb, (b_dim, l_dim, d0))
+                ratio_losses: list[ag.Var] = []
+                mor_box: list[ag.Var] = []
+                h_out = self._forward_stage_var(
+                    0,
+                    x0,
+                    kwargs["doc_id"],
+                    params,
+                    rope_cos,
+                    rope_sin,
+                    ratio_losses,
+                    aux,
+                    mor_box,
+                )
+                h_final = ag.rms_norm(ag.reshape(h_out, (b_dim * l_dim, d0)), params["final_norm"], eps=c.rms_norm_eps)
+                lm_w = params["byte_embed"] if c.tie_word_embeddings else params["lm_head"]
+                lm_loss = ag.linear_cross_entropy(
+                    h_final, lm_w, kwargs["target_ids"], ignore_index=ign, z_loss=float(c.z_loss_coeff)
+                )
+                ratio_loss = ratio_losses[0]
+                for rl in ratio_losses[1:]:
+                    ratio_loss = ag.add(ratio_loss, rl)
+                mor_loss = mor_box[0]
+                total_loss = ag.add(lm_loss, ratio_loss)
+                if c.has_ouro_gate and c.loop_depth >= 2 and c.mor_loss_weight > 0.0:
+                    total_loss = ag.add(total_loss, mor_loss)
+            else:
+                d = int(c.hidden_size)
+                emb = ag.embedding(params["embed_weight"], kwargs["input_ids"], offsets=emb_off, pos=emb_pos)
+                x0 = ag.reshape(emb, (b_dim, l_dim, d))
+                if has_rope and c.pos_mode == "byte_offset_3_1":
+                    assert rope_cos is not None and rope_sin is not None
+                    cos_c, sin_c = gather_rope_by_pos(rope_cos, rope_sin, kwargs["pos_ids"])
+                else:
+                    cos_c, sin_c = rope_cos, rope_sin
+                h_core, mor_loss = self._run_main_core_var(
+                    x0,
+                    params=params,
+                    doc_id=kwargs.get("doc_id"),
+                    rope_cos=cos_c,
+                    rope_sin=sin_c,
+                    chunk_starts=None,
+                    chunk_ends=None,
+                    p_chunk=None,
+                    target_ratio=1.0,
+                    aux=aux,
+                )
+                h_final = ag.rms_norm(ag.reshape(h_core, (b_dim * l_dim, d)), params["final_norm"], eps=c.rms_norm_eps)
+                lm_w = params["embed_weight"] if c.tie_word_embeddings else params["lm_head_weight"]
+                lm_loss = ag.linear_cross_entropy(
+                    h_final, lm_w, kwargs["target_ids"], ignore_index=ign, z_loss=float(c.z_loss_coeff)
+                )
+                ratio_loss = _zero_scalar(lm_loss, name="ratio_loss")
+                total_loss = (
+                    ag.add(lm_loss, mor_loss)
+                    if (c.has_ouro_gate and c.loop_depth >= 2 and c.mor_loss_weight > 0.0)
+                    else lm_loss
+                )
+
+            if not return_aux:
+                return total_loss
+
+            # Canonical top-level telemetry ordering
+            ordered_aux: dict[str, ag.Var] = {
+                "lm_loss": ag.stop_gradient(lm_loss),
+                "ratio_loss": ag.stop_gradient(ratio_loss),
+                "mor_loss": ag.stop_gradient(mor_loss),
+            }
+            ordered_aux.update(aux)
+            return total_loss, ordered_aux
+
+        return loss_fn
+
+    def build_step(
+        self,
+        *,
+        batch_size: int | None = None,
+        dtype: str | None = None,
+        ignore_index: int = -100,
+        use_embedding_segments: bool = False,
+        return_aux: bool = True,
+        optimize: bool = True,
+    ) -> ag.AutogradStep:
+        """Trace and pack a static ``ag.AutogradStep`` (``StepGraph`` + ``SlabPlan``)."""
+        b_dim = int(self.cfg.batch_size if batch_size is None else batch_size)
+        p_specs = self.param_specs(dtype=dtype)
+        b_specs = self.batch_specs(batch_size=b_dim, use_embedding_segments=use_embedding_segments)
+        all_specs = {**b_specs, **p_specs}
+        arg_names = list(all_specs.keys())
+        p_set = set(p_specs.keys())
+        argnums = tuple(idx for idx, nm in enumerate(arg_names) if nm in p_set)
+        loss_fn = self.make_loss_fn(
+            batch_size=b_dim,
+            dtype=dtype,
+            ignore_index=ignore_index,
+            use_embedding_segments=use_embedding_segments,
+            return_aux=return_aux,
+        )
+
+        def _pos_fn(*args: ag.Var) -> ag.Var | tuple[ag.Var, dict[str, ag.Var]]:
+            return loss_fn(**dict(zip(arg_names, args, strict=True)))
+
+        return ag.value_and_grad(
+            _pos_fn,
+            specs=all_specs,
+            argnums=argnums,
+            name=f"lhns_{self.cfg.name}",
+            optimize=optimize,
+        )
+
+    def make_lr_schedule(self) -> Callable[[int], float]:
+        """Construct the configured Phase 0 ``ag.wsd_lr`` or ``ag.cosine_lr`` schedule."""
+        c = self.cfg
+        if c.lr_schedule == "wsd":
+            return lambda step: float(
+                ag.wsd_lr(
+                    step,
+                    warmup_steps=int(c.warmup_steps),
+                    total_steps=int(c.total_steps),
+                    max_lr=float(c.peak_lr),
+                    min_lr=float(c.min_lr),
+                    decay_fraction=float(c.wsd_decay_fraction),
+                    decay_style=str(c.wsd_decay_style),
+                )
+            )
+        return lambda step: float(
+            ag.cosine_lr(
+                step,
+                warmup_steps=int(c.warmup_steps),
+                total_steps=int(c.total_steps),
+                max_lr=float(c.peak_lr),
+                min_lr=float(c.min_lr),
+            )
+        )
+
+    def make_trainer(
+        self,
+        *,
+        params: dict[str, Any] | None = None,
+        batch_size: int | None = None,
+        device: str = "cpu",
+        dtype: str | None = None,
+        ignore_index: int = -100,
+        use_embedding_segments: bool | None = None,
+        return_aux: bool = True,
+        micro_steps: int | None = None,
+        optimizer: str | None = None,
+        master_weights: bool | None = None,
+        stochastic_rounding: bool | None = None,
+        allow_unused_params: bool | None = None,
+        seed: int = 0,
+        name: str | None = None,
+    ) -> ag.Trainer:
+        """Build a native Phase 0 ``ag.Trainer`` with ``ag.wsd_lr``, per-stage LR/WD & aux outputs."""
+        c = self.cfg
+        b_dim = int(c.batch_size if batch_size is None else batch_size)
+        eff_dt = c.dtype if dtype is None else str(dtype)
+        eff_opt = c.optimizer_mode if optimizer is None else str(optimizer)
+        eff_micro = int(c.micro_steps if micro_steps is None else micro_steps)
+        eff_emb_seg = (device == "cuda") if use_embedding_segments is None else bool(use_embedding_segments)
+        use_sr = (eff_opt == "adamw_sr") if stochastic_rounding is None else bool(stochastic_rounding)
+        use_mw = (not use_sr) if master_weights is None else bool(master_weights)
+
+        # Allow unused params when TBPTT detaches prelude/early scalars or eval overrides r_test != r_train
+        auto_unused = bool(c.is_truncated_bptt or (c.train_loop_depth is not None and c.loop_depth != c.train_loop_depth))
+        eff_allow_unused = auto_unused if allow_unused_params is None else bool(allow_unused_params)
+
+        if params is None:
+            init_np = self.init_params(seed=int(seed))
+            if device == "cuda":
+                p_specs = self.param_specs(dtype=eff_dt)
+                p_dict: dict[str, Any] = params_to_cuda(init_np, p_specs)
+            else:
+                p_dict = init_np
+        else:
+            p_dict = params
+
+        loss_fn = self.make_loss_fn(
+            batch_size=b_dim,
+            dtype=eff_dt,
+            ignore_index=ignore_index,
+            use_embedding_segments=eff_emb_seg,
+            return_aux=return_aux,
+        )
+        b_specs = self.batch_specs(batch_size=b_dim, use_embedding_segments=eff_emb_seg)
+        return ag.Trainer(
+            loss_fn,
+            params=p_dict,
+            batch_specs=b_specs,
+            lr=float(c.peak_lr),
+            betas=(float(c.adam_beta1), float(c.adam_beta2)),
+            eps=float(c.adam_eps),
+            weight_decay=float(c.weight_decay),
+            param_lr_scales=self.param_lr_scales(),
+            param_wd_scales=self.param_wd_scales(),
+            max_grad_norm=float(c.max_grad_norm),
+            master_weights=use_mw,
+            stochastic_rounding=use_sr,
+            optimizer="adamw",
+            lr_schedule=self.make_lr_schedule(),
+            micro_steps=eff_micro,
+            device=device,
+            allow_unused_params=eff_allow_unused,
+            name=(f"trainer_{c.name}" if name is None else name),
+        )
+
+    def build_eval_model_with_depth(
+        self,
+        r_test: int,
+        *,
+        include_z_loss: bool = False,
+    ) -> LoopedHNetSmolModel:
+        """Instantiate an eval model at arbitrary ``r_test`` sharing 100% identical trained params."""
+        return LoopedHNetSmolModel(self.cfg.with_eval_loop_depth(int(r_test), include_z_loss=include_z_loss))
+
+    # ------------------------------------------------------------------
+    # Independent Pure-NumPy Exact Float64 Oracle
+    # ------------------------------------------------------------------
+
+    def _run_main_core_f64(
+        self,
+        x_3d: np.ndarray,
+        *,
+        params: Mapping[str, np.ndarray],
+        doc_id: np.ndarray | None,
+        rope_cos: np.ndarray | None,
+        rope_sin: np.ndarray | None,
+        chunk_starts: np.ndarray | None,
+        chunk_ends: np.ndarray | None,
+        p_chunk: np.ndarray | None,
+        target_ratio: float,
+    ) -> tuple[np.ndarray, float, np.ndarray | None, np.ndarray | None]:
+        c = self.cfg
+        b_dim, s_dim, d_dim = x_3d.shape
+        m_rows = b_dim * s_dim
+        eps = float(c.rms_norm_eps)
+        x_2d = x_3d.reshape(m_rows, d_dim).copy()
+
+        pre_sched = c.prelude_rope_schedule()
+        for i in range(int(c.num_prelude_layers)):
+            x_2d = _smol_block_f64(
+                x_2d,
+                cfg=c,
+                b_dim=b_dim,
+                s_dim=s_dim,
+                use_rope=pre_sched[i],
+                params=params,
+                layer_prefix=f"pre_l{i}_",
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                doc_id=doc_id,
+            )
+
+        r = int(c.loop_depth)
+        core_sched = c.core_rope_schedule()
+        h_pre = x_2d.copy()
+        h_cur = x_2d.copy()
+        accum_h = np.zeros_like(h_cur)
+        survival = np.ones((m_rows, 1), dtype=np.float64)
+
+        ent_w: np.ndarray | None = None
+        if c.depth_mode == "entropy_coupled" and r >= 2:
+            if chunk_starts is not None and chunk_ends is not None and doc_id is not None and p_chunk is not None:
+                ent_w = entropy_coupled_depth_weights_numpy(
+                    chunk_starts, chunk_ends, doc_id, p_chunk, target_ratio=target_ratio, loop_depth=r, temp=c.entropy_temp
+                )
+            else:
+                u = np.linspace(0.0, 1.0, r, dtype=np.float64)
+                lg = -((u - 0.75) ** 2) / float(c.entropy_temp)
+                lg -= np.max(lg)
+                ex = np.exp(lg)
+                ent_w = np.broadcast_to((ex / np.sum(ex))[None, None, :], (b_dim, s_dim, r)).copy()
+
+        fp_w = c.fixed_prior_weights(r) if (c.depth_mode == "fixed_prior" and r >= 2) else ()
+        ouro_pi = c.ouro_prior_weights(r) if (c.depth_mode == "ouro" and r >= 2) else ()
+        ouro_probs: list[np.ndarray] = []
+        step_deltas: list[float] = []
+        mor_loss = 0.0
+        valid_flat = (
+            (np.asarray(doc_id, dtype=np.int32).reshape(m_rows) >= 0)
+            if doc_id is not None
+            else np.ones((m_rows,), dtype=bool)
+        )
+        n_valid = float(np.sum(valid_flat))
+
+        for step_idx in range(r):
+            h_prev = h_cur
+            if c.has_input_injection:
+                if c.injection_mode == "loopformer":
+                    sa = np.asarray(params["core_step_alpha"], dtype=np.float64)
+                    sb = np.asarray(params["core_step_beta"], dtype=np.float64)
+                    k_eff = min(step_idx, sa.size - 1)
+                    mixed = sa[k_eff] * h_cur + sb[k_eff] * h_pre
+                else:
+                    mixed = float(c.inject_alpha) * h_cur + float(c.inject_beta) * h_pre
+                step_in = _rms_norm_f64(mixed, np.asarray(params["core_adapt_norm"], dtype=np.float64), eps)
+            else:
+                step_in = h_cur
+
+            cur = step_in
+            for li in range(int(c.num_core_layers)):
+                cur = _smol_block_f64(
+                    cur,
+                    cfg=c,
+                    b_dim=b_dim,
+                    s_dim=s_dim,
+                    use_rope=core_sched[li],
+                    params=params,
+                    layer_prefix=f"core_l{li}_",
+                    rope_cos=rope_cos,
+                    rope_sin=rope_sin,
+                    doc_id=doc_id,
+                )
+            h_cur = cur
+
+            if c.is_looped:
+                norms = np.sqrt(np.sum((h_cur - h_prev) ** 2, axis=-1))
+                step_deltas.append(float(np.mean(norms[valid_flat])) if np.any(valid_flat) else 0.0)
+
+            if r >= 2 and c.depth_mode == "ouro":
+                if step_idx < r - 1:
+                    wg = np.asarray(params["core_exit_gate_w"], dtype=np.float64)
+                    bg = float(np.asarray(params["core_exit_gate_b"], dtype=np.float64).reshape(-1)[0])
+                    z_k = (h_cur @ wg + bg).reshape(m_rows, 1)
+                    q_k = _sigmoid_f64(z_k)
+                    p_k = survival * q_k
+                    survival = survival * _sigmoid_f64(-z_k)
+                else:
+                    p_k = survival.copy()
+                ouro_probs.append(p_k)
+                accum_h = accum_h + h_cur * p_k
+                if c.mor_loss_weight > 0.0 and n_valid > 0.0:
+                    pf = p_k.reshape(m_rows)
+                    log_pi = math.log(max(ouro_pi[step_idx], 1e-12))
+                    mor_loss += float(c.mor_loss_weight) * float(
+                        np.sum(np.where(valid_flat, pf * (np.log(pf + 1e-6) - log_pi), 0.0)) / n_valid
+                    )
+            elif r >= 2 and c.depth_mode == "fixed_prior":
+                accum_h = accum_h + h_cur * float(fp_w[step_idx])
+            elif r >= 2 and c.depth_mode == "entropy_coupled":
+                assert ent_w is not None
+                accum_h = accum_h + h_cur * ent_w[:, :, step_idx].reshape(m_rows, 1)
+
+        out_2d = accum_h if (r >= 2 and c.depth_mode in ("ouro", "fixed_prior", "entropy_coupled")) else h_cur
+
+        exit_probs_np: np.ndarray | None = None
+        deltas_np: np.ndarray | None = None
+        if c.is_looped:
+            if r == 1:
+                exit_probs_np = np.ones((b_dim, s_dim, 1), dtype=np.float64)
+            elif c.depth_mode == "ouro":
+                exit_probs_np = np.concatenate(ouro_probs, axis=-1).reshape(b_dim, s_dim, r)
+            elif c.depth_mode == "fixed_prior":
+                exit_probs_np = np.broadcast_to(np.asarray(fp_w, dtype=np.float64)[None, None, :], (b_dim, s_dim, r)).copy()
+            elif c.depth_mode == "entropy_coupled":
+                assert ent_w is not None
+                exit_probs_np = ent_w.copy()
+            else:
+                oh = np.zeros((b_dim, s_dim, r), dtype=np.float64)
+                oh[:, :, -1] = 1.0
+                exit_probs_np = oh
+            deltas_np = np.asarray(step_deltas, dtype=np.float64)
+
+        coda_sched = c.coda_rope_schedule()
+        for i in range(int(c.num_coda_layers)):
+            out_2d = _smol_block_f64(
+                out_2d,
+                cfg=c,
+                b_dim=b_dim,
+                s_dim=s_dim,
+                use_rope=coda_sched[i],
+                params=params,
+                layer_prefix=f"coda_l{i}_",
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                doc_id=doc_id,
+            )
+
+        if c.is_hierarchical and c.add_main_final_norm:
+            out_2d = _rms_norm_f64(out_2d, np.asarray(params["core_final_norm"], dtype=np.float64), eps)
+
+        return out_2d.reshape(b_dim, s_dim, d_dim), mor_loss, exit_probs_np, deltas_np
+
+    def _forward_stage_f64(
+        self,
+        stage_idx: int,
+        x: np.ndarray,
+        doc_id: np.ndarray,
+        params: Mapping[str, np.ndarray],
+        rope_cos_in: np.ndarray | None,
+        rope_sin_in: np.ndarray | None,
+        stage_diags: list[dict[str, Any]],
+        core_info: dict[str, Any],
+        prev_byte_starts: np.ndarray | None = None,
+    ) -> np.ndarray:
+        st_cfg = self._stage_cfgs[stage_idx]
+        si = st_cfg.stage_idx
+        h = np.asarray(x, dtype=np.float64)
+        for li in range(st_cfg.num_encoder_layers):
+            h = mamba2_block_prefill_numpy(h, params, st_cfg.mamba2, prefix=f"s{si}_enc{li}_", doc_id=doc_id)
+            assert isinstance(h, np.ndarray)
+
+        r_np = RoutingModule.route_forward_numpy(h, doc_id, params, st_cfg, prefix=f"s{si}_router_")
+        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward_numpy(h, r_np, st_cfg)
+
+        b_dim = doc_id.shape[0]
+        if prev_byte_starts is None:
+            byte_starts = r_np["chunk_starts"]
+        else:
+            m0 = prev_byte_starts.shape[1]
+            s1 = r_np["chunk_starts"]
+            byte_starts = np.full_like(s1, -1)
+            for bi in range(b_dim):
+                v = s1[bi] >= 0
+                if np.any(v):
+                    byte_starts[bi, v] = prev_byte_starts[bi, np.clip(s1[bi, v], 0, m0 - 1)]
+
+        stage_diags.append(
+            {
+                "stage_idx": si,
+                "b_mask": r_np["b_mask_i32"],
+                "p_eff": r_np["p_eff"],
+                "chunk_counts": r_np["chunk_counts"],
+                "chunk_starts": r_np["chunk_starts"],
+                "chunk_ends": r_np["chunk_ends"],
+                "chunk_doc_id": chunk_doc_id,
+                "raw_b_sum": np.sum(r_np["b_mask_i32"], axis=1, dtype=np.float64),
+                "ratio_loss": float(r_np["ratio_loss_info"]["loss"]),
+            }
+        )
+
+        if stage_idx + 1 < len(self._stage_cfgs):
+            z_main = self._forward_stage_f64(
+                stage_idx + 1,
+                x_next,
+                chunk_doc_id,
+                params,
+                rope_cos_in,
+                rope_sin_in,
+                stage_diags,
+                core_info,
+                prev_byte_starts=byte_starts,
+            )
+        else:
+            if self.cfg.any_uses_rope():
+                assert rope_cos_in is not None and rope_sin_in is not None
+                if self.cfg.pos_mode == "byte_offset_3_1":
+                    idx = np.clip(byte_starts.reshape(-1), 0, rope_cos_in.shape[0] - 1)
+                    cos_c = rope_cos_in[idx]
+                    sin_c = rope_sin_in[idx]
+                else:
+                    cos_c, sin_c = rope_cos_in, rope_sin_in
+            else:
+                cos_c, sin_c = None, None
+            z_main, mor_l, ep_np, dl_np = self._run_main_core_f64(
+                x_next,
+                params=params,
+                doc_id=chunk_doc_id,
+                rope_cos=cos_c,
+                rope_sin=sin_c,
+                chunk_starts=r_np["chunk_starts"],
+                chunk_ends=r_np["chunk_ends"],
+                p_chunk=p_chunk,
+                target_ratio=float(st_cfg.target_ratio),
+            )
+            core_info["mor_loss"] = mor_l
+            core_info["exit_probs"] = ep_np
+            core_info["step_deltas"] = dl_np
+
+        h_dec = DeChunkLayer.forward_numpy(
+            z_main, h, p_chunk, r_np, params, st_cfg, prefix=f"s{si}_dechunk_", ste_mode=self.cfg.ste_mode
+        )
+        for li in range(st_cfg.num_decoder_layers):
+            h_dec = mamba2_block_prefill_numpy(h_dec, params, st_cfg.mamba2, prefix=f"s{si}_dec{li}_", doc_id=doc_id)
+            assert isinstance(h_dec, np.ndarray)
+        return h_dec
+
+    def forward_ref_f64(
+        self,
+        params: Mapping[str, np.ndarray],
+        input_ids: np.ndarray,
+        *,
+        doc_id: np.ndarray | None = None,
+        pos_ids: np.ndarray | None = None,
+        rope_cos: np.ndarray | None = None,
+        rope_sin: np.ndarray | None = None,
+        target_ids: np.ndarray | None = None,
+        ignore_index: int = -100,
+    ) -> dict[str, Any]:
+        """Exact pure-NumPy ``float64`` oracle matching all 6 variants, 4 RQ2 & 6 RQ3 modes."""
+        c = self.cfg
+        inp = np.asarray(input_ids, dtype=np.int64)
+        l_dim = int(c.seq_len)
+        if inp.ndim == 1:
+            b_dim = inp.size // l_dim
+            inp_2d = inp.reshape(b_dim, l_dim)
+        else:
+            b_dim, l_dim = inp.shape
+            inp_2d = inp
+
+        doc = (
+            np.zeros((b_dim, l_dim), dtype=np.int32)
+            if doc_id is None
+            else np.asarray(doc_id, dtype=np.int32).reshape(b_dim, l_dim)
+        )
+        if c.any_uses_rope():
+            if rope_cos is None or rope_sin is None:
+                rc, rs = ag.rope_cos_sin(self._rope_table_len(), int(c.head_dim), theta=float(c.rope_theta))
+                cos64 = rc.astype(np.float64)
+                sin64 = rs.astype(np.float64)
+            else:
+                cos64 = np.asarray(rope_cos, dtype=np.float64)
+                sin64 = np.asarray(rope_sin, dtype=np.float64)
+        else:
+            cos64, sin64 = None, None
+
+        stage_diags: list[dict[str, Any]] = []
+        core_info: dict[str, Any] = {"mor_loss": 0.0, "exit_probs": None, "step_deltas": None}
+
+        if c.is_hierarchical:
+            d0 = int(c.stages[0].d_model)
+            emb_w = np.asarray(params["byte_embed"], dtype=np.float64)
+            x0 = emb_w[inp_2d.reshape(b_dim * l_dim)].reshape(b_dim, l_dim, d0)
+            h_out = self._forward_stage_f64(0, x0, doc, params, cos64, sin64, stage_diags, core_info)
+            h_final = _rms_norm_f64(
+                h_out.reshape(b_dim * l_dim, d0),
+                np.asarray(params["final_norm"], dtype=np.float64),
+                float(c.rms_norm_eps),
+            )
+            lm_w = emb_w if c.tie_word_embeddings else np.asarray(params["lm_head"], dtype=np.float64)
+            ratio_loss = sum(float(sd["ratio_loss"]) for sd in stage_diags)
+        else:
+            d = int(c.hidden_size)
+            emb_w = np.asarray(params["embed_weight"], dtype=np.float64)
+            x0 = emb_w[inp_2d.reshape(b_dim * l_dim)].reshape(b_dim, l_dim, d)
+            if c.any_uses_rope() and c.pos_mode == "byte_offset_3_1":
+                assert cos64 is not None and sin64 is not None
+                p2 = (
+                    np.broadcast_to(np.arange(l_dim, dtype=np.int32)[None, :], (b_dim, l_dim))
+                    if pos_ids is None
+                    else np.asarray(pos_ids, dtype=np.int32).reshape(b_dim, l_dim)
+                )
+                idx = np.clip(p2.reshape(-1), 0, cos64.shape[0] - 1)
+                cos_eff, sin_eff = cos64[idx], sin64[idx]
+            else:
+                cos_eff, sin_eff = cos64, sin64
+            h_core, mor_l, ep_np, dl_np = self._run_main_core_f64(
+                x0,
+                params=params,
+                doc_id=(doc if c.use_dynamic_doc_mask else None),
+                rope_cos=cos_eff,
+                rope_sin=sin_eff,
+                chunk_starts=None,
+                chunk_ends=None,
+                p_chunk=None,
+                target_ratio=1.0,
+            )
+            core_info["mor_loss"] = mor_l
+            core_info["exit_probs"] = ep_np
+            core_info["step_deltas"] = dl_np
+            h_final = _rms_norm_f64(
+                h_core.reshape(b_dim * l_dim, d),
+                np.asarray(params["final_norm"], dtype=np.float64),
+                float(c.rms_norm_eps),
+            )
+            lm_w = emb_w if c.tie_word_embeddings else np.asarray(params["lm_head_weight"], dtype=np.float64)
+            ratio_loss = 0.0
+
+        logits_2d = h_final @ lm_w.T
+        logits = logits_2d.reshape(b_dim, l_dim, int(c.vocab_size))
+        mor_loss = float(core_info["mor_loss"])
+
+        out: dict[str, Any] = {
+            "logits": logits,
+            "stages": stage_diags,
+            "ratio_loss": ratio_loss,
+            "mor_loss": mor_loss,
+            "exit_probs": core_info["exit_probs"],
+            "step_deltas": core_info["step_deltas"],
+        }
+        if target_ids is not None:
+            tgt = np.asarray(target_ids, dtype=np.int64).reshape(b_dim * l_dim)
+            valid = tgt != int(ignore_index)
+            if np.any(valid):
+                lg_v = logits_2d[valid]
+                tg_v = tgt[valid]
+                mx = np.max(lg_v, axis=-1, keepdims=True)
+                lse = mx[:, 0] + np.log(np.sum(np.exp(lg_v - mx), axis=-1))
+                ce = float(np.mean(lse - lg_v[np.arange(tg_v.size), tg_v]))
+                zl = float(c.z_loss_coeff) * float(np.mean(lse * lse))
+            else:
+                ce, zl = 0.0, 0.0
+            lm_loss = ce + zl
+            total_loss = lm_loss + ratio_loss + (mor_loss if (c.has_ouro_gate and c.loop_depth >= 2) else 0.0)
+            out["ce_loss"] = ce
+            out["z_loss"] = zl
+            out["lm_loss"] = lm_loss
+            out["loss"] = total_loss
+            if c.is_byte_level:
+                out["bpb"] = ce / math.log(2.0)
+        return out
+
+    # ------------------------------------------------------------------
+    # $0.00 CPU Static-Slab VRAM Planner
+    # ------------------------------------------------------------------
+
+    def plan_vram(
+        self,
+        *,
+        batch_size: int = 1,
+        device: str = "b200",
+        dtype: str | None = None,
+        optimizer: str = "adamw",
+        max_grad_norm: float | None = 1.0,
+        micro_steps: int = 1,
+        world_size: int = 1,
+    ) -> dict[str, Any]:
+        """Run ``$0.00`` CPU static-slab VRAM planning via ``ag.Trainer.plan_memory``."""
+        eff_dt = self.cfg.dtype if dtype is None else str(dtype)
+        use_sr = optimizer == "adamw_sr"
+        use_mw = not use_sr
+        p_specs = self.param_specs(dtype=eff_dt)
+        b_specs = self.batch_specs(batch_size=batch_size, use_embedding_segments=True)
+        loss_fn = self.make_loss_fn(batch_size=batch_size, dtype=eff_dt, use_embedding_segments=True, return_aux=False)
+        return ag.Trainer.plan_memory(
+            loss_fn,
+            param_specs=p_specs,
+            batch_specs=b_specs,
+            device=device,
+            optimizer="adamw",
+            master_weights=use_mw,
+            stochastic_rounding=use_sr,
+            param_lr_scales=self.param_lr_scales(),
+            param_wd_scales=self.param_wd_scales(),
+            max_grad_norm=max_grad_norm,
+            micro_steps=micro_steps,
+            world_size=world_size,
+            name=f"plan_{self.cfg.name}_{optimizer}",
+        )
+
+
+def plan_vram_3b_matrix(
+    *,
+    variants: Sequence[str] = VARIANTS,
+    optimizers: Sequence[str] = ("adamw", "adamw_sr"),
+    device: str = "b200",
+    batch_size: int = 1,
+) -> list[dict[str, Any]]:
+    """Run ``$0.00`` CPU ``ag.Trainer.plan_memory`` across the 36L-equiv ``smollm3_3b_plan`` matrix."""
+    rows: list[dict[str, Any]] = []
+    for variant in variants:
+        cfg = get_preset(variant, "smollm3_3b_plan")
+        model = LoopedHNetSmolModel(cfg)
+        pb = cfg.param_count_breakdown()
+        fb = cfg.flops_per_byte()
+        for opt in optimizers:
+            plan = model.plan_vram(batch_size=batch_size, device=device, dtype="bfloat16", optimizer=opt)
+            rows.append(
+                {
+                    "label": f"{cfg.name}_{opt}",
+                    "variant": variant,
+                    "optimizer": opt,
+                    "device": device,
+                    "seq_len": cfg.seq_len,
+                    "main_seq_len": cfg.main_seq_len,
+                    "loop_depth": cfg.loop_depth,
+                    "effective_transformer_depth": cfg.effective_transformer_depth,
+                    "unique_params": pb["total"],
+                    "embedding_params": pb["embedding"],
+                    "stage_params": pb["byte_stages"],
+                    "mflops_per_byte": round(fb["mflops_per_byte"], 2),
+                    "params_gb": round(int(plan["params_bytes"]) / 1e9, 3),
+                    "grads_gb": round(int(plan["grads_bytes"]) / 1e9, 3),
+                    "optimizer_gb": round(int(plan["optimizer_state_bytes"]) / 1e9, 3),
+                    "slab_peak_gb": round(int(plan["slab_peak_bytes"]) / 1e9, 3),
+                    "slab_savings_pct": round(float(plan["slab_savings_pct"]), 2),
+                    "total_vram_gb": round(int(plan["total_accounted_bytes"]) / 1e9, 3),
+                    "fits": bool(plan.get("fits", True)),
+                }
+            )
+    return rows
