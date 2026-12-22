@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Peled-POR-Verified Persistent SM-Level Task-Queue Blackwell Decode Megakernel Prototype."""
+from __future__ import annotations
+
+from oracle import (
+    bf16_round_f64,
+    make_random_decode_inputs,
+    make_random_weights,
+    reference_decode_f64,
+    rel_l2_error,
+    simulate_compiled_task_graph_f64,
+)
+from ptx_megakernel import (
+    BLACKWELL_TARGETS,
+    DecodedWeightsGPU,
+    MegakernelRunner,
+    MultiKernelPdlRunner,
+    audit_megakernel_ptx,
+    audit_pdl_baseline_ptx,
+    baseline_pdl_kernels_ptx,
+    build_rope_tables,
+    megakernel_decode_ptx,
+    preflight_compile_all,
+)
+from task_graph import (
+    TASK_BARRIER_EVENT,
+    TASK_GEMV_O,
+    TASK_GEMV_QKV,
+    TASK_OP_NAMES,
+    TASK_RMSNORM,
+    TASK_ROPE_ATTN,
+    TASK_SWIGLU_MLP,
+    CompiledTaskGraph,
+    DecodeModelConfig,
+    EventSpec,
+    MemRegion,
+    SmTask,
+    SmTaskGraph,
+    TaskGraphVerificationError,
+    VerificationReport,
+    build_decode_task_graph,
+)
+
+__all__ = [
+    "BLACKWELL_TARGETS",
+    "TASK_BARRIER_EVENT",
+    "TASK_GEMV_O",
+    "TASK_GEMV_QKV",
+    "TASK_OP_NAMES",
+    "TASK_RMSNORM",
+    "TASK_ROPE_ATTN",
+    "TASK_SWIGLU_MLP",
+    "CompiledTaskGraph",
+    "DecodeModelConfig",
+    "DecodedWeightsGPU",
+    "EventSpec",
+    "MegakernelRunner",
+    "MemRegion",
+    "MultiKernelPdlRunner",
+    "SmTask",
+    "SmTaskGraph",
+    "TaskGraphVerificationError",
+    "VerificationReport",
+    "audit_megakernel_ptx",
+    "audit_pdl_baseline_ptx",
+    "baseline_pdl_kernels_ptx",
+    "bf16_round_f64",
+    "build_decode_task_graph",
+    "build_rope_tables",
+    "make_random_decode_inputs",
+    "make_random_weights",
+    "megakernel_decode_ptx",
+    "preflight_compile_all",
+    "reference_decode_f64",
+    "rel_l2_error",
+    "simulate_compiled_task_graph_f64",
+]

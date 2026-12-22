@@ -20,7 +20,7 @@ The entire **27-kernel absorbed decode block** executes with **0 dynamic allocat
 
 ## Quickstart
 
-Requires `ologan-sleek >= 0.1.4` (`SLEEK_DSL_BLOCK=torch` clean — zero PyTorch dependency).
+Requires `ologan-sleek >= 0.2.0` (or the Sleek `dev` branch; `SLEEK_DSL_BLOCK=torch` clean — zero PyTorch dependency).
 
 ```bash
 # 1. Pure-CPU 0 B-spill + fence_lint + float64 oracle tests ($0.00, no GPU):

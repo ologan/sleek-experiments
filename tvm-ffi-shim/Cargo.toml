@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+[workspace]
+
+[package]
+name = "sleek-tvm-ffi"
+version = "0.1.4"
+edition = "2024"
+license = "BSD-3-Clause"
+rust-version = "1.85"
+publish = false
+description = "Optional outer apache/tvm-ffi v0.1.x C-ABI bridge over Schema-3/Schema-8 verified Sleek .so artifacts"
+
+[lib]
+name = "sleek_tvm_ffi"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+libc = "0.2"
