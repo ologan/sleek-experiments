@@ -65,6 +65,42 @@ Under sharp/ill-conditioned logits ($\sigma = 4.0$), finite $t_{\max}=20$ Sinkho
 
 ---
 
+## Live RTX 5070 Ti (`sm_120a`) Verification & Head-to-Head Benchmarks
+
+Verified live on **NVIDIA GeForce RTX 5070 Ti** (`sm_120a`, `15.53 GiB`, CUDA driver `13.5`, `SLEEK_DSL_BLOCK=torch` zero-PyTorch — full JSON in [`results_rtx5070ti.json`](results_rtx5070ti.json)):
+
+### 1. Live GPU Oracle Parity, Single-`CUDAGraph` 0-Bit Parity & 64-Layer GPU Conservation
+
+- **Oracle Parity (`float64`):** Projection max abs error `1.0e-7` (`mHC`) / `8.0e-8` (`mHC-lite`); FP32 fwd/bwd rel L2 `≤ 2.5e-7`; BF16 `vec2` (`D=512`) & odd scalar (`D=257`) fwd/bwd rel L2 `≤ 1.69e-3` (and logit gradients `dhpre`/`dz`/`da`/`dhpost` `≤ 2.2e-7`).
+- **Single-`CUDAGraph` Full Layer (`M=32, D=1024`, `4` nodes, `0 B` replay allocs):** **0-bit exact** for both `mHC` and `mHC-lite` (`combined_sha256 = c2b11460f70fffb55e1528b244a3e51cf1d513eec375b736bbe05b0941143c1f`).
+- **64-Layer GPU FP32 Conservation ($\sigma = 4.0$):** `mHC` ($t=20$) drifts to `2.14e-02` composite DS error (`3.92e-02` max layer), whereas `mHC-lite` (24-perm BvN) holds **`1.56e-07`** (**`137,000×` tighter conservation**, `1.0000001` spectral norm).
+
+### 2. Matrix-Only Projection Microbenchmark (Single `CUDAGraph`, `flush_l2_mb=64`)
+
+| Tokens `M = B·T` | `mHC` Sinkhorn-20 | `mHC-lite` 24-Perm BvN | Speedup (`lite / mHC`) |
+|---:|---:|---:|---:|
+| `1` | `7.17 µs` | **`2.05 µs`** | **`3.50×`** |
+| `16` | `7.17 µs` | **`2.05 µs`** | **`3.50×`** |
+| `128` | `7.17 µs` | **`2.56 µs`** | **`2.80×`** |
+| `1,024` | `8.19 µs` | **`2.56 µs`** | **`3.20×`** |
+| `4,096` | `16.38 µs` | **`3.07 µs`** | **`5.33×`** |
+
+### 3. Fused BF16 Stream-Mix Forward & Analytic Backward Head-to-Head (`flush_l2_mb=64`)
+
+| Shape `(M, D)` | FWD `mHC` | FWD `mHC-lite` (BW) | FWD Speedup | BWD `mHC` | BWD `mHC-lite` | BWD Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `M=1, D=2048` | `8.19 µs` | **`2.56 µs`** (`14.4 GB/s`) | **`3.20×`** | `16.90 µs` | **`5.63 µs`** | **`3.00×`** |
+| `M=128, D=2048` | `10.24 µs` | **`5.12 µs`** (`924.4 GB/s`) | **`2.00×`** | `19.97 µs` | **`8.70 µs`** | **`2.30×`** |
+| `M=1024, D=2048` | `59.39 µs` | **`55.30 µs`** (`684.7 GB/s`) | **`1.07×`** | `122.88 µs` | **`81.92 µs`** | **`1.50×`** |
+| `M=4096, D=2048` | `208.90 µs` | **`204.80 µs`** (`739.5 GB/s`) | **`1.02×`** | `413.70 µs` | **`311.30 µs`** | **`1.33×`** |
+| `M=1, D=4096` | `8.19 µs` | **`2.56 µs`** (`28.8 GB/s`) | **`3.20×`** | `18.94 µs` | **`7.68 µs`** | **`2.47×`** |
+| `M=128, D=4096` | `13.31 µs` | **`8.19 µs`** (`1,154.0 GB/s`) | **`1.63×`** | `24.58 µs` | **`12.80 µs`** | **`1.92×`** |
+| `M=4096, D=4096` | `415.74 µs` | **`411.65 µs`** (`734.7 GB/s`) | **`1.01×`** | `641.02 µs` | **`622.59 µs`** | **`1.03×`** |
+| `M=1, D=7168` | `7.68 µs` | **`2.56 µs`** (`50.4 GB/s`) | **`3.00×`** | `21.50 µs` | **`10.24 µs`** | **`2.10×`** |
+| `M=4096, D=7168` | `718.85 µs` | **`712.70 µs`** (`742.2 GB/s`) | **`1.01×`** | `1,093.63 µs` | **`1,075.20 µs`** | **`1.02×`** |
+
+---
+
 ## Files
 
 - [`ptx_mhc.py`](./ptx_mhc.py) — All 8 pure-PTX 8.8/9.5 `0 B`-spill kernel generators, `compile_all_kernels` static preflight + `fence_lint` verifier, and `CUDAGraph`-safe GPU launch wrappers.

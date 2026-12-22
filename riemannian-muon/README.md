@@ -117,7 +117,32 @@ Because all matrix scratch buffers are allocated once in a single static `sleek.
 | **`IMuon`** | `342.032 MiB` | `2.375 B/p` | **`5.05×`** |
 | **`Skewon`** | `464.032 MiB` | `3.222 B/p` | **`3.72×`** |
 
-*(Live Blackwell GPU `CUDAGraph` step timings on RTX 5070 Ti / B200 / B300 can be reproduced directly via `bench.py --gpu` and `run_modal.py --run`.)*
+---
+
+## Live RTX 5070 Ti (`sm_120a`) Verification & Single-`CUDAGraph` Benchmarks
+
+Verified live on **NVIDIA GeForce RTX 5070 Ti** (`sm_120a`, `15.53 GiB`, CUDA driver `13.5`, `flush_l2_mb=64`, `SLEEK_DSL_BLOCK=torch` zero-PyTorch — full JSON in [`results_rtx5070ti.json`](results_rtx5070ti.json)):
+
+### 1. Live BF16 Single-`CUDAGraph` Step Latency, Graph Nodes & Manifold Preservation
+
+| Shape | Optimizer | Graph Nodes | Median Step | P95 Step | Static Arena | Manifold Err (Post-Replay) |
+|---|---|---:|---:|---:|---:|---:|
+| `512 × 512` | **`Mano`** (Oblique, 0 GEMMs) | **`2`** | **`79.87 µs`** | `81.92 µs` | `512.6 KiB` | **`4.78 × 10⁻⁴`** (Oblique BF16) |
+| `512 × 512` | **`MuonNS`** | `22` | `1,449.98 µs` | `1,452.03 µs` | `4.00 MiB` | — (Euclidean) |
+| `512 × 512` | **`PolarExpressMuon`** | `22` | `1,456.13 µs` | `1,458.18 µs` | `4.00 MiB` | — (Euclidean) |
+| `512 × 512` | **`GramNSMuon`** | `30` | `1,613.82 µs` | `1,615.87 µs` | `4.00 MiB` | — (Euclidean) |
+| `512 × 512` | **`Skewon`** (Closed-form Cayley Stiefel) | `34` | **`2,358.27 µs`** | `2,359.30 µs` | `7.00 MiB` | **`3.94 × 10⁻³`** (Stiefel BF16) |
+| `512 × 512` | **`IMuon`** (Intrinsic Stiefel) | `59` | `4,193.28 µs` | `4,212.74 µs` | `6.50 MiB` | **`3.68 × 10⁻³`** (Stiefel BF16) |
+| `512 × 1024` | **`Mano`** (Oblique, 0 GEMMs) | **`2`** | **`149.50 µs`** | `151.55 µs` | `1.00 MiB` | **`5.11 × 10⁻⁴`** (Oblique BF16) |
+| `512 × 1024` | **`GramNSMuon`** (Gram-space restart) | `30` | **`1,947.65 µs`** | `1,949.70 µs` | `6.00 MiB` | — (`1.16×` vs `MuonNS`) |
+| `512 × 1024` | **`MuonNS`** | `22` | `2,250.75 µs` | `2,251.78 µs` | `6.00 MiB` | — (Euclidean) |
+| `512 × 1024` | **`PolarExpressMuon`** | `22` | `2,260.99 µs` | `2,263.04 µs` | `6.00 MiB` | — (Euclidean) |
+
+### 2. Live GPU vs CPU Oracle Parity & 10-Step BF16 Manifold Invariance (`128 × 128`)
+
+- All 6 optimizers match their CPU oracles on step 1 within BF16 precision (`rel_l2`: `Mano` `1.65e-3`, `PolarExpress` `1.66e-3`, `MuonNS` `1.67e-3`, `GramNS` `2.31e-3`, `Skewon` `2.69e-3`, `IMuon` `1.43e-2`), stay 100% finite across 10 live GPU steps, and preserve their BF16 manifold bounds (`Mano` `5.84e-4`, `IMuon` `3.70e-3`, `Skewon` `3.93e-3`).
+
+*(Modal B200 / B300 datacenter runs remain reproducible via `run_modal.py --run`.)*
 
 ## Licence
 

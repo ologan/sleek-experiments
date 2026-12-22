@@ -60,6 +60,26 @@ All four objectives share the exact same single-pass online-LSE + shift-invarian
 
 ---
 
+## Live RTX 5070 Ti (`sm_120a`) Verification & Benchmarks
+
+Verified live on **NVIDIA GeForce RTX 5070 Ti** (`sm_120a`, `15.53 GiB`, `70` SMs, CUDA driver `13.5`, `SLEEK_DSL_BLOCK=torch` zero-PyTorch — full JSON in [`results_rtx5070ti.json`](results_rtx5070ti.json)):
+
+- **Exact Bitwise `KL == 0.000000` Across `B ∈ {1, 3, 7, 16}`:** `kl_rollout_train_k3 = 0.0`, `max_abs_logp_diff = 0.0`, `bitwise_rollout_vs_train = True`, and **`0` differing bits** vs `B = 1` across every batch size.
+- **Zero-Copy Shared Weight Slab (`0 µs` Refit):** `21` policy tensors (`213,632 B` contiguous `sleek.arena.Arena`) verified `refit_bytes_copied = 0 B`, `refit_time_us = 0.0 µs` across colocated `rollout_and_train_step` steps (`step 0` & `step 1` both `KL = 0.0`, `bitwise_parity = True`).
+- **CUDA 13.5 `GreenContext` SM Partitioning (`70` SMs):** `mode = sm_split`, `rollout_sms = 24`, `train_ref_sms = 40`, `alignment = 8`, `workqueue_balanced = True`.
+- **Single-`CUDAGraph` Chunked `rl_loss_ptx` (`M=64, D=64, V=256, B_c=16`, DAPO):** **`20.48 µs`** median (`flush_l2_mb=64`, `12` kernel nodes, `0 B` dynamic allocs, **0-bit exact** eager parity, `sha256 = 90781a2e1d1b0e9f...`).
+
+### Chunked `rl_loss_ptx` Live GPU Fwd + In-Place Bwd vs `float64` Oracle (`M=64, D=64, V=256`)
+
+| Objective | GPU Loss | Oracle Loss | Abs Loss Diff | `d_logp` Rel L2 | `d_hidden` Rel L2 | `d_weight` Rel L2 | `B_c=16 == Full` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **GRPO** | `1.759892` | `1.760007` | `1.15e-4` | `1.85e-3` | `1.50e-3` | `1.45e-3` | **0-bit exact** |
+| **DAPO** | `1.758367` | `1.758482` | `1.15e-4` | `1.85e-3` | `1.50e-3` | `1.45e-3` | **0-bit exact** |
+| **GSPO** | `1.594310` | `1.594387` | `7.70e-5` | `1.87e-3` | `1.76e-3` | `1.83e-3` | **0-bit exact** |
+| **CISPO** | `1.566436` | `1.566523` | `8.60e-5` | `1.78e-3` | `2.44e-3` | `2.53e-3` | **0-bit exact** |
+
+---
+
 ## Commands
 
 ### 1. Free CPU Static Preflight, Gradcheck & Audit (`$0.00`, Zero PyTorch)

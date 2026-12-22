@@ -1,0 +1,1286 @@
+{
+  "schema": "looped-smol-bench-ablation-v1",
+  "device": "cuda",
+  "preset": "looped_smol_gpu_smoke",
+  "batch_size": 2,
+  "steps": 8,
+  "seed": 42,
+  "ptx_4target_audit": {
+    "smol_rms_mix_bf16": {
+      "sm_120a": {
+        "cubin_bytes": 13602,
+        "regs": 24,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 36
+      },
+      "sm_100f": {
+        "cubin_bytes": 13510,
+        "regs": 24,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 36
+      },
+      "sm_103f": {
+        "cubin_bytes": 13510,
+        "regs": 24,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 36
+      },
+      "sm_107f": {
+        "cubin_bytes": 13634,
+        "regs": 24,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 36
+      }
+    },
+    "smol_swiglu_bf16": {
+      "sm_120a": {
+        "cubin_bytes": 7666,
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_100f": {
+        "cubin_bytes": 7626,
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_103f": {
+        "cubin_bytes": 7626,
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_107f": {
+        "cubin_bytes": 7666,
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      }
+    },
+    "smol_residual_add_bf16": {
+      "sm_120a": {
+        "cubin_bytes": 5738,
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_100f": {
+        "cubin_bytes": 5738,
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_103f": {
+        "cubin_bytes": 5738,
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_107f": {
+        "cubin_bytes": 5738,
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      }
+    },
+    "smol_compute_paged_slots": {
+      "sm_120a": {
+        "cubin_bytes": 6150,
+        "regs": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_100f": {
+        "cubin_bytes": 6142,
+        "regs": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_103f": {
+        "cubin_bytes": 6142,
+        "regs": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      },
+      "sm_107f": {
+        "cubin_bytes": 6150,
+        "regs": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0
+      }
+    },
+    "smol_convergence_halt_bf16": {
+      "sm_120a": {
+        "cubin_bytes": 10292,
+        "regs": 26,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 64
+      },
+      "sm_100f": {
+        "cubin_bytes": 10240,
+        "regs": 26,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 64
+      },
+      "sm_103f": {
+        "cubin_bytes": 10240,
+        "regs": 26,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 64
+      },
+      "sm_107f": {
+        "cubin_bytes": 10308,
+        "regs": 26,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 64
+      }
+    },
+    "smol_ouro_exit_gate_bf16": {
+      "sm_120a": {
+        "cubin_bytes": 9680,
+        "regs": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 32
+      },
+      "sm_100f": {
+        "cubin_bytes": 9632,
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 32
+      },
+      "sm_103f": {
+        "cubin_bytes": 9632,
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 32
+      },
+      "sm_107f": {
+        "cubin_bytes": 9680,
+        "regs": 23,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 32
+      }
+    }
+  },
+  "vram_plan_3b_b200": [
+    {
+      "label": "dense_smollm3_3b_36L",
+      "optimizer": "adamw",
+      "unique_layers": 36,
+      "effective_depth": 36,
+      "loop_depth": 1,
+      "bptt_steps": 1,
+      "checkpoint_core": false,
+      "parameter_count": 3075098624,
+      "params_gb": 6.15,
+      "optimizer_gb": 36.902,
+      "slab_peak_gb": 14.149,
+      "slab_naive_gb": 60.387,
+      "slab_savings_pct": 76.6,
+      "total_vram_gb": 69.504,
+      "fits": true
+    },
+    {
+      "label": "dense_smollm3_3b_36L_sr",
+      "optimizer": "adamw_sr",
+      "unique_layers": 36,
+      "effective_depth": 36,
+      "loop_depth": 1,
+      "bptt_steps": 1,
+      "checkpoint_core": false,
+      "parameter_count": 3075098624,
+      "params_gb": 6.15,
+      "optimizer_gb": 24.601,
+      "slab_peak_gb": 14.149,
+      "slab_naive_gb": 60.387,
+      "slab_savings_pct": 76.6,
+      "total_vram_gb": 57.204,
+      "fits": true
+    },
+    {
+      "label": "dense_param_matched_12L",
+      "optimizer": "adamw",
+      "unique_layers": 12,
+      "effective_depth": 12,
+      "loop_depth": 1,
+      "bptt_steps": 1,
+      "checkpoint_core": false,
+      "parameter_count": 1200146432,
+      "params_gb": 2.4,
+      "optimizer_gb": 14.402,
+      "slab_peak_gb": 5.039,
+      "slab_naive_gb": 21.053,
+      "slab_savings_pct": 76.1,
+      "total_vram_gb": 26.645,
+      "fits": true
+    },
+    {
+      "label": "looped_3b_r7_full_bptt_k7",
+      "optimizer": "adamw",
+      "unique_layers": 12,
+      "effective_depth": 36,
+      "loop_depth": 7,
+      "bptt_steps": 7,
+      "checkpoint_core": false,
+      "parameter_count": 1200148480,
+      "params_gb": 2.4,
+      "optimizer_gb": 14.402,
+      "slab_peak_gb": 14.267,
+      "slab_naive_gb": 68.827,
+      "slab_savings_pct": 79.3,
+      "total_vram_gb": 35.873,
+      "fits": true
+    },
+    {
+      "label": "looped_3b_r7_full_bptt_k7_sr",
+      "optimizer": "adamw_sr",
+      "unique_layers": 12,
+      "effective_depth": 36,
+      "loop_depth": 7,
+      "bptt_steps": 7,
+      "checkpoint_core": false,
+      "parameter_count": 1200148480,
+      "params_gb": 2.4,
+      "optimizer_gb": 9.602,
+      "slab_peak_gb": 14.267,
+      "slab_naive_gb": 68.827,
+      "slab_savings_pct": 79.3,
+      "total_vram_gb": 31.072,
+      "fits": true
+    },
+    {
+      "label": "looped_3b_r7_tbptt_k2",
+      "optimizer": "adamw",
+      "unique_layers": 12,
+      "effective_depth": 36,
+      "loop_depth": 7,
+      "bptt_steps": 2,
+      "checkpoint_core": false,
+      "parameter_count": 1200148480,
+      "params_gb": 2.4,
+      "optimizer_gb": 14.402,
+      "slab_peak_gb": 6.591,
+      "slab_naive_gb": 39.533,
+      "slab_savings_pct": 83.3,
+      "total_vram_gb": 28.197,
+      "fits": true
+    },
+    {
+      "label": "looped_3b_r7_tbptt_k1",
+      "optimizer": "adamw",
+      "unique_layers": 12,
+      "effective_depth": 36,
+      "loop_depth": 7,
+      "bptt_steps": 1,
+      "checkpoint_core": false,
+      "parameter_count": 1200148480,
+      "params_gb": 2.4,
+      "optimizer_gb": 14.402,
+      "slab_peak_gb": 5.056,
+      "slab_naive_gb": 33.678,
+      "slab_savings_pct": 85.0,
+      "total_vram_gb": 26.662,
+      "fits": true
+    },
+    {
+      "label": "looped_3b_r7_tbptt_k1_sr",
+      "optimizer": "adamw_sr",
+      "unique_layers": 12,
+      "effective_depth": 36,
+      "loop_depth": 7,
+      "bptt_steps": 1,
+      "checkpoint_core": false,
+      "parameter_count": 1200148480,
+      "params_gb": 2.4,
+      "optimizer_gb": 9.602,
+      "slab_peak_gb": 5.056,
+      "slab_naive_gb": 33.678,
+      "slab_savings_pct": 85.0,
+      "total_vram_gb": 21.861,
+      "fits": true
+    },
+    {
+      "label": "looped_3b_r7_tbptt_k1_ckpt_sr",
+      "optimizer": "adamw_sr",
+      "unique_layers": 12,
+      "effective_depth": 36,
+      "loop_depth": 7,
+      "bptt_steps": 1,
+      "checkpoint_core": true,
+      "parameter_count": 1200148480,
+      "params_gb": 2.4,
+      "optimizer_gb": 9.602,
+      "slab_peak_gb": 3.555,
+      "slab_naive_gb": 35.696,
+      "slab_savings_pct": 90.0,
+      "total_vram_gb": 20.36,
+      "fits": true
+    }
+  ],
+  "kv_collapse_analytics": {
+    "smol_3b_equiv_r7_s4096_b16": {
+      "preset": "looped_smol_3b_equiv",
+      "batch_size": 16,
+      "seq_len": 4096,
+      "loop_depth": 7,
+      "effective_depth": 36,
+      "gqa_ratio": 4,
+      "core_per_step_gqa_mib": 3584.0,
+      "core_shared_terminal_mib": 512.0,
+      "core_looped_mla_mib": 288.0,
+      "core_dense_mha_mib": 14336.0,
+      "core_shared_vs_per_step_ratio": 7.0,
+      "core_shared_vs_dense_mha_ratio": 28.0,
+      "core_looped_mla_vs_per_step_gqa_ratio": 12.444,
+      "core_looped_mla_vs_dense_mha_ratio": 49.778,
+      "full_dense_mha_mib": 18432.0,
+      "full_per_step_gqa_mib": 4608.0,
+      "full_shared_terminal_mib": 1536.0,
+      "full_looped_mla_mib": 864.0,
+      "full_shared_vs_per_step_ratio": 3.0,
+      "full_looped_mla_vs_dense_mha_ratio": 21.333
+    },
+    "smol_3b_equiv_r16_s4096_b16": {
+      "preset": "looped_smol_3b_equiv",
+      "batch_size": 16,
+      "seq_len": 4096,
+      "loop_depth": 16,
+      "effective_depth": 72,
+      "gqa_ratio": 4,
+      "core_per_step_gqa_mib": 8192.0,
+      "core_shared_terminal_mib": 512.0,
+      "core_looped_mla_mib": 288.0,
+      "core_dense_mha_mib": 32768.0,
+      "core_shared_vs_per_step_ratio": 16.0,
+      "core_shared_vs_dense_mha_ratio": 64.0,
+      "core_looped_mla_vs_per_step_gqa_ratio": 28.444,
+      "core_looped_mla_vs_dense_mha_ratio": 113.778,
+      "full_dense_mha_mib": 36864.0,
+      "full_per_step_gqa_mib": 9216.0,
+      "full_shared_terminal_mib": 1536.0,
+      "full_looped_mla_mib": 864.0,
+      "full_shared_vs_per_step_ratio": 6.0,
+      "full_looped_mla_vs_dense_mha_ratio": 42.667
+    },
+    "smol_3b_equiv_r32_s4096_b16": {
+      "preset": "looped_smol_3b_equiv",
+      "batch_size": 16,
+      "seq_len": 4096,
+      "loop_depth": 32,
+      "effective_depth": 136,
+      "gqa_ratio": 4,
+      "core_per_step_gqa_mib": 16384.0,
+      "core_shared_terminal_mib": 512.0,
+      "core_looped_mla_mib": 288.0,
+      "core_dense_mha_mib": 65536.0,
+      "core_shared_vs_per_step_ratio": 32.0,
+      "core_shared_vs_dense_mha_ratio": 128.0,
+      "core_looped_mla_vs_per_step_gqa_ratio": 56.889,
+      "core_looped_mla_vs_dense_mha_ratio": 227.556,
+      "full_dense_mha_mib": 69632.0,
+      "full_per_step_gqa_mib": 17408.0,
+      "full_shared_terminal_mib": 1536.0,
+      "full_looped_mla_mib": 864.0,
+      "full_shared_vs_per_step_ratio": 11.333,
+      "full_looped_mla_vs_dense_mha_ratio": 80.593
+    },
+    "proxy_135m_r6_s2048_b16": {
+      "preset": "looped_smol_proxy_135m",
+      "batch_size": 16,
+      "seq_len": 2048,
+      "loop_depth": 6,
+      "effective_depth": 32,
+      "gqa_ratio": 3,
+      "core_per_step_gqa_mib": 576.0,
+      "core_shared_terminal_mib": 96.0,
+      "core_looped_mla_mib": 40.0,
+      "core_dense_mha_mib": 1728.0,
+      "core_shared_vs_per_step_ratio": 6.0,
+      "core_shared_vs_dense_mha_ratio": 18.0,
+      "core_looped_mla_vs_per_step_gqa_ratio": 14.4,
+      "core_looped_mla_vs_dense_mha_ratio": 43.2,
+      "full_dense_mha_mib": 2304.0,
+      "full_per_step_gqa_mib": 768.0,
+      "full_shared_terminal_mib": 288.0,
+      "full_looped_mla_mib": 120.0,
+      "full_shared_vs_per_step_ratio": 2.667,
+      "full_looped_mla_vs_dense_mha_ratio": 19.2
+    }
+  },
+  "l2_residency_plans": {
+    "gpu_smoke_gqa": {
+      "preset": "looped_smol_gpu_smoke",
+      "kv_mode": "shared_terminal",
+      "num_core_layers": 4,
+      "arena_bytes": 4461056,
+      "arena_mib": 4.254,
+      "per_device": {
+        "rtx5070ti": {
+          "l2_capacity_mib": 64,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 6.65
+        },
+        "b200": {
+          "l2_capacity_mib": 126,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 3.38
+        },
+        "b300": {
+          "l2_capacity_mib": 192,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 2.22
+        }
+      }
+    },
+    "proxy_135m_gqa": {
+      "preset": "looped_smol_proxy_135m",
+      "kv_mode": "shared_terminal",
+      "num_core_layers": 4,
+      "arena_bytes": 28321920,
+      "arena_mib": 27.01,
+      "per_device": {
+        "rtx5070ti": {
+          "l2_capacity_mib": 64,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 42.2
+        },
+        "b200": {
+          "l2_capacity_mib": 126,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 21.44
+        },
+        "b300": {
+          "l2_capacity_mib": 192,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 14.07
+        }
+      }
+    },
+    "proxy_135m_mla": {
+      "preset": "looped_smol_proxy_135m",
+      "kv_mode": "looped_mla",
+      "num_core_layers": 4,
+      "arena_bytes": 33925248,
+      "arena_mib": 32.354,
+      "per_device": {
+        "rtx5070ti": {
+          "l2_capacity_mib": 64,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 50.55
+        },
+        "b200": {
+          "l2_capacity_mib": 126,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 25.68
+        },
+        "b300": {
+          "l2_capacity_mib": 192,
+          "fits_entire_core_in_l2": true,
+          "l2_utilization_pct": 16.85
+        }
+      }
+    },
+    "smol_3b_equiv_gqa": {
+      "preset": "looped_smol_3b_equiv",
+      "kv_mode": "shared_terminal",
+      "num_core_layers": 4,
+      "arena_bytes": 624988160,
+      "arena_mib": 596.035,
+      "per_device": {
+        "rtx5070ti": {
+          "l2_capacity_mib": 64,
+          "fits_entire_core_in_l2": false,
+          "l2_utilization_pct": 931.3
+        },
+        "b200": {
+          "l2_capacity_mib": 126,
+          "fits_entire_core_in_l2": false,
+          "l2_utilization_pct": 473.04
+        },
+        "b300": {
+          "l2_capacity_mib": 192,
+          "fits_entire_core_in_l2": false,
+          "l2_utilization_pct": 310.43
+        }
+      }
+    }
+  },
+  "depth_comparison": [
+    {
+      "name": "dense_r1_param_matched",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 1,
+      "effective_bptt_steps": 1,
+      "num_unique_layers": 12,
+      "effective_depth": 12,
+      "parameter_count": 6822144,
+      "initial_loss": 6.278592586517334,
+      "final_loss": 5.660036563873291,
+      "min_loss": 5.589397430419922,
+      "loss_delta": -0.618556022644043,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.278592586517334,
+        6.111276626586914,
+        6.0749640464782715,
+        5.89412784576416,
+        5.827503681182861,
+        5.792714595794678,
+        5.589397430419922,
+        5.660036563873291
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 165407880,
+        "params_bytes": 13644288,
+        "optimizer_state_bytes": 81868416,
+        "slab_peak_bytes": 42467328,
+        "slab_naive_bytes": 217513988,
+        "slab_savings_pct": 80.5,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 5.264,
+        "mean_step_ms": 5.27,
+        "tokens_per_sec": 97258.78,
+        "achieved_tflops": 4.436,
+        "mfu_pct": 2.506
+      }
+    },
+    {
+      "name": "looped_r1",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 1,
+      "effective_bptt_steps": 1,
+      "num_unique_layers": 12,
+      "effective_depth": 12,
+      "parameter_count": 6822400,
+      "initial_loss": 6.302035808563232,
+      "final_loss": 5.616862773895264,
+      "min_loss": 5.432679653167725,
+      "loss_delta": -0.6851730346679688,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.302035808563232,
+        6.080489158630371,
+        5.899014949798584,
+        5.869185447692871,
+        5.780007362365723,
+        5.755808353424072,
+        5.432679653167725,
+        5.616862773895264
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 165674632,
+        "params_bytes": 13644800,
+        "optimizer_state_bytes": 81871488,
+        "slab_peak_bytes": 42729472,
+        "slab_naive_bytes": 219611140,
+        "slab_savings_pct": 80.5,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 5.286,
+        "mean_step_ms": 5.287,
+        "tokens_per_sec": 96862.91,
+        "achieved_tflops": 4.418,
+        "mfu_pct": 2.496
+      }
+    },
+    {
+      "name": "looped_r2",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 2,
+      "effective_bptt_steps": 2,
+      "num_unique_layers": 12,
+      "effective_depth": 16,
+      "parameter_count": 6822400,
+      "initial_loss": 6.302168369293213,
+      "final_loss": 5.699820518493652,
+      "min_loss": 5.571441650390625,
+      "loss_delta": -0.6023478507995605,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.302168369293213,
+        6.080301761627197,
+        5.897775650024414,
+        5.8341898918151855,
+        5.852545261383057,
+        5.712269306182861,
+        5.571441650390625,
+        5.699820518493652
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 179043976,
+        "params_bytes": 13644800,
+        "optimizer_state_bytes": 81871488,
+        "slab_peak_bytes": 56098816,
+        "slab_naive_bytes": 301212676,
+        "slab_savings_pct": 81.4,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 6.788,
+        "mean_step_ms": 6.79,
+        "tokens_per_sec": 75431.85,
+        "achieved_tflops": 4.568,
+        "mfu_pct": 2.581
+      }
+    },
+    {
+      "name": "looped_r4",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 4,
+      "effective_bptt_steps": 4,
+      "num_unique_layers": 12,
+      "effective_depth": 24,
+      "parameter_count": 6822400,
+      "initial_loss": 6.30243444442749,
+      "final_loss": 5.671348571777344,
+      "min_loss": 5.665192604064941,
+      "loss_delta": -0.6310858726501465,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.30243444442749,
+        6.090358734130859,
+        5.904416084289551,
+        5.76345157623291,
+        5.9877705574035645,
+        5.8057684898376465,
+        5.665192604064941,
+        5.671348571777344
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 205782664,
+        "params_bytes": 13644800,
+        "optimizer_state_bytes": 81871488,
+        "slab_peak_bytes": 82837504,
+        "slab_naive_bytes": 464415748,
+        "slab_savings_pct": 82.2,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 9.791,
+        "mean_step_ms": 9.791,
+        "tokens_per_sec": 52295.2,
+        "achieved_tflops": 4.73,
+        "mfu_pct": 2.672
+      }
+    },
+    {
+      "name": "dense_depth_matched_r2",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 1,
+      "effective_bptt_steps": 1,
+      "num_unique_layers": 16,
+      "effective_depth": 16,
+      "parameter_count": 9052416,
+      "initial_loss": 6.278777122497559,
+      "final_loss": 5.828073978424072,
+      "min_loss": 5.821069717407227,
+      "loss_delta": -0.45070314407348633,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.278777122497559,
+        6.103466510772705,
+        6.055292129516602,
+        6.013036727905273,
+        5.850915908813477,
+        5.821069717407227,
+        5.917789936065674,
+        5.828073978424072
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 218659976,
+        "params_bytes": 18104832,
+        "optimizer_state_bytes": 108631680,
+        "slab_peak_bytes": 55574528,
+        "slab_naive_bytes": 288096260,
+        "slab_savings_pct": 80.7,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 6.948,
+        "mean_step_ms": 6.95,
+        "tokens_per_sec": 73693.16,
+        "achieved_tflops": 4.463,
+        "mfu_pct": 2.521
+      }
+    }
+  ],
+  "tbptt_comparison": [
+    {
+      "name": "tbptt_r4_k1",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 4,
+      "effective_bptt_steps": 1,
+      "num_unique_layers": 12,
+      "effective_depth": 24,
+      "parameter_count": 6822400,
+      "initial_loss": 6.30243444442749,
+      "final_loss": 5.648204803466797,
+      "min_loss": 5.480490684509277,
+      "loss_delta": -0.6542296409606934,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.30243444442749,
+        6.069044589996338,
+        5.8995041847229,
+        5.885263442993164,
+        5.81899356842041,
+        5.698746681213379,
+        5.480490684509277,
+        5.648204803466797
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 165674632,
+        "params_bytes": 13644800,
+        "optimizer_state_bytes": 81871488,
+        "slab_peak_bytes": 42729472,
+        "slab_naive_bytes": 285212676,
+        "slab_savings_pct": 85.0,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 6.422,
+        "mean_step_ms": 6.422,
+        "tokens_per_sec": 79729.03,
+        "achieved_tflops": 4.828,
+        "mfu_pct": 2.728
+      }
+    },
+    {
+      "name": "tbptt_r4_k2",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 4,
+      "effective_bptt_steps": 2,
+      "num_unique_layers": 12,
+      "effective_depth": 24,
+      "parameter_count": 6822400,
+      "initial_loss": 6.30243444442749,
+      "final_loss": 5.624941349029541,
+      "min_loss": 5.446959018707275,
+      "loss_delta": -0.6774930953979492,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.30243444442749,
+        6.071375846862793,
+        5.89788293838501,
+        5.874251842498779,
+        5.810612678527832,
+        5.691516876220703,
+        5.446959018707275,
+        5.624941349029541
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 179043976,
+        "params_bytes": 13644800,
+        "optimizer_state_bytes": 81871488,
+        "slab_peak_bytes": 56098816,
+        "slab_naive_bytes": 344859652,
+        "slab_savings_pct": 83.7,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 7.54,
+        "mean_step_ms": 7.542,
+        "tokens_per_sec": 67903.46,
+        "achieved_tflops": 4.788,
+        "mfu_pct": 2.705
+      }
+    },
+    {
+      "name": "full_bptt_r4_k4",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 8,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 4,
+      "effective_bptt_steps": 4,
+      "num_unique_layers": 12,
+      "effective_depth": 24,
+      "parameter_count": 6822400,
+      "initial_loss": 6.30243444442749,
+      "final_loss": 5.671348571777344,
+      "min_loss": 5.665192604064941,
+      "loss_delta": -0.6310858726501465,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.30243444442749,
+        6.090358734130859,
+        5.904416084289551,
+        5.76345157623291,
+        5.9877705574035645,
+        5.8057684898376465,
+        5.665192604064941,
+        5.671348571777344
+      ],
+      "lr_history": [
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.0003636038969321072,
+        0.0001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 205782664,
+        "params_bytes": 13644800,
+        "optimizer_state_bytes": 81871488,
+        "slab_peak_bytes": 82837504,
+        "slab_naive_bytes": 464415748,
+        "slab_savings_pct": 82.2,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 6,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 9.727,
+        "mean_step_ms": 9.728,
+        "tokens_per_sec": 52638.04,
+        "achieved_tflops": 4.761,
+        "mfu_pct": 2.69
+      }
+    }
+  ],
+  "wsd_depth_extension": {
+    "schema": "looped-smol-wsd-depth-extension-v1",
+    "device": "cuda",
+    "stable_r": 2,
+    "decay_rs": [
+      2,
+      4,
+      6
+    ],
+    "warmup_steps": 2,
+    "stable_steps": 4,
+    "decay_steps": 4,
+    "decay_style": "1-sqrt",
+    "stable_phase": {
+      "name": "wsd_stable_r2",
+      "device": "cuda",
+      "seed": 42,
+      "steps": 6,
+      "batch_size": 2,
+      "seq_len": 256,
+      "loop_depth": 2,
+      "effective_bptt_steps": 2,
+      "num_unique_layers": 12,
+      "effective_depth": 16,
+      "parameter_count": 6822400,
+      "initial_loss": 6.302168369293213,
+      "final_loss": 5.574974536895752,
+      "min_loss": 5.574974536895752,
+      "loss_delta": -0.7271938323974609,
+      "final_oracle_loss": null,
+      "loss_history": [
+        6.302168369293213,
+        6.093513488769531,
+        5.953062057495117,
+        5.8792290687561035,
+        5.848293304443359,
+        5.574974536895752
+      ],
+      "lr_history": [
+        0.0005,
+        0.001,
+        0.001,
+        0.001,
+        0.001,
+        0.001
+      ],
+      "vram_plan": {
+        "device": "b200",
+        "total_accounted_bytes": 179043976,
+        "params_bytes": 13644800,
+        "optimizer_state_bytes": 81871488,
+        "slab_peak_bytes": 56098816,
+        "slab_naive_bytes": 301212676,
+        "slab_savings_pct": 81.4,
+        "fits": true
+      },
+      "throughput": {
+        "steps": 5,
+        "gpu_name": "RTX5070TI",
+        "tokens_per_step": 512,
+        "median_step_ms": 6.742,
+        "mean_step_ms": 6.744,
+        "tokens_per_sec": 75938.91,
+        "achieved_tflops": 4.599,
+        "mfu_pct": 2.598
+      }
+    },
+    "decay_branches": [
+      {
+        "name": "wsd_decay_r2_to_r2",
+        "device": "cuda",
+        "seed": 42,
+        "steps": 4,
+        "batch_size": 2,
+        "seq_len": 256,
+        "loop_depth": 2,
+        "effective_bptt_steps": 2,
+        "num_unique_layers": 12,
+        "effective_depth": 16,
+        "parameter_count": 6822400,
+        "initial_loss": 5.397454738616943,
+        "final_loss": 5.404942989349365,
+        "min_loss": 5.397454738616943,
+        "loss_delta": 0.007488250732421875,
+        "final_oracle_loss": null,
+        "loss_history": [
+          5.397454738616943,
+          5.702910900115967,
+          5.689678192138672,
+          5.404942989349365
+        ],
+        "lr_history": [
+          0.00055,
+          0.0003636038969321072,
+          0.00022057713659400527,
+          0.0001
+        ],
+        "vram_plan": {
+          "device": "b200",
+          "total_accounted_bytes": 179043976,
+          "params_bytes": 13644800,
+          "optimizer_state_bytes": 81871488,
+          "slab_peak_bytes": 56098816,
+          "slab_naive_bytes": 301212676,
+          "slab_savings_pct": 81.4,
+          "fits": true
+        },
+        "throughput": {
+          "steps": 3,
+          "gpu_name": "RTX5070TI",
+          "tokens_per_step": 512,
+          "median_step_ms": 6.749,
+          "mean_step_ms": 6.747,
+          "tokens_per_sec": 75864.08,
+          "achieved_tflops": 4.594,
+          "mfu_pct": 2.595
+        },
+        "extended_from_r": 2,
+        "extended_to_r": 2,
+        "param_transfer_exact": true
+      },
+      {
+        "name": "wsd_decay_r2_to_r4",
+        "device": "cuda",
+        "seed": 42,
+        "steps": 4,
+        "batch_size": 2,
+        "seq_len": 256,
+        "loop_depth": 4,
+        "effective_bptt_steps": 4,
+        "num_unique_layers": 12,
+        "effective_depth": 24,
+        "parameter_count": 6822400,
+        "initial_loss": 5.423136234283447,
+        "final_loss": 5.470707416534424,
+        "min_loss": 5.423136234283447,
+        "loss_delta": 0.04757118225097656,
+        "final_oracle_loss": null,
+        "loss_history": [
+          5.423136234283447,
+          5.906978130340576,
+          5.773629188537598,
+          5.470707416534424
+        ],
+        "lr_history": [
+          0.00055,
+          0.0003636038969321072,
+          0.00022057713659400527,
+          0.0001
+        ],
+        "vram_plan": {
+          "device": "b200",
+          "total_accounted_bytes": 205782664,
+          "params_bytes": 13644800,
+          "optimizer_state_bytes": 81871488,
+          "slab_peak_bytes": 82837504,
+          "slab_naive_bytes": 464415748,
+          "slab_savings_pct": 82.2,
+          "fits": true
+        },
+        "throughput": {
+          "steps": 3,
+          "gpu_name": "RTX5070TI",
+          "tokens_per_step": 512,
+          "median_step_ms": 9.996,
+          "mean_step_ms": 10.001,
+          "tokens_per_sec": 51218.76,
+          "achieved_tflops": 4.632,
+          "mfu_pct": 2.617
+        },
+        "extended_from_r": 2,
+        "extended_to_r": 4,
+        "param_transfer_exact": true
+      },
+      {
+        "name": "wsd_decay_r2_to_r6",
+        "device": "cuda",
+        "seed": 42,
+        "steps": 4,
+        "batch_size": 2,
+        "seq_len": 256,
+        "loop_depth": 6,
+        "effective_bptt_steps": 6,
+        "num_unique_layers": 12,
+        "effective_depth": 32,
+        "parameter_count": 6822400,
+        "initial_loss": 5.439472198486328,
+        "final_loss": 5.503538131713867,
+        "min_loss": 5.439472198486328,
+        "loss_delta": 0.06406593322753906,
+        "final_oracle_loss": null,
+        "loss_history": [
+          5.439472198486328,
+          5.9774370193481445,
+          5.805906772613525,
+          5.503538131713867
+        ],
+        "lr_history": [
+          0.00055,
+          0.0003636038969321072,
+          0.00022057713659400527,
+          0.0001
+        ],
+        "vram_plan": {
+          "device": "b200",
+          "total_accounted_bytes": 232521352,
+          "params_bytes": 13644800,
+          "optimizer_state_bytes": 81871488,
+          "slab_peak_bytes": 109576192,
+          "slab_naive_bytes": 627618820,
+          "slab_savings_pct": 82.5,
+          "fits": true
+        },
+        "throughput": {
+          "steps": 3,
+          "gpu_name": "RTX5070TI",
+          "tokens_per_step": 512,
+          "median_step_ms": 12.713,
+          "mean_step_ms": 12.709,
+          "tokens_per_sec": 40273.39,
+          "achieved_tflops": 4.846,
+          "mfu_pct": 2.738
+        },
+        "extended_from_r": 2,
+        "extended_to_r": 6,
+        "param_transfer_exact": true
+      }
+    ]
+  },
+  "lyapunov_64step": {
+    "mode": "cuda_gpu",
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "sm": "sm_120",
+    "driver": "13.5",
+    "steps": 64,
+    "modes": {
+      "shared_terminal": {
+        "steps": 64,
+        "row0_b1_sha256": "7fdcbaf7b539d8a957ae613346eb82c5516ef73b7e566bf3801bda89851247c6",
+        "row0_b16_sha256": "7fdcbaf7b539d8a957ae613346eb82c5516ef73b7e566bf3801bda89851247c6",
+        "batch_invariant_0bit": true,
+        "pingpong_while_iters": 64,
+        "pingpong_while_0bit_match": true,
+        "core_arena_bytes": 4461056
+      },
+      "looped_mla": {
+        "steps": 64,
+        "row0_b1_sha256": "6ed875ac7a57fd13fd8277d0d6311170c64d04b813d9acf09e994b96af8ccfe2",
+        "row0_b16_sha256": "6ed875ac7a57fd13fd8277d0d6311170c64d04b813d9acf09e994b96af8ccfe2",
+        "batch_invariant_0bit": true,
+        "pingpong_while_iters": 64,
+        "pingpong_while_0bit_match": true,
+        "core_arena_bytes": 5837312
+      }
+    },
+    "digests": {
+      "shared_terminal_k64_row0": "7fdcbaf7b539d8a957ae613346eb82c5516ef73b7e566bf3801bda89851247c6",
+      "looped_mla_k64_row0": "6ed875ac7a57fd13fd8277d0d6311170c64d04b813d9acf09e994b96af8ccfe2",
+      "combined_sha256": "b628d5c232305981823d4b66d0146315124e7cffe583b0b1b6ba72c0827fa6da"
+    }
+  }
+}

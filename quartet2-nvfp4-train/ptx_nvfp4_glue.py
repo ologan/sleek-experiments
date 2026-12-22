@@ -29,7 +29,6 @@ Implements all five Blackwell NVFP4 online training glue kernels:
 """
 from __future__ import annotations
 
-import ctypes
 import functools
 from typing import Any
 
@@ -1629,7 +1628,7 @@ def launch_nvfp4_rht_quant_1x16(
     in_dt = sptx.dtype_name(x)
     tgt = sptx.resolve_target(target)
     kname, cubin, _, _ = compile_nvfp4_rht_quant_1x16(tgt, in_dt, mode, apply_rht, use_hw_cvt_rs)
-    nk = sptx.get_native_kernel(cubin, kname)
+    nk = sptx.get_native_kernel("quartet2_nvfp4", ("rht16", tgt, kname), kname, cubin)
     if q_out is None:
         q_out = sleek.empty((rows, cols // 2), dtype=sleek.uint8, device="cuda")
     if sf_out is None:
@@ -1641,16 +1640,16 @@ def launch_nvfp4_rht_quant_1x16(
         (grid_x, 1, 1),
         (128, 1, 1),
         [
-            ctypes.c_uint64(int(x.data_ptr)),
-            ctypes.c_uint64(int(q_out.data_ptr)),
-            ctypes.c_uint64(int(sf_out.data_ptr)),
-            ctypes.c_uint32(rows),
-            ctypes.c_uint32(groups),
-            ctypes.c_float(float(global_scale)),
-            ctypes.c_uint32(int(sign_mask) & 0xFFFF),
-            ctypes.c_uint32(int(seed) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(step) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(param_id) & 0xFFFFFFFF),
+            x,
+            q_out,
+            sf_out,
+            ("u32", rows),
+            ("u32", groups),
+            ("f32", float(global_scale)),
+            ("u32", int(sign_mask) & 0xFFFF),
+            ("u32", int(seed) & 0xFFFFFFFF),
+            ("u32", int(step) & 0xFFFFFFFF),
+            ("u32", int(param_id) & 0xFFFFFFFF),
         ],
         stream=st,
     )
@@ -1676,7 +1675,7 @@ def launch_nvfp4_weight_2d_16x16(
     in_dt = sptx.dtype_name(w)
     tgt = sptx.resolve_target(target)
     kname, cubin, _, _ = compile_nvfp4_weight_2d_16x16(tgt, in_dt, emit_transposed)
-    nk = sptx.get_native_kernel(cubin, kname)
+    nk = sptx.get_native_kernel("quartet2_nvfp4", ("w2d", tgt, kname), kname, cubin)
     if q_row is None:
         q_row = sleek.empty((rows, cols // 2), dtype=sleek.uint8, device="cuda")
     if sf_row is None:
@@ -1686,8 +1685,6 @@ def launch_nvfp4_weight_2d_16x16(
             q_col = sleek.empty((cols, rows // 2), dtype=sleek.uint8, device="cuda")
         if sf_col is None:
             sf_col = sleek.zeros((swizzled_scale_nbytes(cols, rows // 16),), dtype=sleek.uint8, device="cuda")
-    qc_ptr = int(q_col.data_ptr) if q_col is not None else 0
-    sfc_ptr = int(sf_col.data_ptr) if sf_col is not None else 0
     total_tiles = (rows // 16) * (cols // 16)
     grid_x = (total_tiles + 3) // 4
     st = sptx.resolve_stream(stream)
@@ -1695,14 +1692,14 @@ def launch_nvfp4_weight_2d_16x16(
         (grid_x, 1, 1),
         (128, 1, 1),
         [
-            ctypes.c_uint64(int(w.data_ptr)),
-            ctypes.c_uint64(int(q_row.data_ptr)),
-            ctypes.c_uint64(int(sf_row.data_ptr)),
-            ctypes.c_uint64(qc_ptr),
-            ctypes.c_uint64(sfc_ptr),
-            ctypes.c_uint32(rows),
-            ctypes.c_uint32(cols),
-            ctypes.c_float(float(global_scale)),
+            w,
+            q_row,
+            sf_row,
+            q_col if q_col is not None else ("u64", 0),
+            sf_col if sf_col is not None else ("u64", 0),
+            ("u32", rows),
+            ("u32", cols),
+            ("f32", float(global_scale)),
         ],
         stream=st,
     )
@@ -1736,7 +1733,7 @@ def launch_nvfp4_dual_layout(
     in_dt = sptx.dtype_name(x)
     tgt = sptx.resolve_target(target)
     kname, cubin, _, _ = compile_nvfp4_dual_layout(tgt, in_dt, mode, apply_rht, use_hw_cvt_rs)
-    nk = sptx.get_native_kernel(cubin, kname)
+    nk = sptx.get_native_kernel("quartet2_nvfp4", ("dual", tgt, kname), kname, cubin)
     gs_c = float(global_scale_row if global_scale_col is None else global_scale_col)
     if q_row is None:
         q_row = sleek.empty((rows, cols // 2), dtype=sleek.uint8, device="cuda")
@@ -1751,20 +1748,20 @@ def launch_nvfp4_dual_layout(
         (cols // 16, rows // 16, 1),
         (256, 1, 1),
         [
-            ctypes.c_uint64(int(x.data_ptr)),
-            ctypes.c_uint64(int(q_row.data_ptr)),
-            ctypes.c_uint64(int(sf_row.data_ptr)),
-            ctypes.c_uint64(int(q_col.data_ptr)),
-            ctypes.c_uint64(int(sf_col.data_ptr)),
-            ctypes.c_uint32(rows),
-            ctypes.c_uint32(cols),
-            ctypes.c_float(float(global_scale_row)),
-            ctypes.c_float(gs_c),
-            ctypes.c_uint32(int(sign_mask_row) & 0xFFFF),
-            ctypes.c_uint32(int(sign_mask_col) & 0xFFFF),
-            ctypes.c_uint32(int(seed) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(step) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(param_id) & 0xFFFFFFFF),
+            x,
+            q_row,
+            sf_row,
+            q_col,
+            sf_col,
+            ("u32", rows),
+            ("u32", cols),
+            ("f32", float(global_scale_row)),
+            ("f32", gs_c),
+            ("u32", int(sign_mask_row) & 0xFFFF),
+            ("u32", int(sign_mask_col) & 0xFFFF),
+            ("u32", int(seed) & 0xFFFFFFFF),
+            ("u32", int(step) & 0xFFFFFFFF),
+            ("u32", int(param_id) & 0xFFFFFFFF),
         ],
         stream=st,
     )
@@ -1796,7 +1793,7 @@ def launch_fused_swiglu_rht_nvfp4(
     in_dt = sptx.dtype_name(gate)
     tgt = sptx.resolve_target(target)
     kname, cubin, _, _ = compile_fused_swiglu_rht_nvfp4(tgt, in_dt, mode, apply_rht, use_hw_cvt_rs)
-    nk = sptx.get_native_kernel(cubin, kname)
+    nk = sptx.get_native_kernel("quartet2_nvfp4", ("swiglu", tgt, kname), kname, cubin)
     if q_out is None:
         q_out = sleek.empty((rows, cols // 2), dtype=sleek.uint8, device="cuda")
     if sf_out is None:
@@ -1807,17 +1804,17 @@ def launch_fused_swiglu_rht_nvfp4(
         (grid_x, 1, 1),
         (128, 1, 1),
         [
-            ctypes.c_uint64(int(gate.data_ptr)),
-            ctypes.c_uint64(int(up.data_ptr)),
-            ctypes.c_uint64(int(q_out.data_ptr)),
-            ctypes.c_uint64(int(sf_out.data_ptr)),
-            ctypes.c_uint32(rows),
-            ctypes.c_uint32(groups),
-            ctypes.c_float(float(global_scale)),
-            ctypes.c_uint32(int(sign_mask) & 0xFFFF),
-            ctypes.c_uint32(int(seed) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(step) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(param_id) & 0xFFFFFFFF),
+            gate,
+            up,
+            q_out,
+            sf_out,
+            ("u32", rows),
+            ("u32", groups),
+            ("f32", float(global_scale)),
+            ("u32", int(sign_mask) & 0xFFFF),
+            ("u32", int(seed) & 0xFFFFFFFF),
+            ("u32", int(step) & 0xFFFFFFFF),
+            ("u32", int(param_id) & 0xFFFFFFFF),
         ],
         stream=st,
     )
@@ -1851,7 +1848,7 @@ def launch_fused_rmsnorm_rht_nvfp4(
     in_dt = sptx.dtype_name(x)
     tgt = sptx.resolve_target(target)
     kname, cubin, _, _ = compile_fused_rmsnorm_rht_nvfp4(tgt, in_dt, mode, apply_rht, use_hw_cvt_rs)
-    nk = sptx.get_native_kernel(cubin, kname)
+    nk = sptx.get_native_kernel("quartet2_nvfp4", ("rmsnorm", tgt, kname), kname, cubin)
     if q_out is None:
         q_out = sleek.empty((rows, cols // 2), dtype=sleek.uint8, device="cuda")
     if sf_out is None:
@@ -1863,18 +1860,18 @@ def launch_fused_rmsnorm_rht_nvfp4(
         (rows, 1, 1),
         (128, 1, 1),
         [
-            ctypes.c_uint64(int(x.data_ptr)),
-            ctypes.c_uint64(int(gamma.data_ptr)),
-            ctypes.c_uint64(int(q_out.data_ptr)),
-            ctypes.c_uint64(int(sf_out.data_ptr)),
-            ctypes.c_uint64(int(inv_rms_out.data_ptr)),
-            ctypes.c_uint32(cols),
-            ctypes.c_float(float(eps)),
-            ctypes.c_float(float(global_scale)),
-            ctypes.c_uint32(int(sign_mask) & 0xFFFF),
-            ctypes.c_uint32(int(seed) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(step) & 0xFFFFFFFF),
-            ctypes.c_uint32(int(param_id) & 0xFFFFFFFF),
+            x,
+            gamma,
+            q_out,
+            sf_out,
+            inv_rms_out,
+            ("u32", cols),
+            ("f32", float(eps)),
+            ("f32", float(global_scale)),
+            ("u32", int(sign_mask) & 0xFFFF),
+            ("u32", int(seed) & 0xFFFFFFFF),
+            ("u32", int(step) & 0xFFFFFFFF),
+            ("u32", int(param_id) & 0xFFFFFFFF),
         ],
         stream=st,
     )

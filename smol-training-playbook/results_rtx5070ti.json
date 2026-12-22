@@ -1,0 +1,185 @@
+{
+  "lab": "smol-training-playbook",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "sm": "sm_120",
+  "vram_gib": 15.53,
+  "driver": "13.5",
+  "torch_blocked": true,
+  "elapsed_s": 172.64,
+  "ptx_helpers_gpu_parity": {
+    "smol_intra_doc_ids": {
+      "shape": [
+        8,
+        512
+      ],
+      "doc_ids_exact": true,
+      "pos_ids_exact": true,
+      "median_us": 32.77
+    },
+    "smol_rope_tables_from_pos": {
+      "shape": [
+        4096,
+        64
+      ],
+      "cos_max_abs_err": 6.74e-06,
+      "sin_max_abs_err": 5.65e-06,
+      "median_us": 6.14
+    },
+    "smol_z_loss_logit_monitor": {
+      "shape": [
+        256,
+        2048
+      ],
+      "lse_max_abs_err": 6.5e-07,
+      "max_logit_abs_err": 0.0,
+      "z_tok_max_abs_err": 0.0,
+      "median_us": 8.19
+    },
+    "smol_z_loss_bwd_logits": {
+      "shape": [
+        256,
+        2048
+      ],
+      "d_logits_rel_l2_err": 2.6e-07,
+      "median_us": 10.24
+    }
+  },
+  "smol_gpu_smoke_graph_parity": {
+    "adamw": {
+      "dtype": "bfloat16",
+      "master_weights": true,
+      "stochastic_rounding": false,
+      "graph_parity_strict_0bit": true,
+      "graph_parity_detail": "[graph_parity] PASS (0-bit diff across loss + all grads, max_abs_diff=0.0, graph_nodes=285)",
+      "initial_loss": 6.29804,
+      "final_loss": 4.95388,
+      "loss_delta": -1.34416,
+      "median_step_ms": 2.356,
+      "tokens_per_sec": 434688.5
+    },
+    "adamw_sr": {
+      "dtype": "bfloat16",
+      "master_weights": false,
+      "stochastic_rounding": true,
+      "graph_parity_strict_0bit": true,
+      "graph_parity_detail": "[graph_parity] PASS (0-bit diff across loss + all grads, max_abs_diff=0.0, graph_nodes=285)",
+      "initial_loss": 6.29804,
+      "final_loss": 4.96014,
+      "loss_delta": -1.3379,
+      "median_step_ms": 2.222,
+      "tokens_per_sec": 460845.9
+    }
+  },
+  "gpu_ablation_suite": {
+    "preset": "smol_gpu_smoke",
+    "batch_size": 4,
+    "seq_len": 256,
+    "steps": 15,
+    "variants": [
+      {
+        "variant": "baseline_smollm3",
+        "params": 2361600,
+        "effective_depth": 4,
+        "initial_loss": 6.298,
+        "final_loss": 4.4391,
+        "loss_delta": -1.859,
+        "tokens_per_sec": 441130.0,
+        "median_step_ms": 2.321,
+        "achieved_tflops": 6.938,
+        "mfu_pct": 3.92,
+        "slab_savings_pct": 77.6
+      },
+      {
+        "variant": "full_rope",
+        "params": 2361600,
+        "effective_depth": 4,
+        "initial_loss": 6.2981,
+        "final_loss": 4.4325,
+        "loss_delta": -1.8656,
+        "tokens_per_sec": 440078.0,
+        "median_step_ms": 2.327,
+        "achieved_tflops": 6.922,
+        "mfu_pct": 3.911,
+        "slab_savings_pct": 77.9
+      },
+      {
+        "variant": "naive_pack",
+        "params": 2361600,
+        "effective_depth": 4,
+        "initial_loss": 6.2944,
+        "final_loss": 4.6929,
+        "loss_delta": -1.6015,
+        "tokens_per_sec": 414518.0,
+        "median_step_ms": 2.47,
+        "achieved_tflops": 6.52,
+        "mfu_pct": 3.684,
+        "slab_savings_pct": 77.6
+      },
+      {
+        "variant": "cosine_lr",
+        "params": 2361600,
+        "effective_depth": 4,
+        "initial_loss": 6.298,
+        "final_loss": 4.7933,
+        "loss_delta": -1.5048,
+        "tokens_per_sec": 459949.4,
+        "median_step_ms": 2.226,
+        "achieved_tflops": 7.234,
+        "mfu_pct": 4.087,
+        "slab_savings_pct": 77.6
+      },
+      {
+        "variant": "untied_embeddings",
+        "params": 2492672,
+        "effective_depth": 4,
+        "initial_loss": 6.2896,
+        "final_loss": 4.1459,
+        "loss_delta": -2.1437,
+        "tokens_per_sec": 442309.5,
+        "median_step_ms": 2.315,
+        "achieved_tflops": 6.957,
+        "mfu_pct": 3.93,
+        "slab_savings_pct": 77.5
+      },
+      {
+        "variant": "z_loss_1e4",
+        "params": 2361600,
+        "effective_depth": 4,
+        "initial_loss": 6.302,
+        "final_loss": 4.4364,
+        "loss_delta": -1.8656,
+        "tokens_per_sec": 459582.1,
+        "median_step_ms": 2.228,
+        "achieved_tflops": 7.229,
+        "mfu_pct": 4.084,
+        "slab_savings_pct": 77.6
+      },
+      {
+        "variant": "adamw_sr_masterless",
+        "params": 2361600,
+        "effective_depth": 4,
+        "initial_loss": 6.298,
+        "final_loss": 4.4423,
+        "loss_delta": -1.8557,
+        "tokens_per_sec": 460485.3,
+        "median_step_ms": 2.224,
+        "achieved_tflops": 7.243,
+        "mfu_pct": 4.092,
+        "slab_savings_pct": 77.6
+      },
+      {
+        "variant": "looped_depth2",
+        "params": 2361600,
+        "effective_depth": 8,
+        "initial_loss": 6.2941,
+        "final_loss": 4.804,
+        "loss_delta": -1.4901,
+        "tokens_per_sec": 253528.4,
+        "median_step_ms": 4.039,
+        "achieved_tflops": 7.776,
+        "mfu_pct": 4.393,
+        "slab_savings_pct": 80.1
+      }
+    ]
+  }
+}

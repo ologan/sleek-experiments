@@ -52,6 +52,20 @@ All kernels enforce `0 B` local-memory stack spills, `0` spill loads/stores, cle
 | `sleek_baseline_q_attn_pdl` | 30 regs, `0 B` stack | 30 regs, `0 B` stack | 30 regs, `0 B` stack | `SLK-PDL-001/002` PASS |
 | `sleek_baseline_swiglu_up_pdl` | 32 regs, `0 B` stack | 30 regs, `0 B` stack | 30 regs, `0 B` stack | `SLK-PDL-001/002` PASS |
 
+## Live RTX 5070 Ti (`sm_120a`, `70` SMs) Verification & A/B/C Benchmarks
+
+Verified live on **NVIDIA GeForce RTX 5070 Ti** (`sm_120a`, `70` SMs, `seq_pos=31`, `flush_l2_mb=64`, `SLEEK_DSL_BLOCK=torch` zero-PyTorch — full JSON in [`results_rtx5070ti.json`](results_rtx5070ti.json)):
+
+- **0-Bit Parity Across All 3 Presets:** Single-launch persistent megakernel (`1`-node `CUDAGraph`, `0 B` replay allocs) matches the multi-kernel `CUDAGraph`+PDL baseline bit-for-bit (`rel_l2 = 0.0`, identical SHA-256) and agrees with the `float64` NumPy oracle (`rel_l2 = 0.0048..0.0134`).
+
+| Preset (`seq_pos=31`) | Nodes (MK / PDL) | 0-Bit Parity & Oracle `rel_l2` | Eager MK vs PDL | `CUDAGraph` MK vs PDL | MK Eff. BW |
+|---|---:|---|---:|---:|---:|
+| **`tiny`** (4L, `1.21 MB`) | `1` vs `32` (`32×`) | **0-bit exact** (`0.0048`) | **`99.70 µs`** vs `429.86 µs` (**`4.31×`**) | `106.50 µs` vs `98.30 µs` (`0.923×`) | `11.40 GB/s` |
+| **`smollm`** (8L, `56.8 MB`) | `1` vs `64` (`64×`) | **0-bit exact** (`0.0083`) | **`499.10 µs`** vs `874.45 µs` (**`1.75×`**) | `514.03 µs` vs `495.62 µs` (`0.964×`) | `110.57 GB/s` |
+| **`llama1b`** (16L, `1.14 GB`) | `1` vs `128` (`128×`) | **0-bit exact** (`0.0134`) | `4,730.34 µs` vs `4,656.65 µs` (`0.984×`) | `4,752.38 µs` vs `4,660.22 µs` (`0.981×`) | `240.31 GB/s` |
+
+> **Finding:** Eliminating `32–128` Python launches yields **`1.75×–4.31×`** eager-mode speedups for latency-bound models (`tiny`/`smollm`), while once captured in a `CUDAGraph`+PDL, Sleek's multi-kernel baseline matches or edges the persistent SM interpreter (`0.92×–0.98×`) with bit-identical outputs (`be89683d...`, `0ea3b313...`, `7bea014c...`).
+
 ## Files
 
 - `task_graph.py` — `SmTaskGraph` IR, `DecodeModelConfig`, flat `int32[num_tasks, 8]` + `int32[num_events]` lowering, static deadlock/livelock, event conservation, memory-disjointness, and bounded Peled-POR verifier.

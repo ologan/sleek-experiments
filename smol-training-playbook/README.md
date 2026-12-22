@@ -51,6 +51,41 @@ Compiled via `sleek.ptx.compile_ptx_to_cubin(..., allow_spill=False, lint=True)`
 
 ---
 
+## Live RTX 5070 Ti (`sm_120a`) Verification & Ablation Benchmarks
+
+Verified live on **NVIDIA GeForce RTX 5070 Ti** (`sm_120a`, `15.53 GiB`, CUDA driver `13.5`, `SLEEK_DSL_BLOCK=torch` zero-PyTorch — full JSON in [`results_rtx5070ti.json`](results_rtx5070ti.json)):
+
+### Pure-PTX 8.8 Helper Kernels — Live GPU Oracle Parity & Latency (`flush_l2_mb=64`)
+
+| Kernel (`ptx_helpers.py`) | Tensor Shape | Live RTX 5070 Ti Parity vs Float64/Int32 Oracle | `CUDAGraph` Median |
+|---|---|---|---:|
+| `smol_intra_doc_ids` | `8 × 512` | `doc_ids`: **bit-exact**, `pos_ids`: **bit-exact** | **`32.77 µs`** |
+| `smol_rope_tables_from_pos` | `4096 × 64` | `cos` max abs `6.74e-6`, `sin` max abs `5.65e-6` | **`6.14 µs`** |
+| `smol_z_loss_logit_monitor` | `256 × 2048` | `lse` max abs `6.50e-7`, `max_logit` `0.0`, `z_tok` `0.0` | **`8.19 µs`** |
+| `smol_z_loss_bwd_logits` | `256 × 2048` | `d_logits` rel L2 `2.60e-7` | **`10.24 µs`** |
+
+### `smol_gpu_smoke` BF16 Eager vs Single-`CUDAGraph` 0-Bit Parity (`BS=4, T=256`, 12 steps)
+
+| Optimizer | `verify_graph_parity(strict=True)` | Graph Nodes | Loss (`step 1 → 12`) | Median Step | Throughput |
+|---|---|---:|---|---:|---:|
+| `adamw` (FP32 master) | **PASS (`0`-bit diff across loss + all grads, `max_abs=0.0`)** | `285` | `6.2980 → 4.9539` (`-1.3442`) | `2.356 ms` | `434.7k tok/s` |
+| `adamw_sr` (masterless BF16-SR) | **PASS (`0`-bit diff across loss + all grads, `max_abs=0.0`)** | `285` | `6.2980 → 4.9601` (`-1.3379`) | **`2.222 ms`** | **`460.8k tok/s`** |
+
+### Controlled 1-Variable-at-a-Time GPU Ablation Suite (`smol_gpu_smoke`, `BS=4 × T=256`, 15 steps)
+
+| Variant | Params | Eff. Depth | Loss (`step 1 → 15`) | Delta | Median Step | Throughput | Slab Saved |
+|---|---:|---:|---|---:|---:|---:|---:|
+| `baseline_smollm3` | `2,361,600` | `4` | `6.2980 → 4.4391` | `-1.8590` | `2.321 ms` | `441.1k tok/s` | `77.6%` |
+| `full_rope` | `2,361,600` | `4` | `6.2981 → 4.4325` | `-1.8656` | `2.327 ms` | `440.1k tok/s` | `77.9%` |
+| `naive_pack` (no `doc_id` mask) | `2,361,600` | `4` | `6.2944 → 4.6929` | `-1.6015` | `2.470 ms` | `414.5k tok/s` | `77.6%` |
+| `cosine_lr` | `2,361,600` | `4` | `6.2980 → 4.7933` | `-1.5048` | `2.226 ms` | `459.9k tok/s` | `77.6%` |
+| `untied_embeddings` | `2,492,672` | `4` | `6.2896 → 4.1459` | `-2.1437` | `2.315 ms` | `442.3k tok/s` | `77.5%` |
+| `z_loss_1e4` | `2,361,600` | `4` | `6.3020 → 4.4364` | `-1.8656` | `2.228 ms` | `459.6k tok/s` | `77.6%` |
+| `adamw_sr_masterless` | `2,361,600` | `4` | `6.2980 → 4.4423` | `-1.8557` | **`2.224 ms`** | **`460.5k tok/s`** | `77.6%` |
+| `looped_depth2` (`2×` 4-layer core) | `2,361,600` | `8` | `6.2941 → 4.8040` | `-1.4901` | `4.039 ms` | `253.5k tok/s` | **`80.1%`** |
+
+---
+
 ## 3. Next Experiment: Looped SmolLM3
 
 SmolLM3's defining architectural unit is a **4-layer `3:1 RoPE:NoPE` macro-block** (`[RoPE, RoPE, RoPE, NoPE]`, repeated 9 times across 36 layers). This maps **1:1** onto the recurrent-depth architecture in [`../looped-transformer/`](../looped-transformer/):

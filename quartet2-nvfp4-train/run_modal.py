@@ -256,8 +256,8 @@ def run_worker(bundle_dir: Path, *, local_mode: bool = False) -> dict[str, Any]:
         inv_rms = sleek.empty((m_dim,), dtype=sleek.float32, device="cuda")
 
         n_elems = m_dim * k_dim
-        q_bytes = m_dim * (k_dim // 2) + int(sf_row.nbytes)
-        qc_bytes = k_dim * (m_dim // 2) + int(sf_col.nbytes)
+        q_bytes = m_dim * (k_dim // 2) + int(sf_row.numel()) * int(sf_row.element_size())
+        qc_bytes = k_dim * (m_dim // 2) + int(sf_col.numel()) * int(sf_col.element_size())
         cases = [
             (
                 "rht16_rtn",

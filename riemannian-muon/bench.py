@@ -267,7 +267,7 @@ def run_gpu_benchmark(*, target: str | None = None, flush_l2_mb: int = 64, reps:
                     "median_us": float(report.median_us),
                     "p95_us": float(report.p95_us),
                     "state_bytes": int(opt.state_bytes),
-                    "graph_nodes": int(graph.node_summary().get("total", 0)),
+                    "graph_nodes": int(sum(int(v) for v in graph.node_summary().values())),
                     "manifold_err_after_replay": man_err,
                 }
             )

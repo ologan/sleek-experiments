@@ -236,8 +236,8 @@ class MoRCompactionRunner:
         self.target = target
 
         self.token_ids = sleek.from_numpy(np.arange(self.batch_size, dtype=np.int32)).to("cuda")
-        self.flags_cur = sleek.full((self.batch_size,), 1, dtype=sleek.int32, device="cuda")
-        self.flags_next = sleek.zeros((self.batch_size,), dtype=sleek.int32, device="cuda")
+        self.flags_cur = sleek.full((self.batch_size,), 1, dtype=sleek.uint8, device="cuda")
+        self.flags_next = sleek.zeros((self.batch_size,), dtype=sleek.uint8, device="cuda")
         self.active_indices = sleek.zeros((self.batch_size,), dtype=sleek.int32, device="cuda")
         self.active_count = sleek.zeros((1,), dtype=sleek.int32, device="cuda")
         self.h_compact_in = sleek.empty((self.batch_size, self.hidden_size), dtype=sleek.bfloat16, device="cuda")
@@ -259,15 +259,20 @@ class MoRCompactionRunner:
         ``step_fn(h_compact_in, h_compact_out, active_count)`` operates on the compacted prefix
         ``[0..active_count[0])`` without syncing to CPU. Returns the GPU ``Bounded`` descriptor.
         """
-        import sleek.algorithms as alg
+        import contextlib
 
-        bounded = alg.select_flagged(
-            self.token_ids,
-            self.flags_cur,
-            out=self.active_indices,
-            count=self.active_count,
-            workspace=self.alg_ws,
-        )
+        import sleek.algorithms as alg
+        from sleek import cuda
+
+        ctx = cuda.stream(stream) if stream is not None else contextlib.nullcontext()
+        with ctx:
+            bounded = alg.select_flagged(
+                self.token_ids,
+                self.flags_cur,
+                out=self.active_indices,
+                count=self.active_count,
+                workspace=self.alg_ws,
+            )
         gather_rows_bounded(
             h_state,
             bounded.data,

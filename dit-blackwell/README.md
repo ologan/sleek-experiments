@@ -104,6 +104,27 @@ statistics on `Wan2.2`-class spatiotemporal latent grids:
 
 ---
 
+## Live RTX 5070 Ti (`sm_120a`) Verification & Benchmarks
+
+Verified live on **NVIDIA GeForce RTX 5070 Ti** (`sm_120a`, `15.53 GiB`, CUDA driver `13.5`, `SLEEK_PTX_OFFLINE=1` air-gapped 18-cubin bundle, `SLEEK_DSL_BLOCK=torch` zero-PyTorch — full JSON in [`results_rtx5070ti.json`](results_rtx5070ti.json)):
+
+### 1. Live GPU `float64` Oracle Parity & Single-`CUDAGraph` 0-Bit Verification
+
+| Verification Target | Rel L2 vs `float64` Oracle | Single-`CUDAGraph` Parity | Replay Allocs | Graph Nodes | SHA-256 Prefix |
+|---|---:|:---:|---:|---:|---|
+| `mini` DiTBlock (`trig_mode="table"`, PTX 8.8) | **`0.003932`** | **0-bit exact** | `0 B` | `22` kernels | `6c07cea06d2745e8...` |
+| `mini` DiTBlock (`trig_mode="ptx95_2pi"`, PTX 9.5 `.2pi`) | **`0.003928`** | **0-bit exact** | `0 B` | `22` kernels | `7db975e9dc38555f...` |
+| `VSABlockScoreSelector` (ties + NaN safety) | **bit-exact (`True`)** | — | — | — | — |
+
+### 2. `Wan2.2`-Class Full DiT Block Single-`CUDAGraph` Timing (`8,192` tokens, `D=1536, FFN=6144`, `flush_l2_mb=64`)
+
+| Attention Mode | Sparsity | Graph Nodes | Median | Min | P95 | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| **Radial Attention** (`block=64`, CSR `BlockMask`) | **60.16%** | `22` | **`85.515 ms`** (`85,515.3 µs`) | `85.488 ms` | `86.848 ms` | **`1.043×`** |
+| Dense Bidirectional Attention | 0.00% | `22` | `89.151 ms` (`89,151.0 µs`) | `89.130 ms` | `94.418 ms` | `1.000×` |
+
+---
+
 ## Reproduction
 
 ```bash

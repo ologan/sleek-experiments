@@ -1,0 +1,338 @@
+{
+  "lab": "looped-transformer",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "sm": "sm_120",
+  "vram_gib": 15.53,
+  "driver": "13.5",
+  "torch_blocked": true,
+  "elapsed_s": 9.62,
+  "lyapunov_64step": {
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "sm": "sm_120",
+    "driver": "13.5",
+    "steps": 64,
+    "modes": {
+      "shared_terminal": {
+        "steps": 64,
+        "row0_b1_sha256": "08cc108a536e9072fe7ca37d70979ceb98ee6834af5e7ea8e79dd18fd5a17824",
+        "row0_b16_sha256": "08cc108a536e9072fe7ca37d70979ceb98ee6834af5e7ea8e79dd18fd5a17824",
+        "full_b16_sha256": "be6fea37aae7ef49efb155121494981e537e61666e636f9e7e7ac030535f584d",
+        "batch_invariant_0bit": true
+      },
+      "looped_mla": {
+        "steps": 64,
+        "row0_b1_sha256": "df6e92e27f3215727c715def7bab7dc8f502fe54031745a0231b9a2b48b34ac4",
+        "row0_b16_sha256": "df6e92e27f3215727c715def7bab7dc8f502fe54031745a0231b9a2b48b34ac4",
+        "full_b16_sha256": "a3d5e1e84ac53536870b5f8731c1fa64794ccc0c0fc7487a3ffcd17381fcfdfd",
+        "batch_invariant_0bit": true
+      }
+    },
+    "digests": {
+      "shared_terminal_k64_row0": "08cc108a536e9072fe7ca37d70979ceb98ee6834af5e7ea8e79dd18fd5a17824",
+      "shared_terminal_k64_b16": "be6fea37aae7ef49efb155121494981e537e61666e636f9e7e7ac030535f584d",
+      "looped_mla_k64_row0": "df6e92e27f3215727c715def7bab7dc8f502fe54031745a0231b9a2b48b34ac4",
+      "looped_mla_k64_b16": "a3d5e1e84ac53536870b5f8731c1fa64794ccc0c0fc7487a3ffcd17381fcfdfd",
+      "combined_sha256": "dfa1c3f0f776a088e6f666719745ab981b74a55d99e813c594817db04539881e"
+    }
+  },
+  "while_graph_bench": {
+    "preset": "mini",
+    "kv_mode": "shared_terminal",
+    "batch_size": 8,
+    "steps": 32,
+    "has_core_predicate_while_runner": true,
+    "eager_nosync_median_us": 46693.67,
+    "eager_perstep_sync_median_us": 47533.72,
+    "eager_sha256": "f808e48ee50a246a1f649903d42679e6e5c7faaf59938d33e75ce4cd6aa04a53",
+    "unroll_k2_vs_k1_speedup": 1.024,
+    "unroll_k1": {
+      "median_us": 1590.06,
+      "iters_executed": 32,
+      "parity_0bit_vs_eager": true,
+      "sha256": "f808e48ee50a246a1f649903d42679e6e5c7faaf59938d33e75ce4cd6aa04a53",
+      "even_memcpy_nodes": 0,
+      "odd_memcpy_nodes": 0,
+      "early_exit_convergence_iters": 1,
+      "speedup_vs_eager_nosync": 29.366,
+      "speedup_vs_eager_perstep_sync": 29.894
+    },
+    "unroll_k2": {
+      "median_us": 1552.45,
+      "iters_executed": 32,
+      "parity_0bit_vs_eager": true,
+      "sha256": "f808e48ee50a246a1f649903d42679e6e5c7faaf59938d33e75ce4cd6aa04a53",
+      "even_memcpy_nodes": 0,
+      "odd_memcpy_nodes": 0,
+      "early_exit_convergence_iters": 1,
+      "speedup_vs_eager_nosync": 30.077,
+      "speedup_vs_eager_perstep_sync": 30.619
+    }
+  },
+  "mor_compaction_bench": {
+    "batch_size": 256,
+    "hidden_size": 2048,
+    "intermediate_size": 5632,
+    "survival_ratios": [
+      1.0,
+      0.65,
+      0.35,
+      0.15
+    ],
+    "active_counts": [
+      256,
+      166,
+      90,
+      38
+    ],
+    "theoretical_flop_speedup": 1.8618,
+    "mor_router_gpu_exact": true,
+    "gather_scatter_bit_exact": true,
+    "compacted_vs_dense_max_abs_diff": 0.0,
+    "compacted_vs_dense_rel_l2_diff": 0.0,
+    "dense_padded_median_us": 935.94,
+    "mor_compacted_median_us": 694.27,
+    "measured_speedup": 1.348
+  },
+  "l2_persistence_sweep": {
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "sm": "sm_120",
+    "flush_l2_mb": 64,
+    "batch_size": 8,
+    "results": [
+      {
+        "requested_mib": 16,
+        "actual_mib": 16.0,
+        "per_k": {
+          "1": {
+            "off_median_us": 57.34,
+            "on_median_us": 34.82,
+            "speedup": 1.6471,
+            "eff_bw_off_tb_s": 0.293,
+            "eff_bw_on_tb_s": 0.482,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "8": {
+            "off_median_us": 237.57,
+            "on_median_us": 225.28,
+            "speedup": 1.0545,
+            "eff_bw_off_tb_s": 0.565,
+            "eff_bw_on_tb_s": 0.596,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "32": {
+            "off_median_us": 884.74,
+            "on_median_us": 872.45,
+            "speedup": 1.0141,
+            "eff_bw_off_tb_s": 0.607,
+            "eff_bw_on_tb_s": 0.615,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          }
+        }
+      },
+      {
+        "requested_mib": 32,
+        "actual_mib": 32.0,
+        "per_k": {
+          "1": {
+            "off_median_us": 77.82,
+            "on_median_us": 45.06,
+            "speedup": 1.7273,
+            "eff_bw_off_tb_s": 0.431,
+            "eff_bw_on_tb_s": 0.745,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "8": {
+            "off_median_us": 264.19,
+            "on_median_us": 235.52,
+            "speedup": 1.1217,
+            "eff_bw_off_tb_s": 1.016,
+            "eff_bw_on_tb_s": 1.14,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "32": {
+            "off_median_us": 917.5,
+            "on_median_us": 890.88,
+            "speedup": 1.0299,
+            "eff_bw_off_tb_s": 1.17,
+            "eff_bw_on_tb_s": 1.205,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          }
+        }
+      },
+      {
+        "requested_mib": 48,
+        "actual_mib": 48.0,
+        "per_k": {
+          "1": {
+            "off_median_us": 86.02,
+            "on_median_us": 79.87,
+            "speedup": 1.0769,
+            "eff_bw_off_tb_s": 0.585,
+            "eff_bw_on_tb_s": 0.63,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "8": {
+            "off_median_us": 399.36,
+            "on_median_us": 372.74,
+            "speedup": 1.0714,
+            "eff_bw_off_tb_s": 1.008,
+            "eff_bw_on_tb_s": 1.08,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "32": {
+            "off_median_us": 1333.25,
+            "on_median_us": 1323.01,
+            "speedup": 1.0077,
+            "eff_bw_off_tb_s": 1.208,
+            "eff_bw_on_tb_s": 1.217,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          }
+        }
+      },
+      {
+        "requested_mib": 64,
+        "actual_mib": 64.0,
+        "per_k": {
+          "1": {
+            "off_median_us": 102.4,
+            "on_median_us": 100.35,
+            "speedup": 1.0204,
+            "eff_bw_off_tb_s": 0.655,
+            "eff_bw_on_tb_s": 0.669,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "8": {
+            "off_median_us": 680.96,
+            "on_median_us": 735.23,
+            "speedup": 0.9262,
+            "eff_bw_off_tb_s": 0.788,
+            "eff_bw_on_tb_s": 0.73,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "32": {
+            "off_median_us": 2635.78,
+            "on_median_us": 2902.53,
+            "speedup": 0.9081,
+            "eff_bw_off_tb_s": 0.815,
+            "eff_bw_on_tb_s": 0.74,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          }
+        }
+      },
+      {
+        "requested_mib": 96,
+        "actual_mib": 96.0,
+        "per_k": {
+          "1": {
+            "off_median_us": 147.46,
+            "on_median_us": 145.41,
+            "speedup": 1.0141,
+            "eff_bw_off_tb_s": 0.683,
+            "eff_bw_on_tb_s": 0.692,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "8": {
+            "off_median_us": 989.18,
+            "on_median_us": 1050.62,
+            "speedup": 0.9415,
+            "eff_bw_off_tb_s": 0.814,
+            "eff_bw_on_tb_s": 0.767,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "32": {
+            "off_median_us": 3899.9,
+            "on_median_us": 4158.46,
+            "speedup": 0.9378,
+            "eff_bw_off_tb_s": 0.826,
+            "eff_bw_on_tb_s": 0.775,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          }
+        }
+      },
+      {
+        "requested_mib": 128,
+        "actual_mib": 128.0,
+        "per_k": {
+          "1": {
+            "off_median_us": 187.39,
+            "on_median_us": 186.37,
+            "speedup": 1.0055,
+            "eff_bw_off_tb_s": 0.716,
+            "eff_bw_on_tb_s": 0.72,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "8": {
+            "off_median_us": 1396.74,
+            "on_median_us": 1378.3,
+            "speedup": 1.0134,
+            "eff_bw_off_tb_s": 0.769,
+            "eff_bw_on_tb_s": 0.779,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          },
+          "32": {
+            "off_median_us": 5484.54,
+            "on_median_us": 5481.47,
+            "speedup": 1.0006,
+            "eff_bw_off_tb_s": 0.783,
+            "eff_bw_on_tb_s": 0.784,
+            "l2_api": {
+              "persisting_limit_set": true,
+              "miss_prop_streaming": true
+            }
+          }
+        }
+      }
+    ]
+  }
+}

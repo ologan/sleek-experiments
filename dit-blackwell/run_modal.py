@@ -298,9 +298,20 @@ def run_worker(bundle_dir: Path, *, local_mode: bool = False) -> dict[str, Any]:
     mod_w = tuple(
         to_cuda_bf16(rng_w.normal(0.0, 0.1, size=(1, cfg_w.hidden_size)).astype(np.float32)) for _ in range(6)
     )
-    g_w, _, replay_w, _ = blk_w.capture_graph(x_w, mod_w, pos_w, bm_w, target=eff_target)
-    report = cuda.time_graph(replay_w, flush_l2_mb=flush_mb)
-    g_w.reset()
+    ws_w = blk_w.allocate_workspace(1, grid_w.num_tokens)
+    out_w = sleek.empty((1, grid_w.num_tokens, cfg_w.hidden_size), dtype=sleek.bfloat16, device="cuda")
+    report = cuda.time_graph(
+        lambda: blk_w.forward(x_w, mod_w, pos_w, bm_w, workspace=ws_w, out=out_w, target=eff_target),
+        flush_l2_mb=flush_mb,
+        label="wan22_8192tok_radial",
+    )
+    assert int(report.graph_nodes) >= 20, f"Unexpected empty/short DiT graph: {report.graph_nodes} nodes"
+    report_dense = cuda.time_graph(
+        lambda: blk_w.forward(x_w, mod_w, pos_w, None, workspace=ws_w, out=out_w, target=eff_target),
+        flush_l2_mb=flush_mb,
+        label="wan22_8192tok_dense",
+    )
+    assert int(report_dense.graph_nodes) >= 20, f"Unexpected empty/short dense DiT graph: {report_dense.graph_nodes}"
 
     return {
         "gpu": props.name,
@@ -308,6 +319,10 @@ def run_worker(bundle_dir: Path, *, local_mode: bool = False) -> dict[str, Any]:
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "verify": verify,
         "wan22_8192tok_radial_timing": report.to_dict() if hasattr(report, "to_dict") else str(report),
+        "wan22_8192tok_dense_timing": report_dense.to_dict() if hasattr(report_dense, "to_dict") else str(report_dense),
+        "wan22_8192tok_radial_vs_dense_speedup": round(
+            float(report_dense.median_us) / max(1e-6, float(report.median_us)), 3
+        ),
         "wan22_8192tok_sparsity_pct": round(bm_w.sparsity * 100.0, 2),
     }
 

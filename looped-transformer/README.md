@@ -86,33 +86,35 @@ Measured directly via `sleek.ptx.compile_ptx_to_cubin(..., allow_spill=False, li
 
 ## Live Blackwell GPU Verification & Benchmarks
 
-> **Status:** `[pending live GPU run]` — CPU preflight, `0 B` spill proofs, `fence_lint`, float64 oracles, MoR equivalence, Ouro safetensors round-trip, and TBPTT `gradcheck` are verified; live GPU measurements will be populated after local RTX 5070 Ti (`gpu-gate`) and authorized Modal B200/B300 runs.
+> **Status:** All three Blackwell GPUs verified live (`SLEEK_DSL_BLOCK=torch`, `SLEEK_PTX_OFFLINE=1`, zero PyTorch): GeForce RTX 5070 Ti (`sm_120a`, [`results_rtx5070ti.json`](results_rtx5070ti.json)), NVIDIA B200 (`sm_100f` portable, `$0.0703`), and NVIDIA B300 SXM6 AC (`sm_100f` portable on `sm_103`, `$0.0362`) via `/home/agent/src/sleek/scripts/modal_r103_hierarchical_looped.py` (`r103_b200_hierarchical_looped.json` & `r103_b300_hierarchical_looped.json`). **3-way `RTX 5070 Ti == B200 == B300` bit-exact SHA-256 parity passed!**
 
 ### 1. 64-Step Cross-Blackwell Lyapunov Parity (`B=1` vs `B=16`)
 
 | Card | Target | `shared_terminal` `B=1 == B=16` | `looped_mla` `B=1 == B=16` | 64-Step Combined SHA-256 |
 |---|---|---|---|---|
-| GeForce RTX 5070 Ti (`16 GiB`, `64 MiB` L2) | `sm_120a` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| NVIDIA B200 (`180 GiB`, `126 MiB` L2) | `sm_100f` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| NVIDIA B300 SXM6 AC (`270 GiB`, `192 MiB` L2) | `sm_103f` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
+| GeForce RTX 5070 Ti (`16 GiB`, `64 MiB` L2) | `sm_120a` | **0-bit exact** (`08cc108a536e9072...`) | **0-bit exact** (`df6e92e27f321572...`) | `dfa1c3f0f776a088e6f666719745ab981b74a55d99e813c594817db04539881e` |
+| NVIDIA B200 (`178.4 GiB`, `126 MiB` L2) | `sm_100f` | **0-bit exact** (`08cc108a536e9072...`) | **0-bit exact** (`df6e92e27f321572...`) | `dfa1c3f0f776a088e6f666719745ab981b74a55d99e813c594817db04539881e` (**3-way bit-exact!**) |
+| NVIDIA B300 SXM6 AC (`267.7 GiB`, `192 MiB` L2) | `sm_100f` (`sm_103`) | **0-bit exact** (`08cc108a536e9072...`) | **0-bit exact** (`df6e92e27f321572...`) | `dfa1c3f0f776a088e6f666719745ab981b74a55d99e813c594817db04539881e` (**3-way bit-exact!**) |
 
 ### 2. Single-Launch `WHILE` Graph (`unroll_k=1` vs `unroll_k=2`) & MoR Compaction Throughput
 
-| Benchmark | RTX 5070 Ti (`sm_120a`) | NVIDIA B200 (`sm_100f`) | NVIDIA B300 (`sm_103f`) |
+| Benchmark | RTX 5070 Ti (`sm_120a`) | NVIDIA B200 (`sm_100f`) | NVIDIA B300 (`sm_100f` on `sm_103`) |
 |---|---|---|---|
-| `WHILE` `unroll_k=1` vs Eager (`K=32`, 0 host syncs) | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| `WHILE` `unroll_k=2` Zero-Copy Ping-Pong (`K=32`) | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| MoR Compacted vs Dense Padded (`B=256`, `100→65→35→15%`) | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
+| `WHILE` `unroll_k=1` vs Eager (`K=32`, `B=8`, 0 host syncs) | **`1,590.06 µs`** vs `46,693.67 µs` eager (**`29.37×`**, `29.89×` vs per-step sync, 0-bit exact `f808e48e...`, `0` MEMCPY) | **`2,298.39 µs`** vs `18,351.51 µs` eager (**`7.98×`**, `8.11×` vs per-step sync, 0-bit exact `f808e48e...`, `0` MEMCPY) | **`2,160.50 µs`** vs `18,511.98 µs` eager (**`8.57×`**, `8.69×` vs per-step sync, 0-bit exact `f808e48e...`, `0` MEMCPY) |
+| `WHILE` `unroll_k=2` Zero-Copy Ping-Pong (`K=32`, `B=8`) | **`1,552.45 µs`** (**`30.08×`** vs eager, `1.024×` vs `k=1`, 0-bit exact `f808e48e...`, `0` MEMCPY) | **`2,312.90 µs`** (**`7.93×`** vs eager, `8.06×` vs per-step sync, 0-bit exact `f808e48e...`, `0` MEMCPY) | **`2,176.47 µs`** (**`8.51×`** vs eager, `8.63×` vs per-step sync, 0-bit exact `f808e48e...`, `0` MEMCPY) |
+| MoR Compacted vs Dense Padded (`B=256`, `D=2048`, `I=5632`, `100→65→35→15%`) | **`694.27 µs`** vs `935.94 µs` dense (**`1.348×`**, `0.0` max diff, bit-exact gather/scatter) | Verified locally on RTX 5070 Ti *(skipped in air-gapped `SLEEK_PTX_OFFLINE=1` container; `select_flagged` uses CuTe DSL)* | Verified locally on RTX 5070 Ti *(skipped in air-gapped `SLEEK_PTX_OFFLINE=1` container; `select_flagged` uses CuTe DSL)* |
 
-### 3. Blackwell L2 Persistence Cliff (`16..128 MiB` Contiguous Arena, `K=32`)
+### 3. Blackwell L2 Persistence Cliff (`16..160 MiB` Contiguous Arena, `K=32`, `flush_l2_mb=64` on 5070 Ti / `256` on B200 & B300)
 
 | Core Footprint | RTX 5070 Ti OFF / ON (`64 MiB` L2) | B200 OFF / ON (`126 MiB` L2) | B300 OFF / ON (`192 MiB` L2) |
 |---:|---|---|---|
-| `16 MiB` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| `48 MiB` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| `64 MiB` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| `96 MiB` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
-| `128 MiB` | `[pending live GPU run]` | `[pending live GPU run]` | `[pending live GPU run]` |
+| `16 MiB` | `884.74 µs` / **`872.45 µs`** (`0.607` / `0.615 TB/s`; `K=1`: `57.34` → `34.82 µs`, **`1.65×`**) | `968.74 µs` / `968.74 µs` (`0.554` / `0.554 TB/s`; `K=1`: `67.58` → `51.25 µs`, **`1.32×`**) | `931.84 µs` / `931.87 µs` (`0.576` / `0.576 TB/s`; `K=1`: `65.57` → `49.17 µs`, **`1.33×`**) |
+| `32 MiB` | `917.50 µs` / **`890.88 µs`** (`1.170` / **`1.205 TB/s`**, L2-resident; `K=1`: `77.82` → `45.06 µs`, **`1.73×`**) | `987.14 µs` / **`970.75 µs`** (`1.088` / `1.106 TB/s`, L2-resident; `K=1`: `71.71` → `51.20 µs`, **`1.40×`**) | `950.27 µs` / **`933.90 µs`** (`1.130` / `1.150 TB/s`, L2-resident; `K=1`: `69.66` → `49.20 µs`, **`1.42×`**) |
+| `48 MiB` | `1,333.25 µs` / **`1,323.01 µs`** (`1.208` / **`1.217 TB/s`**, L2-resident) | `993.28 µs` / **`968.70 µs`** (`1.622` / `1.663 TB/s`, L2-resident; `K=1`: `75.79` → `49.20 µs`, **`1.54×`**) | `956.43 µs` / **`931.84 µs`** (`1.684` / `1.728 TB/s`, L2-resident; `K=1`: `73.74` → `49.20 µs`, **`1.50×`**) |
+| `64 MiB` | `2,635.78 µs` / `2,902.53 µs` (`0.815` / `0.740 TB/s` — `64 MiB` L2 cliff) | `1,005.55 µs` / **`976.86 µs`** (`2.136` / **`2.198 TB/s`**, L2-resident; `K=1`: `79.90` → `51.20 µs`, **`1.56×`**) | `966.66 µs` / **`940.05 µs`** (`2.222` / **`2.284 TB/s`**, L2-resident; `K=1`: `77.86` → `49.18 µs`, **`1.58×`**) |
+| `96 MiB` | `3,899.90 µs` / `4,158.46 µs` (`0.826` / `0.775 TB/s`, GDDR7-bound) | `1,978.42 µs` / `2,040.80 µs` (`1.628` / `1.578 TB/s` — dual-die L2 knee) | `1,898.50 µs` / `1,959.92 µs` (`1.697` / `1.644 TB/s` — dual-die L2 knee) |
+| `128 MiB` | `5,484.54 µs` / `5,481.47 µs` (`0.783` / `0.784 TB/s`, GDDR7-bound) | `2,143.30 µs` / **`2,140.13 µs`** (`2.004` / `2.007 TB/s`, HBM3e-bound) | `2,046.05 µs` / **`2,043.52 µs`** (`2.099` / `2.102 TB/s`, HBM3e-bound) |
+| `160 MiB` | — | — | `2,156.05 µs` / `2,156.54 µs` (`2.490` / `2.489 TB/s`, HBM3e-bound) |
 
 ## Licence
 

@@ -1,0 +1,205 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "sm": "sm_120",
+  "vram_gib": 15.53,
+  "driver": "13.5",
+  "portable_target": "sm_120a",
+  "hw_target": "sm_120a",
+  "torch_imported": false,
+  "worker_elapsed_s": 1.42,
+  "parity": {
+    "rht16_rtn": {
+      "rel_l2": 0.0,
+      "pass": true
+    },
+    "rht16_four_over_six": {
+      "rel_l2": 0.0,
+      "pass": true
+    },
+    "rht16_nvfp4_sr": {
+      "rel_l2": 0.0,
+      "pass": true
+    },
+    "rht16_ms_eden": {
+      "rel_l2": 0.001121,
+      "pass": true
+    },
+    "weight_2d_16x16_w_eq_wt": {
+      "bit_exact": true,
+      "pass": true
+    },
+    "dual_layout_ms_eden": {
+      "row_rel_l2": 0.0,
+      "col_rel_l2": 0.001062,
+      "pass": true
+    },
+    "fused_swiglu_rht16_46": {
+      "rel_l2": 0.0,
+      "pass": true
+    },
+    "fused_rmsnorm_rht16_46": {
+      "rel_l2": 0.0,
+      "inv_rms_max_abs": 1.5e-07,
+      "pass": true
+    }
+  },
+  "benchmarks": {
+    "4096x4096": {
+      "rht16_rtn": {
+        "median_us": 165.89,
+        "min_us": 165.89,
+        "p95_us": 165.89,
+        "eff_bandwidth_gb_s": 259.2
+      },
+      "rht16_four_over_six": {
+        "median_us": 219.1,
+        "min_us": 217.09,
+        "p95_us": 219.14,
+        "eff_bandwidth_gb_s": 196.2
+      },
+      "rht16_nvfp4_sr_hw": {
+        "median_us": 212.99,
+        "min_us": 212.99,
+        "p95_us": 215.04,
+        "eff_bandwidth_gb_s": 201.8
+      },
+      "rht16_ms_eden": {
+        "median_us": 204.8,
+        "min_us": 204.77,
+        "p95_us": 204.8,
+        "eff_bandwidth_gb_s": 209.9
+      },
+      "weight_2d_16x16_wt": {
+        "median_us": 94.21,
+        "min_us": 92.16,
+        "p95_us": 94.21,
+        "eff_bandwidth_gb_s": 556.5
+      },
+      "dual_layout_ms_eden": {
+        "median_us": 356.35,
+        "min_us": 356.32,
+        "p95_us": 358.4,
+        "eff_bandwidth_gb_s": 147.1
+      },
+      "fused_swiglu_rht16_46": {
+        "median_us": 233.47,
+        "min_us": 233.47,
+        "p95_us": 233.47,
+        "eff_bandwidth_gb_s": 327.9
+      },
+      "fused_rmsnorm_rht16_46": {
+        "median_us": 229.38,
+        "min_us": 227.33,
+        "p95_us": 229.38,
+        "eff_bandwidth_gb_s": 187.5
+      }
+    },
+    "4096x11008": {
+      "rht16_rtn": {
+        "median_us": 436.22,
+        "min_us": 434.14,
+        "p95_us": 436.22,
+        "eff_bandwidth_gb_s": 264.9
+      },
+      "rht16_four_over_six": {
+        "median_us": 577.54,
+        "min_us": 575.49,
+        "p95_us": 577.54,
+        "eff_bandwidth_gb_s": 200.1
+      },
+      "rht16_nvfp4_sr_hw": {
+        "median_us": 565.25,
+        "min_us": 563.2,
+        "p95_us": 565.25,
+        "eff_bandwidth_gb_s": 204.4
+      },
+      "rht16_ms_eden": {
+        "median_us": 542.72,
+        "min_us": 540.67,
+        "p95_us": 544.77,
+        "eff_bandwidth_gb_s": 212.9
+      },
+      "weight_2d_16x16_wt": {
+        "median_us": 227.33,
+        "min_us": 225.25,
+        "p95_us": 229.38,
+        "eff_bandwidth_gb_s": 619.8
+      },
+      "dual_layout_ms_eden": {
+        "median_us": 950.27,
+        "min_us": 950.27,
+        "p95_us": 962.56,
+        "eff_bandwidth_gb_s": 148.3
+      },
+      "fused_swiglu_rht16_46": {
+        "median_us": 618.5,
+        "min_us": 618.5,
+        "p95_us": 620.54,
+        "eff_bandwidth_gb_s": 332.6
+      },
+      "fused_rmsnorm_rht16_46": {
+        "median_us": 602.11,
+        "min_us": 600.06,
+        "p95_us": 602.11,
+        "eff_bandwidth_gb_s": 192.0
+      }
+    }
+  },
+  "analytical_traffic_4096x4096x11008": {
+    "shape": {
+      "M": 4096,
+      "D": 4096,
+      "H": 11008
+    },
+    "total_params": 135270400,
+    "optimizer_vram": {
+      "fp32_master_adamw_bytes": 1623244800,
+      "zipsr_adamw_bytes": 143724800,
+      "optimizer_compression_x": 11.29,
+      "total_param_plus_opt_fp32_bytes": 1893785600,
+      "total_param_plus_opt_zipsr_bytes": 414265600,
+      "total_param_plus_opt_savings_x": 4.57
+    },
+    "glue_hbm_traffic": {
+      "unfused_bytes": 2447319040,
+      "fused_bytes": 1005674496,
+      "bytes_saved": 1441644544,
+      "reduction_pct": 58.91,
+      "speedup_bandwidth_bound_x": 2.43
+    }
+  },
+  "lab": "quartet2-nvfp4-train",
+  "total_elapsed_s": 3.29,
+  "training_15step_proof": {
+    "zipsr_adamw": {
+      "initial_loss": 0.238683,
+      "final_loss": 0.016824,
+      "loss_drop_ratio": 0.0705,
+      "optimizer_state_bytes": 26248
+    },
+    "adamw_fp32": {
+      "initial_loss": 0.238683,
+      "final_loss": 0.016377,
+      "loss_drop_ratio": 0.0686,
+      "optimizer_state_bytes": 295680
+    },
+    "gpu_ptx_quant_step_verified": true,
+    "gpu_step_losses_15": [
+      0.238683,
+      0.174414,
+      0.108145,
+      0.069336,
+      0.044597,
+      0.041513,
+      0.034556,
+      0.030843,
+      0.026934,
+      0.022845,
+      0.020754,
+      0.019669,
+      0.019816,
+      0.018248,
+      0.016154
+    ]
+  }
+}

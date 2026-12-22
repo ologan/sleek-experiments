@@ -44,6 +44,29 @@ Every kernel compiles cleanly via `sleek.ptx.compile_ptx_to_cubin(..., allow_spi
 
 ---
 
+## Live RTX 5070 Ti (`sm_120a`) Verification & Benchmarks
+
+Verified live on **NVIDIA GeForce RTX 5070 Ti** (`sm_120a`, `15.53 GiB`, CUDA driver `13.5`, `SLEEK_PTX_OFFLINE=1` air-gapped 12-cubin bundle, `SLEEK_DSL_BLOCK=torch` zero-PyTorch — full JSON in [`results_rtx5070ti.json`](results_rtx5070ti.json)):
+
+### 1. Live GPU vs `float64` Oracle Parity & L2-Flushed `time_graph` Throughput (`flush_l2_mb=64`)
+
+| Kernel (`ptx_nvfp4_glue.py`) | Live GPU Oracle Parity (`128×128`) | `4096×4096` Median / BW | `4096×11008` Median / BW |
+|---|---|---:|---:|
+| `rht16_rtn` | `rel_l2 = 0.0` (**bit-exact**) | `165.89 µs` (`259.2 GB/s`) | `436.22 µs` (`264.9 GB/s`) |
+| `rht16_four_over_six` | `rel_l2 = 0.0` (**bit-exact**) | `219.10 µs` (`196.2 GB/s`) | `577.54 µs` (`200.1 GB/s`) |
+| `rht16_nvfp4_sr` (SW bracket-SR on `sm_120a`) | `rel_l2 = 0.0` (**bit-exact**) | `212.99 µs` (`201.8 GB/s`) | `565.25 µs` (`204.4 GB/s`) |
+| `rht16_ms_eden` | `rel_l2 = 1.12e-3` (PASS) | **`204.80 µs`** (`209.9 GB/s`) | **`542.72 µs`** (`212.9 GB/s`) |
+| `weight_2d_16x16_wt` (`W == W^T.T`) | **`bit_exact = True`** (PASS) | **`94.21 µs`** (`556.5 GB/s`) | **`227.33 µs`** (**`619.8 GB/s`**) |
+| `dual_layout_ms_eden` (single-pass `[M,K]+[K,M]`) | `row = 0.0`, `col = 1.06e-3` (PASS) | `356.35 µs` (`147.1 GB/s`) | `950.27 µs` (`148.3 GB/s`) |
+| `fused_swiglu_rht16_46` | `rel_l2 = 0.0` (**bit-exact**) | `233.47 µs` (`327.9 GB/s`) | `618.50 µs` (`332.6 GB/s`) |
+| `fused_rmsnorm_rht16_46` | `rel_l2 = 0.0`, `inv_rms = 1.5e-7` | `229.38 µs` (`187.5 GB/s`) | `602.11 µs` (`192.0 GB/s`) |
+
+### 2. 15-Step Quartet II MS-EDEN + `ZipSR-AdamW` Training Convergence (`64×64×128`)
+
+- **`ZipSR-AdamW` (`26,248 B` optimizer state, `11.26×` smaller than FP32-master):** loss drops **`0.238683 → 0.016824`** (`0.0705×`, `-93.0%`), matching `FP32-AdamW` (`295,680 B`, `0.238683 → 0.016377`). Live RTX 5070 Ti PTX quantization step verified across all 15 iterations (`0.238683 → 0.016154`).
+
+---
+
 ## Quickstart
 
 ```bash

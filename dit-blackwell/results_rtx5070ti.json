@@ -1,0 +1,56 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "target": "sm_120a",
+  "elapsed_s": 52.615,
+  "verify": {
+    "mini_table": {
+      "rel_l2_vs_f64": 0.003932,
+      "cudagraph_0bit_parity": true,
+      "cudagraph_alloc_bytes": 0,
+      "sha256": "6c07cea06d2745e85edd444fcf45e7cec4e63ec4972adfa53f449490814d9ebd",
+      "graph_nodes": {
+        "kernel": 22
+      }
+    },
+    "mini_ptx95_2pi": {
+      "rel_l2_vs_f64": 0.003928,
+      "cudagraph_0bit_parity": true,
+      "cudagraph_alloc_bytes": 0,
+      "sha256": "7db975e9dc38555f50aa9b9d053e61f5be44525c54cc1332421e462a4ac70e48",
+      "graph_nodes": {
+        "kernel": 22
+      }
+    },
+    "vsa_topk_exact_parity": true
+  },
+  "wan22_8192tok_radial_timing": {
+    "label": "wan22_8192tok_radial",
+    "median_us": 85515.266,
+    "median_ms": 85.515266,
+    "min_us": 85487.617,
+    "max_us": 90517.502,
+    "p95_us": 86848.19,
+    "iqr_us": 20.477,
+    "reps": 30,
+    "graph_iters": 1,
+    "graph_nodes": 22,
+    "flush_l2_mb": 64
+  },
+  "wan22_8192tok_dense_timing": {
+    "label": "wan22_8192tok_dense",
+    "median_us": 89150.978,
+    "median_ms": 89.150978,
+    "min_us": 89129.982,
+    "max_us": 94453.758,
+    "p95_us": 94417.923,
+    "iqr_us": 185.349,
+    "reps": 30,
+    "graph_iters": 1,
+    "graph_nodes": 22,
+    "flush_l2_mb": 64
+  },
+  "wan22_8192tok_radial_vs_dense_speedup": 1.043,
+  "wan22_8192tok_sparsity_pct": 60.16,
+  "lab": "dit-blackwell",
+  "total_elapsed_s": 53.91
+}

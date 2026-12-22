@@ -1,0 +1,188 @@
+{
+  "lab": "riemannian-muon",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "sm": "sm_120",
+  "vram_gib": 15.53,
+  "driver": "13.5",
+  "torch_blocked": true,
+  "elapsed_s": 2.04,
+  "gpu_benchmark": {
+    "torch_imported": false,
+    "target": "sm_120a",
+    "flush_l2_mb": 64,
+    "timings": [
+      {
+        "shape_tag": "square_512",
+        "shape": [
+          512,
+          512
+        ],
+        "optimizer": "muon_ns",
+        "target": "sm_120a",
+        "median_us": 1449.984,
+        "p95_us": 1452.032,
+        "state_bytes": 4197060,
+        "graph_nodes": 22,
+        "manifold_err_after_replay": null
+      },
+      {
+        "shape_tag": "square_512",
+        "shape": [
+          512,
+          512
+        ],
+        "optimizer": "polar_express",
+        "target": "sm_120a",
+        "median_us": 1456.128,
+        "p95_us": 1458.176,
+        "state_bytes": 4197060,
+        "graph_nodes": 22,
+        "manifold_err_after_replay": null
+      },
+      {
+        "shape_tag": "square_512",
+        "shape": [
+          512,
+          512
+        ],
+        "optimizer": "gram_ns",
+        "target": "sm_120a",
+        "median_us": 1613.824,
+        "p95_us": 1615.872,
+        "state_bytes": 4197060,
+        "graph_nodes": 30,
+        "manifold_err_after_replay": null
+      },
+      {
+        "shape_tag": "square_512",
+        "shape": [
+          512,
+          512
+        ],
+        "optimizer": "imuon",
+        "target": "sm_120a",
+        "median_us": 4193.28,
+        "p95_us": 4212.736,
+        "state_bytes": 6818500,
+        "graph_nodes": 59,
+        "manifold_err_after_replay": 0.003675957166893149
+      },
+      {
+        "shape_tag": "square_512",
+        "shape": [
+          512,
+          512
+        ],
+        "optimizer": "skewon",
+        "target": "sm_120a",
+        "median_us": 2358.272,
+        "p95_us": 2359.296,
+        "state_bytes": 7342788,
+        "graph_nodes": 34,
+        "manifold_err_after_replay": 0.003936877797316749
+      },
+      {
+        "shape_tag": "square_512",
+        "shape": [
+          512,
+          512
+        ],
+        "optimizer": "mano",
+        "target": "sm_120a",
+        "median_us": 79.872,
+        "p95_us": 81.92,
+        "state_bytes": 524932,
+        "graph_nodes": 2,
+        "manifold_err_after_replay": 0.0004778429084320024
+      },
+      {
+        "shape_tag": "rect_512x1024",
+        "shape": [
+          512,
+          1024
+        ],
+        "optimizer": "muon_ns",
+        "target": "sm_120a",
+        "median_us": 2250.752,
+        "p95_us": 2251.776,
+        "state_bytes": 6296260,
+        "graph_nodes": 22,
+        "manifold_err_after_replay": null
+      },
+      {
+        "shape_tag": "rect_512x1024",
+        "shape": [
+          512,
+          1024
+        ],
+        "optimizer": "polar_express",
+        "target": "sm_120a",
+        "median_us": 2260.992,
+        "p95_us": 2263.04,
+        "state_bytes": 6296260,
+        "graph_nodes": 22,
+        "manifold_err_after_replay": null
+      },
+      {
+        "shape_tag": "rect_512x1024",
+        "shape": [
+          512,
+          1024
+        ],
+        "optimizer": "gram_ns",
+        "target": "sm_120a",
+        "median_us": 1947.648,
+        "p95_us": 1949.696,
+        "state_bytes": 6296260,
+        "graph_nodes": 30,
+        "manifold_err_after_replay": null
+      },
+      {
+        "shape_tag": "rect_512x1024",
+        "shape": [
+          512,
+          1024
+        ],
+        "optimizer": "mano",
+        "target": "sm_120a",
+        "median_us": 149.504,
+        "p95_us": 151.552,
+        "state_bytes": 1049220,
+        "graph_nodes": 2,
+        "manifold_err_after_replay": 0.0005105316315671127
+      }
+    ]
+  },
+  "gpu_parity_and_10step_manifold": {
+    "muon_ns": {
+      "step1_gpu_vs_cpu_rel_l2": 0.001673,
+      "step10_gpu_manifold_err": null,
+      "all_finite": true
+    },
+    "polar_express": {
+      "step1_gpu_vs_cpu_rel_l2": 0.001659,
+      "step10_gpu_manifold_err": null,
+      "all_finite": true
+    },
+    "gram_ns": {
+      "step1_gpu_vs_cpu_rel_l2": 0.002314,
+      "step10_gpu_manifold_err": null,
+      "all_finite": true
+    },
+    "imuon": {
+      "step1_gpu_vs_cpu_rel_l2": 0.014288,
+      "step10_gpu_manifold_err": 0.0037,
+      "all_finite": true
+    },
+    "skewon": {
+      "step1_gpu_vs_cpu_rel_l2": 0.002686,
+      "step10_gpu_manifold_err": 0.003932,
+      "all_finite": true
+    },
+    "mano": {
+      "step1_gpu_vs_cpu_rel_l2": 0.001652,
+      "step10_gpu_manifold_err": 0.000584,
+      "all_finite": true
+    }
+  }
+}

@@ -378,6 +378,7 @@ class DiTBlockWorkspace:
     ffn_up: Any
     ffn_act: Any
     ffn_down: Any
+    attn_lse: Any = None
 
     @classmethod
     def allocate(cls, config: DiTBlockConfig, batch_size: int, seq_len: int) -> DiTBlockWorkspace:
@@ -410,6 +411,7 @@ class DiTBlockWorkspace:
             ffn_up=_bf16((M, F)),
             ffn_act=_bf16((M, F)),
             ffn_down=_bf16((M, D)),
+            attn_lse=sleek.empty((B, H, N), dtype=sleek.float32, device="cuda"),
         )
 
 
@@ -721,6 +723,7 @@ class DiTBlock:
             block_mask=block_mask,
             causal=None if block_mask is not None else False,
             out=ws.attn_bhnd,
+            lse=ws.attn_lse,
             target=eff_target,
             stream=eff_stream,
         )

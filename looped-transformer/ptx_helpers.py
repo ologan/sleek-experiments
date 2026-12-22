@@ -1795,15 +1795,16 @@ def mor_update_flags_ptx(target: str) -> str:
     mov.u32 %r_tid, %tid.x;
     ld.param.u64 %rd_pf, [p_prev_flags];
     ld.param.u64 %rd_nf, [p_next_flags];
-    mul.wide.u32 %rd_off, %r_row, 4;
+    cvt.u64.u32 %rd_off, %r_row;
     add.u64 %rd_p, %rd_pf, %rd_off;
-    ld.global.u32 %r_prev, [%rd_p];
+    ld.global.u8 %r_prev, [%rd_p];
     setp.ne.u32 %p_alive, %r_prev, 0;
     @%p_alive bra ALIVE;
 
     setp.eq.u32 %p_t0, %r_tid, 0;
+    mov.u32 %r_out, 0;
     add.u64 %rd_p, %rd_nf, %rd_off;
-    @%p_t0 st.global.u32 [%rd_p], 0;
+    @%p_t0 st.global.u8 [%rd_p], %r_out;
     ret;
 
 ALIVE:
@@ -1853,7 +1854,7 @@ L_DOT_DONE:
     setp.ge.f32 %p_keep, %f_prob, %f_thr;
     selp.u32 %r_out, 1, 0, %p_keep;
     add.u64 %rd_p, %rd_nf, %rd_off;
-    st.global.u32 [%rd_p], %r_out;
+    st.global.u8 [%rd_p], %r_out;
 DONE:
     ret;
 }}
@@ -1888,11 +1889,11 @@ def mor_update_flags(
     target: str | None = None,
     stream: Any = None,
 ) -> Any:
-    """Update monotone per-token MoR survival flags on GPU with zero host sync."""
+    """Update monotone per-token MoR survival flags (``uint8``) on GPU with zero host sync."""
     _check_cuda("h", h, ("bfloat16",), "mor_update_flags")
     _check_cuda("w_router", w_router, ("float32",), "mor_update_flags")
-    _check_cuda("prev_flags", prev_flags, ("int32",), "mor_update_flags")
-    _check_cuda("next_flags", next_flags, ("int32",), "mor_update_flags")
+    _check_cuda("prev_flags", prev_flags, ("uint8",), "mor_update_flags")
+    _check_cuda("next_flags", next_flags, ("uint8",), "mor_update_flags")
     B, D = int(h.shape[0]), int(h.shape[1])
     eff_target = str(resolve_target(target))
     eff_stream = resolve_stream(ref=h, stream=stream)

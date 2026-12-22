@@ -253,13 +253,15 @@ class LoopedWhileRunner:
         if n <= 0:
             return 0
         eff_s = resolve_stream(stream=stream)
+        if self._core_runner is not None:
+            with cuda.stream(eff_s):
+                self.continue_flag.fill_(1 if init_continue else 0)
+            return int(self._core_runner.run(n, stream=eff_s))
         self.launch(n, init_continue=init_continue, stream=eff_s)
         if eff_s is not None:
             eff_s.synchronize()
         else:
             cuda.synchronize()
-        if self._core_runner is not None:
-            return int(self._core_runner.iters_executed())
         return int(self._state.cpu().numpy()[1])
 
     def final_buffer_index(self, iters_executed: int) -> int:

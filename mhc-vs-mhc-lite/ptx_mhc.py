@@ -27,7 +27,6 @@ Every kernel is statically verified on CPU for:
 """
 from __future__ import annotations
 
-import ctypes
 import math
 from collections.abc import Callable
 from typing import Any
@@ -1976,7 +1975,7 @@ def mhc_sinkhorn_proj_fwd(
     nk.launch(
         (grid_x, 1, 1),
         (128, 1, 1),
-        (ctypes.c_uint64(h_res_logits.data_ptr()), ctypes.c_uint64(out.data_ptr()), ctypes.c_uint32(m)),
+        [h_res_logits, out, ("u32", m)],
         stream=resolve_stream(stream),
     )
     return out
@@ -2012,12 +2011,12 @@ def mhc_lite_bvn_proj_fwd(
     nk.launch(
         (grid_x, 1, 1),
         (128, 1, 1),
-        (
-            ctypes.c_uint64(a_logits.data_ptr()),
-            ctypes.c_uint64(out.data_ptr()),
-            ctypes.c_uint64(al_ptr),
-            ctypes.c_uint32(m),
-        ),
+        [
+            a_logits,
+            out,
+            out_alpha if out_alpha is not None else ("u64", al_ptr),
+            ("u32", m),
+        ],
         stream=resolve_stream(stream),
     )
     return out
@@ -2064,13 +2063,13 @@ def mhc_pre_fwd(
     nk.launch(
         (m, tiles_d, 1),
         (256, 1, 1),
-        (
-            ctypes.c_uint64(x.data_ptr()),
-            ctypes.c_uint64(h_pre_logits.data_ptr()),
-            ctypes.c_uint64(out.data_ptr()),
-            ctypes.c_uint64(hpre_ptr),
-            ctypes.c_uint32(d),
-        ),
+        [
+            x,
+            h_pre_logits,
+            out,
+            out_h_pre if out_h_pre is not None else ("u64", hpre_ptr),
+            ("u32", d),
+        ],
         stream=resolve_stream(stream),
     )
     return out
@@ -2116,15 +2115,15 @@ def mhc_pre_bwd(
     nk.launch(
         (m, 1, 1),
         (256, 1, 1),
-        (
-            ctypes.c_uint64(dx_in.data_ptr()),
-            ctypes.c_uint64(x.data_ptr()),
-            ctypes.c_uint64(h_pre_logits.data_ptr()),
-            ctypes.c_uint64(dx.data_ptr()),
-            ctypes.c_uint64(dh_pre_logits.data_ptr()),
-            ctypes.c_uint32(d),
-            ctypes.c_uint32(1 if accumulate_dx else 0),
-        ),
+        [
+            dx_in,
+            x,
+            h_pre_logits,
+            dx,
+            dh_pre_logits,
+            ("u32", d),
+            ("u32", 1 if accumulate_dx else 0),
+        ],
         stream=resolve_stream(stream),
     )
     return dx, dh_pre_logits
@@ -2178,15 +2177,15 @@ def mhc_post_res_fwd(
     nk.launch(
         (m, tiles_d, 1),
         (256, 1, 1),
-        (
-            ctypes.c_uint64(x.data_ptr()),
-            ctypes.c_uint64(y.data_ptr()),
-            ctypes.c_uint64(h_res_logits.data_ptr()),
-            ctypes.c_uint64(h_post_logits.data_ptr()),
-            ctypes.c_uint64(out.data_ptr()),
-            ctypes.c_uint64(hres_ptr),
-            ctypes.c_uint32(d),
-        ),
+        [
+            x,
+            y,
+            h_res_logits,
+            h_post_logits,
+            out,
+            out_h_res if out_h_res is not None else ("u64", hres_ptr),
+            ("u32", d),
+        ],
         stream=resolve_stream(stream),
     )
     return out
@@ -2237,18 +2236,18 @@ def mhc_post_res_bwd(
     nk.launch(
         (m, 1, 1),
         (256, 1, 1),
-        (
-            ctypes.c_uint64(dx_out.data_ptr()),
-            ctypes.c_uint64(x.data_ptr()),
-            ctypes.c_uint64(y.data_ptr()),
-            ctypes.c_uint64(h_res_logits.data_ptr()),
-            ctypes.c_uint64(h_post_logits.data_ptr()),
-            ctypes.c_uint64(dx.data_ptr()),
-            ctypes.c_uint64(dy.data_ptr()),
-            ctypes.c_uint64(dh_res_logits.data_ptr()),
-            ctypes.c_uint64(dh_post_logits.data_ptr()),
-            ctypes.c_uint32(d),
-        ),
+        [
+            dx_out,
+            x,
+            y,
+            h_res_logits,
+            h_post_logits,
+            dx,
+            dy,
+            dh_res_logits,
+            dh_post_logits,
+            ("u32", d),
+        ],
         stream=resolve_stream(stream),
     )
     return dx, dy, dh_res_logits, dh_post_logits
@@ -2301,15 +2300,15 @@ def mhc_lite_post_res_fwd(
     nk.launch(
         (m, tiles_d, 1),
         (256, 1, 1),
-        (
-            ctypes.c_uint64(x.data_ptr()),
-            ctypes.c_uint64(y.data_ptr()),
-            ctypes.c_uint64(a_logits.data_ptr()),
-            ctypes.c_uint64(h_post_logits.data_ptr()),
-            ctypes.c_uint64(out.data_ptr()),
-            ctypes.c_uint64(hres_ptr),
-            ctypes.c_uint32(d),
-        ),
+        [
+            x,
+            y,
+            a_logits,
+            h_post_logits,
+            out,
+            out_h_res if out_h_res is not None else ("u64", hres_ptr),
+            ("u32", d),
+        ],
         stream=resolve_stream(stream),
     )
     return out
@@ -2359,18 +2358,18 @@ def mhc_lite_post_res_bwd(
     nk.launch(
         (m, 1, 1),
         (256, 1, 1),
-        (
-            ctypes.c_uint64(dx_out.data_ptr()),
-            ctypes.c_uint64(x.data_ptr()),
-            ctypes.c_uint64(y.data_ptr()),
-            ctypes.c_uint64(a_logits.data_ptr()),
-            ctypes.c_uint64(h_post_logits.data_ptr()),
-            ctypes.c_uint64(dx.data_ptr()),
-            ctypes.c_uint64(dy.data_ptr()),
-            ctypes.c_uint64(da_logits.data_ptr()),
-            ctypes.c_uint64(dh_post_logits.data_ptr()),
-            ctypes.c_uint32(d),
-        ),
+        [
+            dx_out,
+            x,
+            y,
+            a_logits,
+            h_post_logits,
+            dx,
+            dy,
+            da_logits,
+            dh_post_logits,
+            ("u32", d),
+        ],
         stream=resolve_stream(stream),
     )
     return dx, dy, da_logits, dh_post_logits

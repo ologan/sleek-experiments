@@ -634,7 +634,7 @@ def generate_rl_count_valid_ptx(*, target: str) -> tuple[str, str]:
 def generate_rl_policy_grad_ptx(*, target: str) -> tuple[str, str]:
     """Emit pure-PTX 8.8 zero-spill token-parallel RL policy-gradient kernel.
 
-    Supports all 4 algorithms (``alg_id``: ``0=GRPO, 1=DAPO, 2=CISPO, 3=GSPO``),
+    Supports all 4 algorithms (``alg_id``: ``0=GRPO, 1=DAPO, 2=GSPO, 3=CISPO``),
     both normalization modes (``norm_id``: ``0=token_mean, 1=seq_mean``),
     Schulman ``k3`` ref KL, TIS truncation, and entropy bonus — writing per-token
     ``d_logp``, ``d_entropy``, and weighted loss/metric contributions.
@@ -743,7 +743,7 @@ def generate_rl_policy_grad_ptx(*, target: str) -> tuple[str, str]:
         "    ld.param.f32 %r_hi, [p_r_hi];",
         "    ld.param.f32 %tis_cap, [p_tis_cap];",
         f"    setp.gt.f32 %p_tis, %tis_cap, {_ZERO_HEX};",
-        "    setp.eq.u32 %p_gspo, %r_alg, 3;",
+        "    setp.eq.u32 %p_gspo, %r_alg, 2;",
         "    @%p_gspo bra USE_GSPO;",
         "    sub.f32 %delta, %lp, %olp;",
         "    sub.f32 %tis_d, %olp, %rollp;",
@@ -774,7 +774,7 @@ def generate_rl_policy_grad_ptx(*, target: str) -> tuple[str, str]:
         "",
         "    max.f32 %r_clip, %ratio, %r_lo;",
         "    min.f32 %r_clip, %r_clip, %r_hi;",
-        "    setp.eq.u32 %p_cispo, %r_alg, 2;",
+        "    setp.eq.u32 %p_cispo, %r_alg, 3;",
         "    @%p_cispo bra ALG_CISPO;",
         "",
         "    // GRPO / DAPO / GSPO clipped surrogate",
