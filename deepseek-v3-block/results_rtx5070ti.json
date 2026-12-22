@@ -1,0 +1,492 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "sm": "sm_120",
+  "vram_gib": 15.53,
+  "driver": "13.5",
+  "sleek_version": "0.1.4",
+  "torch_imported": false,
+  "elapsed_s": 13.03,
+  "helper_preflight": {
+    "sm_120a": [
+      {
+        "name": "rms_norm_bf16",
+        "target": "sm_120a",
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 32,
+        "cubin_bytes": 10984,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "swiglu_bf16",
+        "target": "sm_120a",
+        "regs": 17,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 8508,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "residual_add_bf16",
+        "target": "sm_120a",
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 5674,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "moe_topk_route_and_csr",
+        "target": "sm_120a",
+        "regs": 32,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 12288,
+        "cubin_bytes": 15724,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "gather_rows_bf16",
+        "target": "sm_120a",
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6300,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "moe_scatter_combine_bf16",
+        "target": "sm_120a",
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6526,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "mla_append_kv_dl128_dr32_bs16",
+        "target": "sm_120a",
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6770,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "mla_append_kv_dl512_dr64_bs16",
+        "target": "sm_120a",
+        "regs": 24,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6834,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      }
+    ],
+    "sm_100f": [
+      {
+        "name": "rms_norm_bf16",
+        "target": "sm_100f",
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 32,
+        "cubin_bytes": 10920,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "swiglu_bf16",
+        "target": "sm_100f",
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 8464,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "residual_add_bf16",
+        "target": "sm_100f",
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 5674,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "moe_topk_route_and_csr",
+        "target": "sm_100f",
+        "regs": 32,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 12288,
+        "cubin_bytes": 15612,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "gather_rows_bf16",
+        "target": "sm_100f",
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6288,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "moe_scatter_combine_bf16",
+        "target": "sm_100f",
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6510,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "mla_append_kv_dl128_dr32_bs16",
+        "target": "sm_100f",
+        "regs": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6750,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "mla_append_kv_dl512_dr64_bs16",
+        "target": "sm_100f",
+        "regs": 24,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6942,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      }
+    ],
+    "sm_103f": [
+      {
+        "name": "rms_norm_bf16",
+        "target": "sm_103f",
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 32,
+        "cubin_bytes": 10920,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "swiglu_bf16",
+        "target": "sm_103f",
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 8464,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "residual_add_bf16",
+        "target": "sm_103f",
+        "regs": 14,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 5674,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "moe_topk_route_and_csr",
+        "target": "sm_103f",
+        "regs": 32,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 12288,
+        "cubin_bytes": 15612,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "gather_rows_bf16",
+        "target": "sm_103f",
+        "regs": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6288,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "moe_scatter_combine_bf16",
+        "target": "sm_103f",
+        "regs": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6510,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "mla_append_kv_dl128_dr32_bs16",
+        "target": "sm_103f",
+        "regs": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6750,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      },
+      {
+        "name": "mla_append_kv_dl512_dr64_bs16",
+        "target": "sm_103f",
+        "regs": 24,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cubin_bytes": 6942,
+        "fence_lint_verdict": "vacuous",
+        "fence_lint_diagnostics": 0
+      }
+    ]
+  },
+  "verification": {
+    "mini_b4_l64": {
+      "rel_l2_vs_f64": 0.018371,
+      "max_abs_err": 0.06416,
+      "deterministic_0bit": true,
+      "cudagraph_0bit_parity": true,
+      "cudagraph_nodes": 27,
+      "cudagraph_replay_alloc_bytes": 0,
+      "sha256": "97cb51c4efe5938d4a9beb007171df7f126aa08024c5f1657435a7dadb46921f"
+    },
+    "mini_b16_l64": {
+      "rel_l2_vs_f64": 0.017974,
+      "max_abs_err": 0.05957,
+      "deterministic_0bit": true,
+      "cudagraph_0bit_parity": true,
+      "cudagraph_nodes": 27,
+      "cudagraph_replay_alloc_bytes": 0,
+      "sha256": "6ce243f6cd17d0e41481ec7066f1046f82c84933c00377a2bb34de749c02610f"
+    },
+    "fp8_fa4_prefill_causal_isolation": {
+      "pass": true,
+      "kv_block": 64,
+      "sha256": "b08021bf977022c40960fcd677e2aedcbe2317a5da5e45c9b2f16cf5ea32f458"
+    }
+  },
+  "benchmark": {
+    "preset": "v3_layer",
+    "config": {
+      "hidden_size": 2048,
+      "num_heads": 32,
+      "kv_lora_rank": 512,
+      "qk_rope_head_dim": 64,
+      "num_experts": 16,
+      "top_k": 4,
+      "moe_intermediate_size": 1024,
+      "shared_intermediate_size": 1024,
+      "block_size": 16
+    },
+    "weight_vram_mib": 171.42,
+    "kv_compression_b32_l2048": {
+      "batch_size": 32,
+      "seq_len": 2048,
+      "num_heads": 32,
+      "mha_head_dim": 192,
+      "mla_elems_per_token": 576,
+      "mha_elems_per_token": 12288,
+      "mla_bytes_per_token": 1152,
+      "mha_bytes_per_token": 24576,
+      "mla_kv_bytes": 75497472,
+      "mha_kv_bytes": 1610612736,
+      "mha_d128_kv_bytes": 1073741824,
+      "mla_kv_mib": 72.0,
+      "mha_kv_mib": 1536.0,
+      "compression_ratio": 21.3333,
+      "compression_ratio_vs_mha_d128": 14.2222,
+      "bytes_saved": 1535115264,
+      "full_deepseek_v3_h128_ratio_vs_dqk192": 85.3333,
+      "full_deepseek_v3_h128_ratio_vs_d128": 56.8889
+    },
+    "flush_l2_mb": 64,
+    "ab_stages": null,
+    "decode_sweep": [
+      {
+        "batch_size": 1,
+        "seq_len": 512,
+        "graph_nodes": 27,
+        "eager_wall_us": 1102.63,
+        "cudagraph_wall_us": 663.45,
+        "cudagraph_speedup_vs_eager": 1.66,
+        "cudagraph_tokens_per_s": 1507.3,
+        "full_block_gpu_l2flushed_us": 663.55,
+        "components_gpu_l2flushed_us": {
+          "mla_paged_decode": 40.96,
+          "moe_fp8_ffn": 366.59,
+          "shared_expert_fp8": 47.1
+        },
+        "mla_cache_mib": 0.58,
+        "mha_kv_equiv_mib": 12.0,
+        "kv_compression_ratio": 21.3333
+      },
+      {
+        "batch_size": 1,
+        "seq_len": 2048,
+        "graph_nodes": 27,
+        "eager_wall_us": 1095.74,
+        "cudagraph_wall_us": 765.96,
+        "cudagraph_speedup_vs_eager": 1.43,
+        "cudagraph_tokens_per_s": 1305.6,
+        "full_block_gpu_l2flushed_us": 768.0,
+        "components_gpu_l2flushed_us": {
+          "mla_paged_decode": 145.41,
+          "moe_fp8_ffn": 368.64,
+          "shared_expert_fp8": 47.1
+        },
+        "mla_cache_mib": 2.27,
+        "mha_kv_equiv_mib": 48.0,
+        "kv_compression_ratio": 21.3333
+      },
+      {
+        "batch_size": 8,
+        "seq_len": 512,
+        "graph_nodes": 27,
+        "eager_wall_us": 1090.77,
+        "cudagraph_wall_us": 765.01,
+        "cudagraph_speedup_vs_eager": 1.43,
+        "cudagraph_tokens_per_s": 10457.4,
+        "full_block_gpu_l2flushed_us": 763.9,
+        "components_gpu_l2flushed_us": {
+          "mla_paged_decode": 59.39,
+          "moe_fp8_ffn": 454.66,
+          "shared_expert_fp8": 47.1
+        },
+        "mla_cache_mib": 4.64,
+        "mha_kv_equiv_mib": 96.0,
+        "kv_compression_ratio": 21.3333
+      },
+      {
+        "batch_size": 8,
+        "seq_len": 2048,
+        "graph_nodes": 27,
+        "eager_wall_us": 1154.56,
+        "cudagraph_wall_us": 908.56,
+        "cudagraph_speedup_vs_eager": 1.27,
+        "cudagraph_tokens_per_s": 8805.1,
+        "full_block_gpu_l2flushed_us": 909.31,
+        "components_gpu_l2flushed_us": {
+          "mla_paged_decode": 200.7,
+          "moe_fp8_ffn": 454.66,
+          "shared_expert_fp8": 47.1
+        },
+        "mla_cache_mib": 18.14,
+        "mha_kv_equiv_mib": 384.0,
+        "kv_compression_ratio": 21.3333
+      },
+      {
+        "batch_size": 32,
+        "seq_len": 512,
+        "graph_nodes": 27,
+        "eager_wall_us": 1609.11,
+        "cudagraph_wall_us": 1355.86,
+        "cudagraph_speedup_vs_eager": 1.19,
+        "cudagraph_tokens_per_s": 23601.3,
+        "full_block_gpu_l2flushed_us": 1363.97,
+        "components_gpu_l2flushed_us": {
+          "mla_paged_decode": 186.37,
+          "moe_fp8_ffn": 942.08,
+          "shared_expert_fp8": 47.1
+        },
+        "mla_cache_mib": 18.56,
+        "mha_kv_equiv_mib": 384.0,
+        "kv_compression_ratio": 21.3333
+      },
+      {
+        "batch_size": 32,
+        "seq_len": 2048,
+        "graph_nodes": 27,
+        "eager_wall_us": 2162.49,
+        "cudagraph_wall_us": 1914.9,
+        "cudagraph_speedup_vs_eager": 1.13,
+        "cudagraph_tokens_per_s": 16711.1,
+        "full_block_gpu_l2flushed_us": 1902.59,
+        "components_gpu_l2flushed_us": {
+          "mla_paged_decode": 731.14,
+          "moe_fp8_ffn": 944.13,
+          "shared_expert_fp8": 47.1
+        },
+        "mla_cache_mib": 72.56,
+        "mha_kv_equiv_mib": 1536.0,
+        "kv_compression_ratio": 21.3333
+      }
+    ],
+    "fp8_fa4_prefill": {
+      "shape": [
+        4,
+        32,
+        4096,
+        128
+      ],
+      "precision": "fp8_e4m3",
+      "v_scale_granularity": "per_block",
+      "bf16_diagonal_band": true,
+      "causal": true,
+      "median_us": 7289.86,
+      "min_us": 7272.45,
+      "causal_tflops": 75.41
+    }
+  }
+}
