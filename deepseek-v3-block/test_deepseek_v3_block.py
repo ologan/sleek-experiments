@@ -119,9 +119,10 @@ def test_helper_ptx_kernels_zero_spill_and_fence_lint(target: str) -> None:
 def test_core_sleek_tcgen05_async_kernels_fence_lint_pass() -> None:
     """Core Sleek sm_100f/sm_103f async kernels (blockwise FP8 + FA4 FP8 kv_stages=2) return fence_lint='pass'."""
     import sleek_ptx
-    from sleek._attn_fp8 import fp8_attn_tcgen05_ptx
     from sleek.blockwise_fp8 import fp8_blockwise_tcgen05_ptx
     from sleek.ptx import compile_ptx_to_cubin
+
+    from sleek import fp8_attn_tcgen05_ptx
 
     for tgt in ("sm_100f", "sm_103f"):
         ptx_moe = fp8_blockwise_tcgen05_ptx(tgt, out_dtype="bfloat16", grouped=True, stages=6, acc_stages=4)

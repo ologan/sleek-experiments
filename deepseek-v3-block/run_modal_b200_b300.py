@@ -75,7 +75,6 @@ def build_bundle(bundle_dir: Path, *, target: str = "sm_100f") -> dict[str, Any]
     import sleek.ptx as _ptx_rt
     import sleek_ptx as _sleek_ptx_mod
     from deepseek_v3_block import compile_helper_kernels
-    from sleek._attn_fp8 import fp8_attn_sm12x_ptx, fp8_attn_tcgen05_ptx
     from sleek.blockwise_fp8 import (
         fp8_blockwise_gemm_ptx,
         fp8_blockwise_tcgen05_ptx,
@@ -84,6 +83,8 @@ def build_bundle(bundle_dir: Path, *, target: str = "sm_100f") -> dict[str, Any]
     )
     from sleek.mla import mla_paged_decode_ptx, mla_write_latent_ptx
     from sleek.ptx import compile_ptx_to_cubin
+
+    from sleek import fp8_attn_sm12x_ptx, fp8_attn_tcgen05_ptx
 
     compiled_log: list[dict[str, Any]] = []
 
