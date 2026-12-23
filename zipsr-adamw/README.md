@@ -251,6 +251,201 @@ a single traced Transformer block + 32K LM head: `483.01 -> 42.77 MiB` optimizer
 
 ---
 
+### 7. Head-to-Head vs. Official `zipsr-adamw==0.2.7` & `v2`/`v3`/`v4` Blackwell PTX Progression (RTX 5070 Ti & Modal B200)
+
+In response to a request from the `zipsr-adamw` authors, [`bench_vs_official_027.py`](bench_vs_official_027.py)
+and [`run_modal_vs_official_027.py`](run_modal_vs_official_027.py) run an exact same-GPU, same-harness
+head-to-head comparison against the unmodified PyPI wheel `zipsr-adamw==0.2.7` (`pip install zipsr-adamw==0.2.7`,
+zero build, Triton `3.7.1`, PyTorch `2.13.0+cu130`, CUDA `13.5`, Sleek `0.2.0`) on both **RTX 5070 Ti**
+(`sm_120a`, `64 MiB` L2 flush) and **Modal NVIDIA B200** (`sm_100`, `128 MiB` L2 flush; `$0.0586` final
+full-suite run), saved in
+[`results_vs_official_027_rtx5070ti.json`](results_vs_official_027_rtx5070ti.json) and
+[`results_vs_official_027_modal_b200.json`](results_vs_official_027_modal_b200.json).
+
+Guided by `nsys`, `ncu`, and `cuobjdump --dump-sass` (on our own cubins only), we progressed Sleek's
+clean-room PTX kernel through three milestones (`kernel_version="v1"`, `"v2"`, `"v3"`, and new default `"v4"`
+all preserved in [`zipsr_adamw.py`](zipsr_adamw.py)):
+- **`v2` (`generate_zipsr_v2_ptx`):** Coalesced 64-bit `ld/st.global.v2.u32` (8-byte alignment + full-block
+  guard with scalar tail fallback), interleaved 4-way warp-register `shfl.sync.idx.b32` 16-entry LUTs
+  (`selp.f32`: `462 → 10`), zero `div.rn`/`sqrt.rn`, and paired BF16-SR (`40r` `sm_120a`/`sm_100f`, `48r`
+  `sm_100a`, `0 B` spills). Cut B200 `67.11M` from `817.2 → 335.8 µs` (`0.92×` Torch FP32).
+- **`v3` (`generate_zipsr_v3_ptx` + `compile_zipsr_v3_mt_cubin`):** O(1) exact direct-indexed quantization in
+  CTA shared memory (`32` linear NF4 bins + `28` IEEE-754 log-bit `sqrt(v)` buckets, zero collisions, 1 exact
+  boundary check), `.ftz` on `sqrt.approx.ftz`/`rcp.approx.ftz` (removing `36` `ptxas` subnormal-guard
+  instructions), zero-`I2FP` `u_12` `LOP3+FFMA`, single `lowbias32` seed + `bra.uni` `K=4` multi-block loop
+  (`45r` `sm_120a`, `48r` `sm_100*`, `0 B` spills), plus capturable fused multi-tensor (`56r` `sm_100*`).
+  Broke the B200 ALU wall to `221.2 µs` single-tensor (`1.40×` Torch FP32) and `258.1 µs` multi-tensor.
+- **`v4` (`generate_zipsr_v4_ptx` + `compile_zipsr_v4_mt_cubin`, new default, `use_pdl=True`):**
+  1. **Blackwell native 2-wide FP32 SIMD (`PTX 8.8` `.f32x2`):** Packs the 2-wide BF16 AdamW update, momentum,
+     variance, preconditioner, and quantization scale path into `38` `fma.rn.f32x2`/`mul.rn.f32x2`/`add.rn.f32x2`
+     ops — compiling to native `FFMA2`/`FMUL2`/`FADD2` on `sm_100a`/`sm_100f` and auto-lowering cleanly on `sm_120a`.
+  2. **1-instruction hardware warp reduction (`redux.sync.max.u32`):** Exact on non-negative IEEE-754 floats,
+     replacing the 5-step `shfl.sync.bfly` butterfly with `CREDUX.MAX` on `sm_100*` (`REDUX` on `sm_120a`) —
+     portable across all Blackwell targets (`sm_120a`, `sm_100a`, `sm_100f`).
+  3. **Blackwell Programmatic Dependent Launch (PDL) + `sleek_ptx` `fence_lint`:** Emits `griddepcontrol.wait`
+     (`ACQBULK`) cleanly *before* the 6 dynamic scalar loads (`lr`, `inv_bc1`, `inv_bc2`, `inv_bc2_next`,
+     `clip_scale`, `step_u32` written by `tick_u32` — verified `0` `LDG`s above `ACQBULK` via `cuobjdump`) and a
+     single active-path `griddepcontrol.launch_dependents` (`PREEXIT`, `R2UR = 0`) right before `ret;`, wired
+     through `NativeKernel.launch(..., pdl=True)` and `CUDAGraph.upgrade_pdl_edges()`.
+  4. **PCG-LCG PRNG + strict `>` zero-guard `v` SR + unified descriptor dispatch (`N >= 1`):** Cuts `sm_120a`
+     warp instructions to **`170.2M`** (`40r`, `91.3%` occupancy, `ALU 15.6%`) and unifies single-tensor and
+     multi-tensor dispatch on the `55r` `v4_mt` kernel (eliminating a `48r` 10-CTA/SM B200 lockstep contention
+     effect uncovered by B200 micro-ablation). Reaches **`200.7–202.7 µs`** on B200 (`min 198.6 µs`, **`2.72 TB/s`**,
+     **`334.4 B params/s`**) — **outrunning even `torch_fused_adamw_bf16_rtn` (`208.9 µs`) on both const and
+     Gaussian rand** while retaining full 4-bit ZipSR + BF16-SR (`1.0625 B/p`), and **`217.1–219.1 µs`** on
+     `64 × 1024×1024` multi-tensor (`2.00–2.02×` faster than Sleek FP32, **`6.22×`** faster than `0.2.7`
+     capturable graph)!
+
+#### 7a. Sub-ULP BF16-SR & 4-Bit State Sanity Gate (`(128, 128)`, `50` steps @ `lr=1e-3`, expected `0.9500`)
+
+Both GPUs produced bit-identical verification results: `sleek_bf16_rtn` and `torch_fused_bf16_rtn` froze at
+`1.00000`; `sleek_zipsr_baseline` (`v1`) and `sleek_zipsr_nodiv_exp` landed at `0.95021`; `sleek_zipsr_v2`
+landed at `0.95013`; `sleek_zipsr_v3` landed at `0.95027`; **`sleek_zipsr_v4` landed at `0.95019`**;
+`official_zipsr_027` landed at **`0.95001`** (`bf16_sr_noeco`, `1.0627 B/p` state) and **`0.94922`**
+(`bf16_int8_kahan`, `2.0627 B/p` state).
+
+#### 7b. Single-Tensor `67.11M` (`8192 × 8192`, L2-Flushed CUDA Graph, `const` / `rand` Init)
+
+| Optimizer Variant | State (`B/p`) | RTX 5070 Ti (`µs`, const / rand) | 5070 Ti vs. FP32 | NVIDIA B200 (`µs`, const / rand) | B200 vs. Sleek FP32 | B200 vs. Torch FP32 | B200 Eff. BW (`GB/s`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `sleek_adamw_fp32_master` (`sm_100f` AOT) | `12.000` | `2,487.3 / 2,490.4` | `1.00×` | `280.6 / 280.6` | `1.000×` | `1.102×` | `6,696 / 6,696` |
+| `torch_fused_adamw_fp32` (`fused, capturable`) | `8.000`\* | `2,483.2 / 2,485.3` | `1.00×` | `309.3 / 309.3` | `0.907×` | `1.000×` | `6,076 / 6,076` |
+| `torch_fused_adamw_bf16_rtn` (no SR, stalls) | `4.000` | `1,257.5 / 1,257.5` | `1.98×` | `208.9 / 208.9` | `1.343×` | `1.480–1.481×` | `4,498 / 4,498` |
+| `sleek_adamw_sr` (`hw` B200 / `sw` 5070 Ti) | `8.000` | `1,927.2 / 1,923.1` | `1.29–1.30×` | `419.8 / 419.8` | `0.668×` | `0.737×` | `3,517 / 3,517` |
+| `sleek_zipsr_baseline` (`v1`, `10 div.rn`) | `1.0625` | `1,140.7 / 1,089.6` | `2.18–2.29×` | `817.2 / 776.2` | `0.343–0.362×` | `0.378–0.398×` | `667 / 703` |
+| `sleek_ze_eden_baseline` (`v1`) | `1.0625` | `1,052.7 / 1,071.1` | `2.33–2.36×` | `753.7 / 753.7` | `0.372×` | `0.410×` | `723 / 723` |
+| `sleek_zipsr_nodiv_exp` (`0 div.rn`, scalar `selp`) | `1.0625` | `729.1 / 735.3` | `3.39–3.41×` | `614.4 / 614.4` | `0.457×` | `0.503×` | `888 / 888` |
+| `official_zipsr_027_sr_adamw` (`cautious=False`) | `1.0625` | `778.2 / 780.3` | `3.19–3.20×` | `489.5 / 491.5` | `0.571–0.573×` | `0.629–0.632×` | `1,114 / 1,109` |
+| `official_zipsr_027_sr_default` (`cautious=True`) | `1.0625` | `751.6 / 757.8` | `3.29–3.31×` | `497.7 / 497.7` | `0.564×` | `0.621×` | `1,096 / 1,096` |
+| `official_zipsr_027_kahan` (`bf16_int8_kahan`) | `2.0625` | `903.2 / 903.2` | `2.75–2.76×` | `591.9 / 591.8` | `0.474×` | `0.523×` | `1,148 / 1,148` |
+| `sleek_zipsr_v2` (`sm_100a` / `sm_100f`) | `1.0625` | **`704.5 / 702.5`** | **`3.53–3.55×`** | `335.8 / 335.9` | `0.836×` | `0.921×` | `1,624 / 1,623` |
+| `sleek_zipsr_v3_sw` (`sm_100f`, portable SW SR) | `1.0625` | `716.8 / 716.8` | `3.47×` | `233.4 / 233.5` | `1.202×` | `1.325×` | `2,336 / 2,336` |
+| `sleek_zipsr_v3_hw` (`sm_100a`, HW `cvt.rs`) | `1.0625` | — | — | `221.2 / 221.2` | `1.268–1.269×` | `1.398×` | `2,465 / 2,465` |
+| **`sleek_zipsr_v4_sw` (`sm_100f`, `.f32x2`+`CREDUX`+PDL)** | **`1.0625`** | `718.9 / 718.9` | `3.46×` | **`206.8 / 211.0`** | **`1.330–1.357×`** | **`1.466–1.495×`** | **`2,636 / 2,584`** |
+| **`sleek_zipsr_v4_hw` (`sm_100a`, HW `cvt.rs`+PDL)** | **`1.0625`** | — | — | **`202.7 / 208.9`** | **`1.343–1.384×`** | **`1.480–1.526×`** | **`2,690 / 2,610`** |
+| **`sleek_torch_zipsr_v4` (PyTorch drop-in)** | **`1.0625`** | `718.9 / 718.9` | `3.46×` | **`200.7 / 206.9`** | **`1.357–1.398×`** | **`1.495–1.541×`** | **`2,717 / 2,636`** |
+
+*(At `16.78M` `4096 × 4096` on B200: **`sleek_torch_zipsr_v4` `61.44 µs`** (`2,219 GB/s`, `273.1 B/s`,
+beating `torch_fused_adamw_bf16_rtn` `61.47 µs`, **`1.400×` faster than `torch_fused_adamw_fp32` `86.02 µs`**,
+`1.267×` faster than `sleek_adamw_fp32_master` `77.86 µs`, and **`2.23×` faster than `official_027` `137.22 µs`**),
+and `sleek_zipsr_v4_hw`/`v4_sw` `63.49 µs` (`min 61.28 µs`). At `67.11M`, `sleek_torch_zipsr_v4` achieves
+`min 198.56 µs` — sub-200 µs, `334.4 B params/s`, `4.07×` faster than `v1` and `2.44×` faster than `0.2.7`!)*
+
+#### 7c. Multi-Tensor `64 × (1024, 1024)` (`67.11M` Params, CUDA Graph vs. Eager)
+
+| Optimizer Variant | 5070 Ti Graph (`µs`) | 5070 Ti Eager (`µs`, total / GPU kernel) | B200 Graph (`µs`) | B200 Eager (`µs`) |
+|---|---:|---:|---:|---:|
+| `sleek_adamw_fp32_master` | `2,461.7` | `2,488.8` | `438.5` | `509.5` |
+| `torch_fused_adamw_fp32` | `2,475.0` | `2,814.3` | `313.3` | `393.4` |
+| `sleek_zipsr_baseline` (`v1`) | `1,208.3` | `1,284.9` | `999.4` | `1,033.2` |
+| `sleek_zipsr_nodiv_exp` | `837.6` | `1,166.2` | `776.0` | `819.0` |
+| `sleek_zipsr_v2` | **`688.1`** | `1,172.1` | `503.8` | `549.3` |
+| `sleek_zipsr_v3` (fused MT, 1 launch) | `720.9` | **`768.8`** | `258.1` | `266.4` |
+| `sleek_torch_zipsr_v3` (fused MT, 1 launch) | `720.9` | `1,021.9` | `256.1` | `313.9` |
+| **`sleek_zipsr_v4` (unified MT+PDL, 1 launch)** | `718.9` | **`769.6`** | **`219.1`** | **`225.2`** |
+| **`sleek_torch_zipsr_v4` (unified MT+PDL, 1 launch)** | `720.9` | **`1,018.8`** | **`217.1`** | **`271.9`** |
+| `official_zipsr_027_sr_adamw` | `1,132.5` | `2,484.7` (`840.6` GPU kernel\*\*) | `1,349.6` | `894.6` |
+| `official_zipsr_027_sr_default` | `1,148.9` | `2,584.0` | `1,321.0` | `939.3` |
+
+#### 7d. Blackwell Programmatic Dependent Launch (PDL) Sequential Chain A/B (`64 × 1M` in `sleek.cuda.CUDAGraph`)
+
+To measure pure hardware PDL tail-to-prologue overlap in isolation (relevant whenever heterogeneous parameter
+groups or `tick_u32 → update` / `bwd → opt` boundaries chain sequential kernels inside a `CUDAGraph`),
+`bench_vs_official_027.py` captures `64` sequential `1M`-element `v4` launches with `pdl=False` vs. `pdl=True` +
+`CUDAGraph.upgrade_pdl_edges()`:
+
+| Mode (`64 × 1M` sequential chain) | Graph Nodes / PDL Edges | RTX 5070 Ti (`µs`, DRAM-sat.) | NVIDIA B200 (`µs`, `8 TB/s` HBM3e) | B200 Gain |
+|---|---:|---:|---:|---:|
+| `v4_chain_pdl_off` | `64` / `0` | `680.00` (min `677.95`) | `743.74` (min `729.09`) | `1.000×` |
+| **`v4_chain_pdl_on`** | **`64` / `63`** | `685.02` (min `679.68`) | **`671.36`** (min `659.42`) | **`+72.38 µs` (`1.108×`)** |
+
+`nsys` timeline inspection on RTX 5070 Ti confirmed `0/63` overlapping kernel pairs with `pdl=False`
+(`median gap = +0.192 µs`) vs. **`63/63` overlapping hardware launches** with `pdl=True` (`median gap = -1.696 µs`),
+translating into **`+72.38 µs` (`1.108×`)** end-to-end savings on B200's 148 SMs where tail-drain gaps matter.
+
+#### 7e. `nsys`, Black-Box `ncu`, and `cuobjdump` Verification Findings (RTX 5070 Ti & B200)
+
+Hardware counter profiling (`ncu 2026.4.1`, zero third-party source/SASS inspection), timeline tracing
+(`nsys 2026.5.2`), and `cuobjdump --dump-sass` on our own cubins guided every step and caught real pitfalls early:
+
+| Kernel (`67.11M`, `sm_120a`) | Regs (`120` / `100a`) | Occ % | Warp Insts | DRAM Tot (`B/p`) | L2 Tot (`B/p`) | DRAM Peak % | ALU / FMA % | B200 (`µs`) |
+|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `torch_fused_adamw_fp32` | `56` / — | `63.1%` | `113.1M` | `27.69` | `28.01` | `86.6%` | `0.9 / 2.7` | `309.3` |
+| `sleek_zipsr_baseline` (`v1`) | `40` / `40` | `95.6%` | `760.2M` | `7.84` | `14.73` | `54.8%` | `49.3 / 23.9` | `817.2` (`776.2` rand) |
+| `sleek_zipsr_nodiv_exp` | `61` / `60` | `62.8%` | `501.7M` | `7.87` | `14.66` | `82.4%` | `65.1 / 18.1` | `614.4` |
+| `official_027` (`cautious=False`) | `86` / — | `40.6%` | `401.9M` | `7.82` | `8.58` | `78.6%` | `39.6 / 22.2` | `489.5` |
+| `official_027` (`cautious=True`) | `80` / — | `48.5%` | `415.5M` | `7.84` | `8.60` | `80.4%` | `40.5 / 25.3` | `497.7` |
+| `sleek_zipsr_v2` | `40` / `48` | `91.2%` | `283.6M` | `7.74` | `8.61` | `87.3%` | `30.3 / 18.2` | `335.8` |
+| `sleek_zipsr_v3` | `45` / `48` | `74.9%` | `199.2M` | `7.78` | `8.78` | `88.4%` | `21.2 / 12.5` | `221.2` (`219.1` Torch) |
+| `sleek_zipsr_v3_mt` (`64×1024`) | `47` / `56` | `74.5%` | `213.0M` | `8.03` | `9.04` | `86.5%` | `21.7 / 12.6` | `258.1` |
+| **`sleek_zipsr_v4` (`1T` / unified `v4_mt`)** | **`40` (`48`) / `55`** | **`91.3%`** | **`170.2M`** | **`7.78`** | **`8.78`** | **`88.0%`** | **`15.6 / 12.5`** | **`202.7`** (**`200.7`** Torch / **`217.1`** MT) |
+
+1. **Exact DRAM traffic parity (`5.063 B/p` read, `7.74–7.87 B/p` total):** All 4-bit single-tensor variants
+   match the `8.125 B/p` analytical model (`official_kahan`: `9.80 B/p`; `torch_fp32`: `27.69 B/p`).
+2. **Warp instruction reduction broke past both FP32 AdamW and RTN BF16 AdamW on B200:** Cutting warp
+   instructions from `760.2M` (`v1`) → `401.9M` (`0.2.7`) → `283.6M` (`v2`) → `199.2M` (`v3`) → **`170.2M`**
+   (`v4`) drove B200 latency from `817.2 µs` → `489.5 µs` → `335.8 µs` → `221.2 µs` → **`200.7–202.7 µs`**
+   (**`2.69–2.72 TB/s` effective HBM**, **`331–334 B params/s`**) — **`1.53–1.54×` faster than `torch_fused_adamw_fp32`**,
+   **`1.38–1.40×` faster than `sleek_adamw_fp32_master`**, **`2.41–2.44×` faster than `zipsr-adamw==0.2.7`**, and
+   even faster than **`torch_fused_adamw_bf16_rtn` (`208.9 µs`)** while keeping `11.29×` smaller optimizer state.
+3. **Four real regressions caught early by `ncu`/`cuobjdump`/B200 ablation:**
+   - *Shared-memory `256×float2` pair-LUT (`LDS.64` dequant):* Cut 16 static SASS insts, **but `ncu` caught
+     it doubling shared-memory bank conflicts (`11.07M → 21.19M`) and jumping `stall_mio_throttle` `12×`
+     (`1.56% → 18.76%`)** — rejected in favor of zero-bank-conflict `SHFL.IDX`.
+   - *`ptxas` `sm_100a` `PREEXIT` uniform-register demotion:* Placing `griddepcontrol.launch_dependents` after a
+     convergent exit label caused `ptxas` to emit `62 R2UR` instructions and bloat registers `48r → 63r`. Moving
+     it to a single active-path site immediately before `ret;` restored `R2UR = 0` and `48r`/`55r`.
+   - *`ptxas` `LDG.E.CONSTANT` hoisting above `ACQBULK`:* `ld.global.nc` on dynamic scalar buffers (`lr`,
+     `step_u32`, etc.) allowed `ptxas` to hoist all 6 loads above `griddepcontrol.wait`. Switching dynamic
+     scalars to plain `ld.global` verified `0` `LDG`s before `ACQBULK` across all three targets.
+   - *B200 `48r` 10-CTA/SM lockstep contention vs. unified `55r` `v4_mt`:* On B200, the separate `48r` `v4` 1T
+     kernel ran at `278–286 µs` (`t=256` regressed to `381 µs`), while unified `55r` `v4_mt` (9 CTAs/SM) ran
+     the exact same 1-tensor workload in **`205.2 µs` (`-81 µs`)**! Unifying `v4` dispatch at `min_mt = 1`
+     locked in `200.7–202.7 µs` single-tensor AND `217.1–219.1 µs` multi-tensor with a single kernel.
+4. **Multi-tensor CUDA Graph vs. Eager note:** \*\*In `0.2.7` eager multi-tensor mode (`capturable=False`), `nsys`
+   confirms `0.2.7` launches **one single fused `zipsr_multitensor_shell_kernel`** (`840.6 µs` GPU kernel on
+   RTX 5070 Ti; `894.6 µs` total on B200), whereas `0.2.7`'s `capturable=True` fell back to `64` single-tensor
+   launches plus `128` ATen scalar ops (`1,349.6 µs` on B200). On `main@bca3453` (Section 7f below), the authors
+   fixed that capturable bypass — collapsing B200 `64×1024` CUDA Graph to **`558.1 µs` (`3.873×` faster than the
+   single-tensor capturable ref)**. Sleek `v4` uses one single capturable fused multi-tensor kernel in *both* modes
+   (`217.1–219.1 µs` graph / `225.2–271.9 µs` eager on B200 — **`1.43–1.75×` faster than `torch_fused_adamw_fp32`**
+   and **`2.55–2.57×` faster than `bca3453` `mt_fused`**).
+
+#### 7f. Live Modal B200 Sweep of `a2o-labs/zipsr-adamw` `main@bca3453` (`$0.0786`, `128 MiB` L2 Flush)
+
+At the authors' request, we also ran their standalone `benchmarks/bench_blackwell_mt_cudagraph.py --num-warps 1,2,4 --philox-rounds 5,7 --l2-flush --l2-flush-mb 128` directly on live Modal NVIDIA B200 (`sm_100`, `148` SMs; saved in [`results_official_main_bca3453_modal_b200.json`](results_official_main_bca3453_modal_b200.json)):
+
+| `main@bca3453` Config (B200, `128 MiB` L2 Flush) | `num_warps` | `philox_rounds` | Eager (`µs`) | CUDA Graph (`µs`) | Graph Est. BW (`TB/s`) |
+|---|---:|---:|---:|---:|---:|
+| `sr_nocaut` (`8192×8192`, `use_cautious=False`) | **`1`** | **`5`** | `1,086.5` | **`452.6`** | **`1.205`** |
+| `sr_nocaut` (`8192×8192`, `use_cautious=False`) | `1` | `7` | `1,115.6` | `479.2` | `1.138` |
+| `sr_nocaut` (`8192×8192`, `use_cautious=False`) | `2` / `4` | `5` | `1,186.9` / `1,437.5` | `544.8` / `809.0` | `1.001` / `0.674` |
+| `sr_default` (`8192×8192`, `use_cautious=True`) | **`1`** | **`5`** | `1,102.5` | **`469.0`** | **`1.163`** |
+| `sr_default` (`8192×8192`, `use_cautious=True`) | `1` / `2` / `4` | `7` | `1,129.7` / `1,228.8` / `1,577.3` | `497.6` / `598.0` / `918.6` | `1.096` / `0.912` / `0.594` |
+| `kahan` (`8192×8192`, `bf16_int8_kahan`) | **`1`** | **`5`** / `7` | `1,183.2` / `1,202.7` | **`563.2`** / `577.6` | **`1.206`** / `1.176` |
+| `mt_fused` (`64×1024×1024`, capturable MT fix) | `1` | `7` | `1,420.8` | **`558.1`** | **`0.977`** |
+| `single_capturable_ref` (`64×1024×1024`, `mt_max_numel=0`) | `1` | `7` | `40,237.7` | `2,161.2` (`640` launches) | `0.252` |
+
+Two takeaways on live B200 silicon:
+1. **`bca3453`'s capturable MT fix delivers a `3.873×` CUDA Graph speedup on B200** (`2,161.2 → 558.1 µs`).
+2. **Even though `ptxas` drops registers from `80r` (`nw=1`) to `56r` (`nw=4`), live B200 runs `1.79×` *slower* at `nw=4`** (`452.6 → 544.8 → 809.0 µs` on `sr_nocaut`), because splitting a 128-element block across 4 warps forces cross-warp synchronization and shrinks per-thread ILP. `nw=1` + `philox_rounds=5` (`452.6 µs`, `-26.6 µs` vs `pr=7`) is the clear B200 Triton sweet spot.
+
+#### 7g. `v4` PRNG Lag-128 Independence & `ZipSRKernelBackend` Plugin Conformance (`v0.2.8.0`)
+
+- **Lag-128 block autocorrelation check (`test_cpu_v4_prng_lag128_and_cross_draw_independence`):** Across `5` seeds × `4,194,304` elements (`32,768` blocks of 128) per seed, `v4`'s per-lane `lowbias32(rng_base ^ (idx0 * 0xC2B2AE3D))` + single-IMAD PCG-LCG PRNG shows zero block-strided correlation (`w_lag128` `z ∈ [-0.77, +0.34]`, `v_lag128` `z ∈ [-0.82, -0.24]`, binary `p=0.5` coin-flip `|z| ≤ 1.08`, block-mean lag-1 `|z| ≤ 2.37`, within-lane cross-draw `|z| ≤ 2.45`).
+- **Official `ZipSRKernelBackend` plugin adapter ([`sleek_plugin.py`](sleek_plugin.py)):** Implements `SleekZipSRBackend` (`name="sleek"`, `priority=100`, single-launch `v4` `scalar_abi="plugin_0d"` consuming 0-D `(lr_t, inv_bc1_t, inv_bc2_t, step_t)` with zero extra ATen ops and zero host syncs) plus `prepare_multi()` / `step_multi()` for `v0.2.8.0`. Verified **`7/7` PASS** on `zipsr_adamw.testing.backend_conformance.verify_backend_conformance` (`passed=True`, `protocol/supports/statistical_unbiasedness/variance_parity/zero_host_sync/ieee754_edges/non128_tail` all `True`, `signed_global_bias_z=0.0865`, `bias_z_score=2.1165`, `var_ratio=1.1347`, `mean_abs_diff=2.29e-4`) and **bit-exact** `step_multi` (inside `torch.cuda.CUDAGraph`) `== step_single` across mixed shapes including non-128 tails.
+
+```bash
+# Reproduce head-to-head locally (requires torch + triton + zipsr-adamw==0.2.7):
+python run_modal_vs_official_027.py --local-dry-run
+
+# Precompile sm_100a/sm_100f Sleek bundle on CPU ($0.00) & run live on Modal B200 (~$0.06):
+SLEEK_DSL_BLOCK=torch python run_modal_vs_official_027.py --build-only
+python run_modal_vs_official_027.py --gpu B200 --max-usd 0.40
+```
+
+---
+
 ## Acknowledgements
 
 Warm thanks to **Lngel Kyo / A2O Labs** ([`a2o-labs/zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw),

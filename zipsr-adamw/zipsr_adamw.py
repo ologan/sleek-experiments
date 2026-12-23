@@ -28,11 +28,11 @@ from __future__ import annotations
 
 import functools
 import math
+import struct
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
 import sleek
 import sleek.autograd as ag
 import sleek.quant as sq
@@ -491,6 +491,1916 @@ def generate_zipsr_ptx(
     return kname, "\n".join(lines)
 
 
+def _f32_const_init(vals: tuple[float, ...]) -> str:
+    return ", ".join(sq.f32_hex(float(v)) for v in vals)
+
+
+def _emit_hoisted_lowbias32(lines: list[str], out_reg: str, idx_reg: str, salt_hex: str) -> None:
+    """Emit exact ``lowbias32`` using loop-invariant ``%rng_base = seed ^ (step * C1) ^ (pid * C2)``."""
+    lines.extend(
+        [
+            f"    mul.lo.u32 %tmp_u0, {idx_reg}, 0xC2B2AE3D;",
+            f"    xor.b32 {out_reg}, %rng_base, %tmp_u0;",
+            f"    xor.b32 {out_reg}, {out_reg}, {salt_hex};",
+            f"    shr.u32 %tmp_u0, {out_reg}, 16;",
+            f"    xor.b32 {out_reg}, {out_reg}, %tmp_u0;",
+            f"    mul.lo.u32 {out_reg}, {out_reg}, 0x7FEB352D;",
+            f"    shr.u32 %tmp_u0, {out_reg}, 15;",
+            f"    xor.b32 {out_reg}, {out_reg}, %tmp_u0;",
+            f"    mul.lo.u32 {out_reg}, {out_reg}, 0x846CA68B;",
+            f"    shr.u32 %tmp_u0, {out_reg}, 16;",
+            f"    xor.b32 {out_reg}, {out_reg}, %tmp_u0;",
+        ]
+    )
+
+
+def _emit_bf16x2_sr_pack(
+    lines: list[str],
+    lo_f32: str,
+    hi_f32: str,
+    rand_u32: str,
+    out_b32: str,
+    *,
+    stochastic: bool,
+    use_hw_cvt_rs: bool,
+) -> None:
+    """Pack two FP32 values (``lo_f32`` -> ``[15:0]``, ``hi_f32`` -> ``[31:16]``) into ``.b32`` bf16x2."""
+    if not stochastic:
+        lines.extend(
+            [
+                f"    cvt.rn.bf16.f32 %sr_h0, {lo_f32};",
+                f"    cvt.rn.bf16.f32 %sr_h1, {hi_f32};",
+                f"    mov.b32 {out_b32}, {{%sr_h0, %sr_h1}};",
+            ]
+        )
+        return
+    if use_hw_cvt_rs:
+        lines.append(f"    mov.b32 %rs_r, {rand_u32};")
+        lines.append(f"    cvt.rs.bf16x2.f32 {out_b32}, {hi_f32}, {lo_f32}, %rs_r;")
+        return
+    lines.extend(
+        [
+            f"    mov.b32 %tmp_u0, {lo_f32};",
+            "    and.b32 %tmp_u1, %tmp_u0, 0x7F800000;",
+            "    setp.lt.u32 %p_fin, %tmp_u1, 0x7F800000;",
+            f"    and.b32 %tmp_u1, {rand_u32}, 0x0000FFFF;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    shr.u32 %tmp_u0, %tmp_u0, 16;",
+            "    cvt.u16.u32 %sr_h0, %tmp_u0;",
+            f"    cvt.rn.bf16.f32 %rn_h0, {lo_f32};",
+            "    selp.b16 %sr_h0, %sr_h0, %rn_h0, %p_fin;",
+            f"    mov.b32 %tmp_u0, {hi_f32};",
+            "    and.b32 %tmp_u1, %tmp_u0, 0x7F800000;",
+            "    setp.lt.u32 %p_fin, %tmp_u1, 0x7F800000;",
+            f"    shr.u32 %tmp_u1, {rand_u32}, 16;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    shr.u32 %tmp_u0, %tmp_u0, 16;",
+            "    cvt.u16.u32 %sr_h1, %tmp_u0;",
+            f"    cvt.rn.bf16.f32 %rn_h0, {hi_f32};",
+            "    selp.b16 %sr_h1, %sr_h1, %rn_h0, %p_fin;",
+            f"    mov.b32 {out_b32}, {{%sr_h0, %sr_h1}};",
+        ]
+    )
+
+
+def generate_zipsr_v2_ptx(
+    *,
+    target: str,
+    stochastic_rounding: bool = True,
+    use_hw_cvt_rs: bool | None = None,
+) -> tuple[str, str]:
+    """Generate vectorized clean-room PTX 8.8 (v2) for BF16/BF16 4-bit ZipSR-AdamW (0 B spills).
+
+    Eliminates every ``div.rn``/``sqrt.rn``, collapses 4x scalar ``u16`` L2 sector replay via
+    alignment-guarded 64-bit ``ld/st.global.v2.u32``, replaces 462 register ``selp`` codebook
+    trees with interleaved warp-register ``shfl.sync.idx.b32`` LUTs initialized once from
+    ``.const``, uses direct 4-step NF4 midpoint binary search, and pairs weight BF16-SR into
+    native ``cvt.rs.bf16x2.f32`` (``sm_100a``/``sm_103a``) or packed IEEE-safe SW bit-add SR.
+    """
+    hw_rs = sq.supports_hw_bf16_sr(target) if use_hw_cvt_rs is None else bool(use_hw_cvt_rs)
+    if hw_rs and not sq.supports_hw_bf16_sr(target):
+        hw_rs = False
+
+    nf4_cb = tuple(float(x) for x in sq.NF4_CODEBOOK)
+    nf4_mids = tuple(0.5 * (nf4_cb[i] + nf4_cb[i + 1]) for i in range(15)) + (2.0,)
+    v_cb = tuple(float(x) for x in ZIPSR_V_CODEBOOK)
+    sv_cb = tuple(math.sqrt(x) for x in v_cb)
+
+    kname = f"sleek_zipsr_v2_bfloat16_bfloat16_srw{int(stochastic_rounding)}_hw{int(hw_rs)}"
+    c_nf4_m7 = sq.f32_hex(nf4_mids[7])
+    c_nf4_m3 = sq.f32_hex(nf4_mids[3])
+    c_nf4_m11 = sq.f32_hex(nf4_mids[11])
+    c_sv_8 = sq.f32_hex(sv_cb[8])
+    c_sv_4 = sq.f32_hex(sv_cb[4])
+    c_sv_12 = sq.f32_hex(sv_cb[12])
+
+    lines: list[str] = [
+        ".version 8.8",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".const .align 16 .f32 c_nf4[16]     = {{{_f32_const_init(nf4_cb)}}};",
+        f".const .align 16 .f32 c_nf4_mid[16] = {{{_f32_const_init(nf4_mids)}}};",
+        f".const .align 16 .f32 c_v[16]       = {{{_f32_const_init(v_cb)}}};",
+        f".const .align 16 .f32 c_sv[16]      = {{{_f32_const_init(sv_cb)}}};",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_param,",
+        "    .param .u64 p_grad,",
+        "    .param .u64 p_mq,",
+        "    .param .u64 p_vq,",
+        "    .param .u64 p_sm,",
+        "    .param .u64 p_sv,",
+        "    .param .u64 p_lr,",
+        "    .param .u64 p_inv_bc1,",
+        "    .param .u64 p_inv_bc2,",
+        "    .param .u64 p_inv_bc2_next,",
+        "    .param .u64 p_clip_scale,",
+        "    .param .u64 p_step_u32,",
+        "    .param .u32 p_numel,",
+        "    .param .u32 p_seed,",
+        "    .param .u32 p_param_id,",
+        "    .param .f32 p_wd,",
+        "    .param .f32 p_b1,",
+        "    .param .f32 p_b2,",
+        "    .param .f32 p_eps",
+        ") {",
+        "    .reg .pred %p_full, %p_align, %p_valid<4>, %p_b<4>, %p_fin, %p_up, %p_pos, %p_mpos, %p_spos, %p_l0;",
+        "    .reg .b16 %sr_h0, %sr_h1, %rn_h0, %tmp_h0, %mq_u16, %vq_u16;",
+        "    .reg .b32 %p01, %p23, %g01, %g23, %o01, %o23, %rs_r;",
+        "    .reg .u32 %r_tid, %r_ctaid, %lane, %warp_local, %blk_id, %base, %idx0, %numel, %seed, %pid, %step, %rng_base;",
+        "    .reg .u32 %mq_raw, %vq_raw, %mq_pack, %vq_pack, %nib<4>, %qm<4>, %qv<4>, %probe<4>, %tmp_u<4>, %rng_u0;",
+        "    .reg .u64 %rd_p, %rd_g, %rd_mq, %rd_vq, %rd_sm, %rd_sv, %rd_sc, %rd_c, %tmp_rd0, %rd_p_lane, %rd_g_lane;",
+        "    .reg .f32 %lut_nf4, %lut_nf4_mid, %lut_v, %lut_sv;",
+        "    .reg .f32 %lr, %inv_bc1, %inv_bc2, %inv_bc2_n, %s_inv_bc2, %s_inv_bc2_n;",
+        "    .reg .f32 %clip_s, %wd, %b1, %b2, %one_m_b1, %one_m_b2, %eps, %decay;",
+        "    .reg .f32 %sm_old, %sv_old, %sm_new, %sv_new, %s_max, %inv_sm, %inv_s_max, %s_scale_n;",
+        "    .reg .f32 %p<4>, %g<4>, %m<4>, %s<4>, %mold<4>, %vold<4>, %pnew<4>, %un<4>, %mv<4>, %qlo<4>, %qhi<4>;",
+        "    .reg .f32 %am_lane, %as_lane, %shfl_v, %v_tmp, %m_hat, %denom, %upd, %a_lo, %a_v, %s_vn, %u_rand, %tmp_f<4>;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mov.u32 %r_ctaid, %ctaid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp_local, %r_tid, 5;",
+        "    shl.b32 %blk_id, %r_ctaid, 2;",
+        "    add.u32 %blk_id, %blk_id, %warp_local;",
+        "    shl.b32 %base, %blk_id, 7;",
+        "    ld.param.u32 %numel, [p_numel];",
+        "    setp.ge.u32 %p_l0, %base, %numel;",
+        "    @%p_l0 bra EXIT;",
+        "",
+        "    and.b32 %tmp_u0, %lane, 15;",
+        "    shl.b32 %tmp_u0, %tmp_u0, 2;",
+        "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+        "    mov.u64 %rd_c, c_nf4;     add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_nf4,     [%rd_c];",
+        "    mov.u64 %rd_c, c_nf4_mid; add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_nf4_mid, [%rd_c];",
+        "    mov.u64 %rd_c, c_v;       add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v,       [%rd_c];",
+        "    mov.u64 %rd_c, c_sv;      add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_sv,      [%rd_c];",
+        "",
+        "    ld.param.u64 %rd_p, [p_param];",
+        "    ld.param.u64 %rd_g, [p_grad];",
+        "    ld.param.u64 %rd_mq, [p_mq];",
+        "    ld.param.u64 %rd_vq, [p_vq];",
+        "    ld.param.u64 %rd_sm, [p_sm];",
+        "    ld.param.u64 %rd_sv, [p_sv];",
+        "    ld.param.u64 %rd_sc, [p_lr];           ld.global.f32 %lr, [%rd_sc];",
+        "    ld.param.u64 %rd_sc, [p_inv_bc1];      ld.global.f32 %inv_bc1, [%rd_sc];",
+        "    ld.param.u64 %rd_sc, [p_inv_bc2];      ld.global.f32 %inv_bc2, [%rd_sc];",
+        "    ld.param.u64 %rd_sc, [p_inv_bc2_next]; ld.global.f32 %inv_bc2_n, [%rd_sc];",
+        "    ld.param.u64 %rd_sc, [p_clip_scale];   ld.global.f32 %clip_s, [%rd_sc];",
+        "    ld.param.u64 %rd_sc, [p_step_u32];     ld.global.u32 %step, [%rd_sc];",
+        "    ld.param.u32 %seed, [p_seed];",
+        "    ld.param.u32 %pid, [p_param_id];",
+        "    ld.param.f32 %wd, [p_wd];",
+        "    ld.param.f32 %b1, [p_b1];",
+        "    ld.param.f32 %b2, [p_b2];",
+        "    ld.param.f32 %eps, [p_eps];",
+        "    sub.f32 %one_m_b1, 0f3F800000, %b1;",
+        "    sub.f32 %one_m_b2, 0f3F800000, %b2;",
+        "    mul.f32 %tmp_f0, %lr, %wd;",
+        "    sub.f32 %decay, 0f3F800000, %tmp_f0;",
+        "    sqrt.approx.f32 %s_inv_bc2, %inv_bc2;",
+        "    sqrt.approx.f32 %s_inv_bc2_n, %inv_bc2_n;",
+        "    mul.lo.u32 %tmp_u0, %step, 0x9E3779B1;",
+        "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
+        "    xor.b32 %rng_base, %seed, %tmp_u0;",
+        "    xor.b32 %rng_base, %rng_base, %tmp_u1;",
+        "",
+        "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
+        "    add.u64 %rd_c, %rd_sm, %tmp_rd0; ld.global.f32 %sm_old, [%rd_c];",
+        "    add.u64 %rd_c, %rd_sv, %tmp_rd0; ld.global.f32 %sv_old, [%rd_c];",
+        "    shl.b32 %tmp_u0, %blk_id, 6;",
+        "    shl.b32 %tmp_u1, %lane, 1;",
+        "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+        "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+        "    add.u64 %rd_c, %rd_mq, %tmp_rd0; ld.global.u16 %mq_u16, [%rd_c]; cvt.u32.u16 %mq_raw, %mq_u16;",
+        "    add.u64 %rd_c, %rd_vq, %tmp_rd0; ld.global.u16 %vq_u16, [%rd_c]; cvt.u32.u16 %vq_raw, %vq_u16;",
+        "",
+        "    shl.b32 %tmp_u0, %lane, 2;",
+        "    add.u32 %idx0, %base, %tmp_u0;",
+        "    mul.wide.u32 %tmp_rd0, %idx0, 2;",
+        "    add.u64 %rd_p_lane, %rd_p, %tmp_rd0;",
+        "    add.u64 %rd_g_lane, %rd_g, %tmp_rd0;",
+        "",
+        "    add.u32 %tmp_u0, %base, 128;",
+        "    setp.le.u32 %p_full, %tmp_u0, %numel;",
+        "    or.b64 %tmp_rd0, %rd_p, %rd_g;",
+        "    cvt.u32.u64 %tmp_u0, %tmp_rd0;",
+        "    and.b32 %tmp_u0, %tmp_u0, 7;",
+        "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+        "    and.pred %p_full, %p_full, %p_align;",
+        "    @!%p_full bra TAIL_LOAD;",
+        "    ld.global.v2.u32 {%p01, %p23}, [%rd_p_lane];",
+        "    ld.global.v2.u32 {%g01, %g23}, [%rd_g_lane];",
+        "    shl.b32 %tmp_u0, %p01, 16;          mov.b32 %p0, %tmp_u0;",
+        "    and.b32 %tmp_u0, %p01, 0xFFFF0000;  mov.b32 %p1, %tmp_u0;",
+        "    shl.b32 %tmp_u0, %p23, 16;          mov.b32 %p2, %tmp_u0;",
+        "    and.b32 %tmp_u0, %p23, 0xFFFF0000;  mov.b32 %p3, %tmp_u0;",
+        "    shl.b32 %tmp_u0, %g01, 16;          mov.b32 %g0, %tmp_u0;",
+        "    and.b32 %tmp_u0, %g01, 0xFFFF0000;  mov.b32 %g1, %tmp_u0;",
+        "    shl.b32 %tmp_u0, %g23, 16;          mov.b32 %g2, %tmp_u0;",
+        "    and.b32 %tmp_u0, %g23, 0xFFFF0000;  mov.b32 %g3, %tmp_u0;",
+        "    bra AFTER_LOAD;",
+        "TAIL_LOAD:",
+    ]
+    for k in range(4):
+        lines.extend(
+            [
+                f"    add.u32 %tmp_u0, %idx0, {k};",
+                f"    setp.lt.u32 %p_valid{k}, %tmp_u0, %numel;",
+                f"    mov.f32 %p{k}, 0f00000000;",
+                f"    mov.f32 %g{k}, 0f00000000;",
+                "    mov.u16 %tmp_h0, 0;",
+                f"    @%p_valid{k} ld.global.u16 %tmp_h0, [%rd_p_lane + {2 * k}];",
+                f"    @%p_valid{k} cvt.f32.bf16 %p{k}, %tmp_h0;",
+                "    mov.u16 %tmp_h0, 0;",
+                f"    @%p_valid{k} ld.global.u16 %tmp_h0, [%rd_g_lane + {2 * k}];",
+                f"    @%p_valid{k} cvt.f32.bf16 %g{k}, %tmp_h0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "AFTER_LOAD:",
+            "    and.b32 %nib0, %mq_raw, 15;",
+            "    bfe.u32 %nib1, %mq_raw, 4, 4;",
+            "    bfe.u32 %nib2, %mq_raw, 8, 4;",
+            "    bfe.u32 %nib3, %mq_raw, 12, 4;",
+            "    shfl.sync.idx.b32 %mold0, %lut_nf4, %nib0, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold1, %lut_nf4, %nib1, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold2, %lut_nf4, %nib2, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold3, %lut_nf4, %nib3, 31, 0xffffffff;",
+            "    and.b32 %nib0, %vq_raw, 15;",
+            "    bfe.u32 %nib1, %vq_raw, 4, 4;",
+            "    bfe.u32 %nib2, %vq_raw, 8, 4;",
+            "    bfe.u32 %nib3, %vq_raw, 12, 4;",
+            "    shfl.sync.idx.b32 %vold0, %lut_v, %nib0, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold1, %lut_v, %nib1, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold2, %lut_v, %nib2, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold3, %lut_v, %nib3, 31, 0xffffffff;",
+            "",
+            "    mov.f32 %am_lane, 0f00000000;",
+            "    mov.f32 %as_lane, 0f00000000;",
+        ]
+    )
+
+    for k in range(4):
+        lines.extend(
+            [
+                f"    mul.f32 %g{k}, %g{k}, %clip_s;",
+                f"    mul.f32 %mold{k}, %mold{k}, %sm_old;",
+                f"    mul.f32 %vold{k}, %vold{k}, %sv_old;",
+                f"    mul.f32 %m{k}, %b1, %mold{k};",
+                f"    fma.rn.f32 %m{k}, %one_m_b1, %g{k}, %m{k};",
+                f"    mul.f32 %tmp_f0, %g{k}, %g{k};",
+                f"    mul.f32 %v_tmp, %b2, %vold{k};",
+                "    fma.rn.f32 %v_tmp, %one_m_b2, %tmp_f0, %v_tmp;",
+                "    max.f32 %v_tmp, %v_tmp, 0f00000000;",
+                f"    sqrt.approx.f32 %s{k}, %v_tmp;",
+                f"    mul.f32 %m_hat, %m{k}, %inv_bc1;",
+                f"    fma.rn.f32 %denom, %s{k}, %s_inv_bc2, %eps;",
+                "    rcp.approx.ftz.f32 %tmp_f0, %denom;",
+                "    mul.f32 %upd, %m_hat, %tmp_f0;",
+                f"    mul.f32 %pnew{k}, %p{k}, %decay;",
+                "    neg.f32 %upd, %upd;",
+                f"    fma.rn.f32 %pnew{k}, %lr, %upd, %pnew{k};",
+                f"    abs.f32 %tmp_f0, %m{k};",
+                "    max.f32 %am_lane, %am_lane, %tmp_f0;",
+                f"    max.f32 %as_lane, %as_lane, %s{k};",
+            ]
+        )
+
+    if stochastic_rounding:
+        _emit_hoisted_lowbias32(lines, "%rng_u0", "%idx0", "0x00000000")
+    else:
+        lines.append("    mov.u32 %rng_u0, 0;")
+    _emit_bf16x2_sr_pack(lines, "%pnew0", "%pnew1", "%rng_u0", "%o01", stochastic=stochastic_rounding, use_hw_cvt_rs=hw_rs)
+    if stochastic_rounding:
+        lines.append("    add.u32 %tmp_u2, %idx0, 2;")
+        _emit_hoisted_lowbias32(lines, "%rng_u0", "%tmp_u2", "0x00000000")
+    else:
+        lines.append("    mov.u32 %rng_u0, 0;")
+    _emit_bf16x2_sr_pack(lines, "%pnew2", "%pnew3", "%rng_u0", "%o23", stochastic=stochastic_rounding, use_hw_cvt_rs=hw_rs)
+
+    lines.extend(
+        [
+            "    @!%p_full bra TAIL_STORE;",
+            "    st.global.v2.u32 [%rd_p_lane], {%o01, %o23};",
+            "    bra AFTER_STORE;",
+            "TAIL_STORE:",
+            "    mov.b32 {%sr_h0, %sr_h1}, %o01;",
+            "    @%p_valid0 st.global.u16 [%rd_p_lane + 0], %sr_h0;",
+            "    @%p_valid1 st.global.u16 [%rd_p_lane + 2], %sr_h1;",
+            "    mov.b32 {%sr_h0, %sr_h1}, %o23;",
+            "    @%p_valid2 st.global.u16 [%rd_p_lane + 4], %sr_h0;",
+            "    @%p_valid3 st.global.u16 [%rd_p_lane + 6], %sr_h1;",
+            "AFTER_STORE:",
+            "",
+            "    mov.f32 %sm_new, %am_lane;",
+            "    mov.f32 %s_max, %as_lane;",
+        ]
+    )
+    for off in (16, 8, 4, 2, 1):
+        lines.append(f"    shfl.sync.bfly.b32 %shfl_v, %sm_new, {off}, 31, 0xffffffff;")
+        lines.append("    max.f32 %sm_new, %sm_new, %shfl_v;")
+        lines.append(f"    shfl.sync.bfly.b32 %shfl_v, %s_max, {off}, 31, 0xffffffff;")
+        lines.append("    max.f32 %s_max, %s_max, %shfl_v;")
+
+    lines.extend(
+        [
+            "    mul.f32 %sv_new, %s_max, %s_max;",
+            "    setp.gt.f32 %p_mpos, %sm_new, 0f04000000;",
+            "    max.f32 %tmp_f1, %sm_new, 0f04000000;",
+            "    rcp.approx.f32 %tmp_f0, %tmp_f1;",
+            "    selp.f32 %inv_sm, %tmp_f0, 0f00000000, %p_mpos;",
+            "    setp.gt.f32 %p_spos, %s_max, 0f04000000;",
+            "    max.f32 %tmp_f1, %s_max, 0f04000000;",
+            "    rcp.approx.f32 %tmp_f0, %tmp_f1;",
+            "    selp.f32 %inv_s_max, %tmp_f0, 0f00000000, %p_spos;",
+            "    mul.f32 %s_scale_n, %s_max, %s_inv_bc2_n;",
+            "",
+        ]
+    )
+
+    for k in range(4):
+        lines.extend(
+            [
+                f"    mul.f32 %un{k}, %m{k}, %inv_sm;",
+                f"    setp.ge.f32 %p_b0, %un{k}, {c_nf4_m7};",
+                f"    selp.u32 %qm{k}, 8, 0, %p_b0;",
+                f"    selp.f32 %mv{k}, {c_nf4_m11}, {c_nf4_m3}, %p_b0;",
+                f"    setp.ge.f32 %p_b1, %un{k}, %mv{k};",
+                f"    add.u32 %tmp_u0, %qm{k}, 4;",
+                f"    selp.u32 %qm{k}, %tmp_u0, %qm{k}, %p_b1;",
+                f"    add.u32 %probe{k}, %qm{k}, 1;",
+            ]
+        )
+    for k in range(4):
+        lines.append(f"    shfl.sync.idx.b32 %mv{k}, %lut_nf4_mid, %probe{k}, 31, 0xffffffff;")
+    for k in range(4):
+        lines.extend(
+            [
+                f"    setp.ge.f32 %p_b2, %un{k}, %mv{k};",
+                f"    add.u32 %tmp_u0, %qm{k}, 2;",
+                f"    selp.u32 %qm{k}, %tmp_u0, %qm{k}, %p_b2;",
+            ]
+        )
+    for k in range(4):
+        lines.append(f"    shfl.sync.idx.b32 %mv{k}, %lut_nf4_mid, %qm{k}, 31, 0xffffffff;")
+    lines.append("    mov.u32 %mq_pack, 0;")
+    for k in range(4):
+        lines.extend(
+            [
+                f"    setp.ge.f32 %p_b3, %un{k}, %mv{k};",
+                f"    add.u32 %tmp_u0, %qm{k}, 1;",
+                f"    selp.u32 %qm{k}, %tmp_u0, %qm{k}, %p_b3;",
+                f"    selp.u32 %qm{k}, %qm{k}, 7, %p_mpos;",
+                f"    shl.b32 %tmp_u0, %qm{k}, {4 * k};" if k > 0 else "    mov.u32 %tmp_u0, %qm0;",
+                "    or.b32 %mq_pack, %mq_pack, %tmp_u0;",
+            ]
+        )
+
+    for k in range(4):
+        lines.extend(
+            [
+                f"    mul.f32 %un{k}, %s{k}, %inv_s_max;",
+                f"    setp.ge.f32 %p_b0, %un{k}, {c_sv_8};",
+                f"    selp.u32 %qv{k}, 8, 0, %p_b0;",
+                f"    selp.f32 %mv{k}, {c_sv_12}, {c_sv_4}, %p_b0;",
+                f"    setp.ge.f32 %p_b1, %un{k}, %mv{k};",
+                f"    add.u32 %tmp_u0, %qv{k}, 4;",
+                f"    selp.u32 %qv{k}, %tmp_u0, %qv{k}, %p_b1;",
+                f"    add.u32 %probe{k}, %qv{k}, 2;",
+            ]
+        )
+    for k in range(4):
+        lines.append(f"    shfl.sync.idx.b32 %mv{k}, %lut_sv, %probe{k}, 31, 0xffffffff;")
+    for k in range(4):
+        lines.extend(
+            [
+                f"    setp.ge.f32 %p_b2, %un{k}, %mv{k};",
+                f"    selp.u32 %qv{k}, %probe{k}, %qv{k}, %p_b2;",
+                f"    add.u32 %probe{k}, %qv{k}, 1;",
+            ]
+        )
+    for k in range(4):
+        lines.append(f"    shfl.sync.idx.b32 %mv{k}, %lut_sv, %probe{k}, 31, 0xffffffff;")
+    for k in range(4):
+        lines.extend(
+            [
+                f"    setp.ge.f32 %p_b3, %un{k}, %mv{k};",
+                f"    selp.u32 %qv{k}, %probe{k}, %qv{k}, %p_b3;",
+                f"    min.u32 %qv{k}, %qv{k}, 14;",
+                f"    add.u32 %probe{k}, %qv{k}, 1;",
+            ]
+        )
+    for k in range(4):
+        lines.append(f"    shfl.sync.idx.b32 %qlo{k}, %lut_sv, %qv{k}, 31, 0xffffffff;")
+    for k in range(4):
+        lines.append(f"    shfl.sync.idx.b32 %qhi{k}, %lut_sv, %probe{k}, 31, 0xffffffff;")
+
+    lines.append("    mov.u32 %vq_pack, 0;")
+    for k in range(4):
+        if k == 0:
+            _emit_hoisted_lowbias32(lines, "%rng_u0", "%idx0", "0x9E3779B9")
+        else:
+            lines.append(f"    add.u32 %tmp_u2, %idx0, {k};")
+            _emit_hoisted_lowbias32(lines, "%rng_u0", "%tmp_u2", "0x9E3779B9")
+        lines.extend(
+            [
+                "    shr.u32 %tmp_u0, %rng_u0, 8;",
+                "    cvt.rn.f32.u32 %u_rand, %tmp_u0;",
+                "    mul.f32 %u_rand, %u_rand, 0f33800000;",
+                f"    mul.f32 %s_vn, %s{k}, %s_inv_bc2_n;",
+                f"    fma.rn.f32 %a_lo, %s_scale_n, %qlo{k}, %eps;",
+                "    add.f32 %a_v, %s_vn, %eps;",
+                "    neg.f32 %tmp_f0, %s_vn;",
+                f"    fma.rn.f32 %tmp_f1, %s_scale_n, %qhi{k}, %tmp_f0;",
+                "    mul.f32 %tmp_f1, %a_lo, %tmp_f1;",
+                f"    sub.f32 %tmp_f2, %qhi{k}, %qlo{k};",
+                "    mul.f32 %tmp_f2, %tmp_f2, %s_scale_n;",
+                "    mul.f32 %tmp_f2, %a_v, %tmp_f2;",
+                "    setp.gt.f32 %p_pos, %tmp_f2, 0f00000000;",
+                "    mul.f32 %tmp_f3, %u_rand, %tmp_f2;",
+                "    setp.ge.f32 %p_up, %tmp_f3, %tmp_f1;",
+                "    and.pred %p_up, %p_up, %p_pos;",
+                f"    selp.u32 %qv{k}, %probe{k}, %qv{k}, %p_up;",
+                f"    selp.u32 %qv{k}, %qv{k}, 0, %p_spos;",
+                f"    shl.b32 %tmp_u0, %qv{k}, {4 * k};" if k > 0 else "    mov.u32 %tmp_u0, %qv0;",
+                "    or.b32 %vq_pack, %vq_pack, %tmp_u0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "    shl.b32 %tmp_u0, %blk_id, 6;",
+            "    shl.b32 %tmp_u1, %lane, 1;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    cvt.u16.u32 %mq_u16, %mq_pack;",
+            "    add.u64 %rd_c, %rd_mq, %tmp_rd0; st.global.u16 [%rd_c], %mq_u16;",
+            "    cvt.u16.u32 %vq_u16, %vq_pack;",
+            "    add.u64 %rd_c, %rd_vq, %tmp_rd0; st.global.u16 [%rd_c], %vq_u16;",
+            "",
+            "    setp.eq.u32 %p_l0, %lane, 0;",
+            "    @!%p_l0 bra EXIT;",
+            "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
+            "    add.u64 %rd_c, %rd_sm, %tmp_rd0; st.global.f32 [%rd_c], %sm_new;",
+            "    add.u64 %rd_c, %rd_sv, %tmp_rd0; st.global.f32 [%rd_c], %sv_new;",
+            "EXIT:",
+            "    ret;",
+            "}",
+            "",
+        ]
+    )
+    return kname, "\n".join(lines)
+
+
+ZIPSR_V3_BLOCKS_PER_WARP: int = 4
+
+
+@functools.lru_cache(maxsize=2)
+def _build_zipsr_v3_o1_tables() -> dict[str, list[Any]]:
+    """Build exact O(1) direct-indexed LUT tables for NF4 (32 linear bins) & sqrt(v) (28 log-bit buckets)."""
+    nf4 = [float(x) for x in sq.NF4_CODEBOOK]
+    nf4_mids = [float(np.float32(0.5 * (nf4[i] + nf4[i + 1]))) for i in range(15)] + [2.0]
+    m_cand: list[int] = []
+    m_mid: list[float] = []
+    for b in range(32):
+        lo = -1.0 + b / 16.0
+        q_lo = sum(1 for m in nf4_mids[:15] if m <= lo)
+        m_cand.append(q_lo)
+        m_mid.append(nf4_mids[q_lo])
+
+    v_cb = [float(x) for x in ZIPSR_V_CODEBOOK]
+    sv = [float(np.float32(math.sqrt(x))) for x in v_cb]
+    v_c: list[int] = []
+    v_s0: list[float] = []
+    v_s1: list[float] = []
+    v_s2: list[float] = []
+    for b in range(32):
+        bb = min(b, 27)
+        lo = 0.0 if bb == 0 else struct.unpack("<f", struct.pack("<I", (bb + 480) << 21))[0]
+        c = 0
+        for j in range(14):
+            if sv[j] <= lo:
+                c = j
+        v_c.append(c)
+        v_s0.append(sv[c])
+        v_s1.append(sv[c + 1])
+        v_s2.append(sv[min(c + 2, 15)])
+
+    return {
+        "nf4": nf4,
+        "v_cb": v_cb,
+        "m_cand": m_cand,
+        "m_mid": m_mid,
+        "v_c": v_c,
+        "v_s0": v_s0,
+        "v_s1": v_s1,
+        "v_s2": v_s2,
+    }
+
+
+def _emit_v3_lowbias32(lines: list[str], out_reg: str, idx_reg: str) -> None:
+    lines.extend(
+        [
+            f"    mul.lo.u32 %tmp_u0, {idx_reg}, 0xC2B2AE3D;",
+            f"    xor.b32 {out_reg}, %rng_base, %tmp_u0;",
+            f"    shr.u32 %tmp_u0, {out_reg}, 16;",
+            f"    xor.b32 {out_reg}, {out_reg}, %tmp_u0;",
+            f"    mul.lo.u32 {out_reg}, {out_reg}, 0x7FEB352D;",
+            f"    shr.u32 %tmp_u0, {out_reg}, 15;",
+            f"    xor.b32 {out_reg}, {out_reg}, %tmp_u0;",
+            f"    mul.lo.u32 {out_reg}, {out_reg}, 0x846CA68B;",
+            f"    shr.u32 %tmp_u0, {out_reg}, 16;",
+            f"    xor.b32 {out_reg}, {out_reg}, %tmp_u0;",
+        ]
+    )
+
+
+def _emit_v3_prng_next(lines: list[str], state_reg: str, out_reg: str) -> None:
+    """Fast Weyl + Murmur3 finalizer step advancing a 32-bit PRNG state with full 23-bit uniformity."""
+    lines.extend(
+        [
+            f"    add.u32 {state_reg}, {state_reg}, 0x9E3779B9;",
+            f"    shr.u32 %tmp_u0, {state_reg}, 16;",
+            f"    xor.b32 {out_reg}, {state_reg}, %tmp_u0;",
+            f"    mul.lo.u32 {out_reg}, {out_reg}, 0x85EBCA6B;",
+            f"    shr.u32 %tmp_u0, {out_reg}, 13;",
+            f"    xor.b32 {out_reg}, {out_reg}, %tmp_u0;",
+        ]
+    )
+
+
+def generate_zipsr_v3_ptx(
+    *,
+    target: str,
+    stochastic_rounding: bool = True,
+    use_hw_cvt_rs: bool | None = None,
+    multi_tensor: bool = False,
+    blocks_per_warp: int = ZIPSR_V3_BLOCKS_PER_WARP,
+) -> tuple[str, str]:
+    """Generate clean-room ``v3`` O(1)-LUT + ``.ftz`` + multi-block (and optional fused multi-tensor) PTX 8.8.
+
+    Builds on ``v2`` with four hardware-grounded optimizations:
+      1. O(1) exact direct-indexed quantization via CTA-shared ``LDS.64``/``LDS.128`` tables
+         (32 linear NF4 bins + 28 IEEE-754 log-bit ``sqrt(v)`` buckets, zero collisions, 1 exact
+         boundary comparison) plus shared-loaded ``c_nf4``/``c_v`` (zero divergent ``LDC`` replays).
+      2. ``sqrt.approx.ftz.f32`` and ``rcp.approx.ftz.f32`` (eliminates ``ptxas`` subnormal-guard
+         expansion on strictly positive/clamped scales), warp-hoisted AdamW factors, and
+         ``s_scale_n``-cancelled preconditioner-space ``p_lo`` with zero-``I2FP`` ``u_12`` ``LOP3+FFMA``.
+      3. Single ``lowbias32`` seed per thread + fast Weyl/Murmur3 steps (retaining full 23-bit
+         uniform resolution for ``v`` stochastic rounding down to ``P(v->0) ~ 1e-6``).
+      4. Uniform ``bra.uni`` multi-block loop (``blocks_per_warp=8``) amortizing prologue & shared-LUT
+         init across 32 blocks per CTA, plus an optional capturable fused multi-tensor variant
+         (``multi_tensor=True``) dispatching an entire parameter group in one kernel launch.
+    """
+    hw_rs = sq.supports_hw_bf16_sr(target) if use_hw_cvt_rs is None else bool(use_hw_cvt_rs)
+    if hw_rs and not sq.supports_hw_bf16_sr(target):
+        hw_rs = False
+    tables = _build_zipsr_v3_o1_tables()
+    mt_tag = "_mt" if multi_tensor else ""
+    kname = f"sleek_zipsr_v3_k{int(blocks_per_warp)}{mt_tag}_bfloat16_bfloat16_srw{int(stochastic_rounding)}_hw{int(hw_rs)}"
+
+    def _u32_init(vals: list[int]) -> str:
+        return ", ".join(str(int(v)) for v in vals)
+
+    lines: list[str] = [
+        ".version 8.8",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".const .align 16 .f32 c_nf4[16]    = {{{_f32_const_init(tables['nf4'])}}};",
+        f".const .align 16 .f32 c_v[16]      = {{{_f32_const_init(tables['v_cb'])}}};",
+        f".const .align 16 .u32 c_m_cand[32] = {{{_u32_init(tables['m_cand'])}}};",
+        f".const .align 16 .f32 c_m_mid[32]  = {{{_f32_const_init(tables['m_mid'])}}};",
+        f".const .align 16 .u32 c_v_c[32]    = {{{_u32_init(tables['v_c'])}}};",
+        f".const .align 16 .f32 c_v_s0[32]   = {{{_f32_const_init(tables['v_s0'])}}};",
+        f".const .align 16 .f32 c_v_s1[32]   = {{{_f32_const_init(tables['v_s1'])}}};",
+        f".const .align 16 .f32 c_v_s2[32]   = {{{_f32_const_init(tables['v_s2'])}}};",
+        "",
+        f".visible .entry {kname}(",
+    ]
+    if multi_tensor:
+        lines.extend(
+            [
+                "    .param .u64 p_desc,",
+                "    .param .u64 p_blk_ends,",
+                "    .param .u32 p_num_tensors,",
+                "    .param .u32 p_total_blocks,",
+                "    .param .u64 p_lr,",
+                "    .param .u64 p_inv_bc1,",
+                "    .param .u64 p_inv_bc2,",
+                "    .param .u64 p_inv_bc2_next,",
+                "    .param .u64 p_clip_scale,",
+                "    .param .u64 p_step_u32,",
+                "    .param .u32 p_seed,",
+                "    .param .f32 p_wd,",
+                "    .param .f32 p_b1,",
+                "    .param .f32 p_b2,",
+                "    .param .f32 p_eps",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    .param .u64 p_param,",
+                "    .param .u64 p_grad,",
+                "    .param .u64 p_mq,",
+                "    .param .u64 p_vq,",
+                "    .param .u64 p_sm,",
+                "    .param .u64 p_sv,",
+                "    .param .u64 p_lr,",
+                "    .param .u64 p_inv_bc1,",
+                "    .param .u64 p_inv_bc2,",
+                "    .param .u64 p_inv_bc2_next,",
+                "    .param .u64 p_clip_scale,",
+                "    .param .u64 p_step_u32,",
+                "    .param .u32 p_numel,",
+                "    .param .u32 p_seed,",
+                "    .param .u32 p_param_id,",
+                "    .param .f32 p_wd,",
+                "    .param .f32 p_b1,",
+                "    .param .f32 p_b2,",
+                "    .param .f32 p_eps",
+            ]
+        )
+    lines.extend(
+        [
+            ") {",
+            "    .shared .align 16 .u32 sm_m[64];",
+            "    .shared .align 16 .u32 sm_v[128];",
+            "    .shared .align 16 .f32 sm_nf4[16];",
+            "    .shared .align 16 .f32 sm_v_deq[16];",
+            "    .reg .pred %p_full, %p_align, %p_valid<4>, %p_b0, %p_fin, %p_up, %p_pos, %p_mpos, %p_spos, %p_l0, %p_loop;",
+            "    .reg .b16 %sr_h0, %sr_h1, %rn_h0, %tmp_h0, %mq_u16, %vq_u16;",
+            "    .reg .b32 %p01, %p23, %g01, %g23, %o01, %o23, %rs_r;",
+            "    .reg .u32 %r_tid, %r_ctaid, %lane, %warp_local, %blk_start, %blk_end_w, %g_blk, %blk_id, %base, %idx0, %numel, %seed, %pid, %step, %rng_step, %rng_base;",
+            "    .reg .u32 %ntensors, %tot_blks, %bs_lo, %bs_hi, %bs_mid, %bs_val, %t_blk_start, %cur_t_end, %t_idx;",
+            "    .reg .u32 %mq_raw, %vq_raw, %mq_pack, %vq_pack, %nib<4>, %qm<4>, %qv<4>, %bin<4>, %tmp_u<4>, %rng_s, %rng_u0;",
+            "    .reg .s32 %sbin<4>;",
+            "    .reg .u64 %rd_desc, %rd_ends, %rd_p, %rd_g, %rd_mq, %rd_vq, %rd_sm, %rd_sv, %rd_sc, %rd_c, %tmp_rd0, %rd_p_lane, %rd_g_lane;",
+            "    .reg .f32 %lut_nf4, %lut_v, %lut_m_mid, %lut_v_s0, %lut_v_s1, %lut_v_s2;",
+            "    .reg .u32 %lut_m_cand, %lut_v_c, %sm_off, %sm_m_base, %sm_v_base, %sm_addr;",
+            "    .reg .f32 %lr, %inv_bc1, %inv_bc2, %inv_bc2_n, %s_inv_bc2, %s_inv_bc2_n;",
+            "    .reg .f32 %clip_s, %wd, %b1, %b2, %one_m_b1_c, %one_m_b2_c2, %b1_sm, %b2_sv, %neg_lr_inv_bc1, %eps, %eps_hat, %decay;",
+            "    .reg .f32 %sm_old, %sv_old, %sm_new, %sv_new, %s_max, %inv_sm, %inv_s_max, %s_scale_n;",
+            "    .reg .f32 %p<4>, %g<4>, %m<4>, %s<4>, %mold<4>, %vold<4>, %pnew<4>, %un<4>, %mv<4>, %sa<4>, %sb<4>, %sc<4>, %qlo<4>, %qhi<4>;",
+            "    .reg .f32 %am_lane, %as_lane, %shfl_v, %v_tmp, %denom, %a_lo, %a_v, %u_12, %neg_f2, %tmp_f<4>;",
+            "",
+            "    mov.u32 %r_tid, %tid.x;",
+            "    mov.u32 %r_ctaid, %ctaid.x;",
+            "    and.b32 %lane, %r_tid, 31;",
+            "    shr.u32 %warp_local, %r_tid, 5;",
+            "",
+            "    setp.lt.u32 %p_l0, %r_tid, 32;",
+            "    @!%p_l0 bra SKIP_SM_INIT;",
+            "    shl.b32 %tmp_u0, %r_tid, 2;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    mov.u64 %rd_c, c_m_cand; add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.u32 %lut_m_cand, [%rd_c];",
+            "    mov.u64 %rd_c, c_m_mid;  add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_m_mid,  [%rd_c];",
+            "    mov.u64 %rd_c, c_v_c;    add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.u32 %lut_v_c,    [%rd_c];",
+            "    mov.u64 %rd_c, c_v_s0;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v_s0,   [%rd_c];",
+            "    mov.u64 %rd_c, c_v_s1;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v_s1,   [%rd_c];",
+            "    mov.u64 %rd_c, c_v_s2;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v_s2,   [%rd_c];",
+            "    mov.u32 %sm_m_base, sm_m;",
+            "    mov.u32 %sm_v_base, sm_v;",
+            "    shl.b32 %sm_off, %r_tid, 3;",
+            "    add.u32 %sm_addr, %sm_m_base, %sm_off;",
+            "    mov.b32 %tmp_u1, %lut_m_mid;",
+            "    st.shared.v2.u32 [%sm_addr], {%lut_m_cand, %tmp_u1};",
+            "    shl.b32 %sm_off, %r_tid, 4;",
+            "    add.u32 %sm_addr, %sm_v_base, %sm_off;",
+            "    mov.b32 %tmp_u1, %lut_v_s0;",
+            "    mov.b32 %tmp_u2, %lut_v_s1;",
+            "    mov.b32 %tmp_u3, %lut_v_s2;",
+            "    st.shared.v4.u32 [%sm_addr], {%lut_v_c, %tmp_u1, %tmp_u2, %tmp_u3};",
+            "    setp.lt.u32 %p_l0, %r_tid, 16;",
+            "    @!%p_l0 bra SKIP_SM_INIT;",
+            "    mov.u64 %rd_c, c_nf4; add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_nf4, [%rd_c];",
+            "    mov.u64 %rd_c, c_v;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v,   [%rd_c];",
+            "    mov.u32 %sm_addr, sm_nf4;   add.u32 %sm_addr, %sm_addr, %tmp_u0; st.shared.f32 [%sm_addr], %lut_nf4;",
+            "    mov.u32 %sm_addr, sm_v_deq; add.u32 %sm_addr, %sm_addr, %tmp_u0; st.shared.f32 [%sm_addr], %lut_v;",
+            "SKIP_SM_INIT:",
+            "    bar.sync 0;",
+            "    mov.u32 %sm_m_base, sm_m;",
+            "    mov.u32 %sm_v_base, sm_v;",
+            "",
+            "    shl.b32 %tmp_u0, %r_ctaid, 2;",
+            "    add.u32 %tmp_u0, %tmp_u0, %warp_local;",
+            f"    mul.lo.u32 %blk_start, %tmp_u0, {int(blocks_per_warp)};" if int(blocks_per_warp) > 1 else "    mov.u32 %blk_start, %tmp_u0;",
+            f"    add.u32 %blk_end_w, %blk_start, {int(blocks_per_warp)};",
+        ]
+    )
+    if multi_tensor:
+        lines.extend(
+            [
+                "    ld.param.u32 %tot_blks, [p_total_blocks];",
+                "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
+                "    @%p_l0 bra.uni EXIT;",
+                "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u32 %numel, [p_numel];",
+                "    add.u32 %tmp_u0, %numel, 127;",
+                "    shr.u32 %tot_blks, %tmp_u0, 7;",
+                "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
+                "    @%p_l0 bra.uni EXIT;",
+                "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    and.b32 %tmp_u0, %lane, 15;",
+            "    shl.b32 %tmp_u0, %tmp_u0, 2;",
+            "    mov.u32 %sm_addr, sm_nf4;   add.u32 %sm_addr, %sm_addr, %tmp_u0; ld.shared.f32 %lut_nf4, [%sm_addr];",
+            "    mov.u32 %sm_addr, sm_v_deq; add.u32 %sm_addr, %sm_addr, %tmp_u0; ld.shared.f32 %lut_v,   [%sm_addr];",
+            "",
+            "    ld.param.u64 %rd_sc, [p_lr];           ld.global.f32 %lr, [%rd_sc];",
+            "    ld.param.u64 %rd_sc, [p_inv_bc1];      ld.global.f32 %inv_bc1, [%rd_sc];",
+            "    ld.param.u64 %rd_sc, [p_inv_bc2];      ld.global.f32 %inv_bc2, [%rd_sc];",
+            "    ld.param.u64 %rd_sc, [p_inv_bc2_next]; ld.global.f32 %inv_bc2_n, [%rd_sc];",
+            "    ld.param.u64 %rd_sc, [p_clip_scale];   ld.global.f32 %clip_s, [%rd_sc];",
+            "    ld.param.u64 %rd_sc, [p_step_u32];     ld.global.u32 %step, [%rd_sc];",
+            "    ld.param.u32 %seed, [p_seed];",
+            "    ld.param.f32 %wd, [p_wd];",
+            "    ld.param.f32 %b1, [p_b1];",
+            "    ld.param.f32 %b2, [p_b2];",
+            "    ld.param.f32 %eps, [p_eps];",
+            "    sub.f32 %tmp_f0, 0f3F800000, %b1;",
+            "    mul.f32 %one_m_b1_c, %tmp_f0, %clip_s;",
+            "    sub.f32 %tmp_f0, 0f3F800000, %b2;",
+            "    mul.f32 %tmp_f1, %clip_s, %clip_s;",
+            "    mul.f32 %one_m_b2_c2, %tmp_f0, %tmp_f1;",
+            "    mul.f32 %tmp_f0, %lr, %wd;",
+            "    sub.f32 %decay, 0f3F800000, %tmp_f0;",
+            "    mul.f32 %neg_lr_inv_bc1, %lr, %inv_bc1;",
+            "    neg.f32 %neg_lr_inv_bc1, %neg_lr_inv_bc1;",
+            "    sqrt.approx.ftz.f32 %s_inv_bc2, %inv_bc2;",
+            "    sqrt.approx.ftz.f32 %s_inv_bc2_n, %inv_bc2_n;",
+            "    mul.lo.u32 %tmp_u0, %step, 0x9E3779B1;",
+            "    xor.b32 %rng_step, %seed, %tmp_u0;",
+        ]
+    )
+
+    if multi_tensor:
+        lines.extend(
+            [
+                "    mov.u32 %g_blk, %blk_start;",
+                "    mov.u32 %cur_t_end, 0;",
+                "",
+                "BLK_LOOP:",
+                "    setp.lt.u32 %p_l0, %g_blk, %cur_t_end;",
+                "    @%p_l0 bra.uni SAME_TENSOR;",
+                "    ld.param.u64 %rd_ends, [p_blk_ends];",
+                "    ld.param.u32 %ntensors, [p_num_tensors];",
+                "    mov.u32 %bs_lo, 0;",
+                "    mov.u32 %bs_hi, %ntensors;",
+                "BS_LOOP:",
+                "    setp.ge.u32 %p_l0, %bs_lo, %bs_hi;",
+                "    @%p_l0 bra.uni BS_DONE;",
+                "    add.u32 %bs_mid, %bs_lo, %bs_hi;",
+                "    shr.u32 %bs_mid, %bs_mid, 1;",
+                "    mul.wide.u32 %tmp_rd0, %bs_mid, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.u32 %bs_val, [%rd_c];",
+                "    setp.le.u32 %p_l0, %bs_val, %g_blk;",
+                "    add.u32 %tmp_u0, %bs_mid, 1;",
+                "    selp.u32 %bs_lo, %tmp_u0, %bs_lo, %p_l0;",
+                "    selp.u32 %bs_hi, %bs_hi, %bs_mid, %p_l0;",
+                "    bra.uni BS_LOOP;",
+                "BS_DONE:",
+                "    mov.u32 %t_idx, %bs_lo;",
+                "    mul.wide.u32 %tmp_rd0, %t_idx, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.u32 %cur_t_end, [%rd_c];",
+                "SAME_TENSOR:",
+                "    ld.param.u64 %rd_desc, [p_desc];",
+                "    mul.wide.u32 %tmp_rd0, %t_idx, 64;",
+                "    add.u64 %rd_c, %rd_desc, %tmp_rd0;",
+                "    ld.global.v2.u64 {%rd_p, %rd_g}, [%rd_c + 0];",
+                "    ld.global.v2.u64 {%rd_mq, %rd_vq}, [%rd_c + 16];",
+                "    ld.global.v2.u64 {%rd_sm, %rd_sv}, [%rd_c + 32];",
+                "    ld.global.v4.u32 {%t_blk_start, %numel, %pid, %tmp_u0}, [%rd_c + 48];",
+                "    or.b64 %tmp_rd0, %rd_p, %rd_g;",
+                "    cvt.u32.u64 %tmp_u0, %tmp_rd0;",
+                "    and.b32 %tmp_u0, %tmp_u0, 7;",
+                "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+                "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
+                "    xor.b32 %rng_base, %rng_step, %tmp_u1;",
+                "    sub.u32 %blk_id, %g_blk, %t_blk_start;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_p, [p_param];",
+                "    ld.param.u64 %rd_g, [p_grad];",
+                "    ld.param.u64 %rd_mq, [p_mq];",
+                "    ld.param.u64 %rd_vq, [p_vq];",
+                "    ld.param.u64 %rd_sm, [p_sm];",
+                "    ld.param.u64 %rd_sv, [p_sv];",
+                "    ld.param.u32 %pid, [p_param_id];",
+                "    or.b64 %tmp_rd0, %rd_p, %rd_g;",
+                "    cvt.u32.u64 %tmp_u0, %tmp_rd0;",
+                "    and.b32 %tmp_u0, %tmp_u0, 7;",
+                "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+                "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
+                "    xor.b32 %rng_base, %rng_step, %tmp_u1;",
+                "    mov.u32 %blk_id, %blk_start;",
+                "",
+                "BLK_LOOP:",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    shl.b32 %base, %blk_id, 7;",
+            "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
+            "    add.u64 %rd_c, %rd_sm, %tmp_rd0; ld.global.f32 %sm_old, [%rd_c];",
+            "    add.u64 %rd_c, %rd_sv, %tmp_rd0; ld.global.f32 %sv_old, [%rd_c];",
+            "    mul.f32 %b1_sm, %b1, %sm_old;",
+            "    mul.f32 %b2_sv, %b2, %sv_old;",
+            "    shl.b32 %tmp_u0, %blk_id, 6;",
+            "    shl.b32 %tmp_u1, %lane, 1;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    add.u64 %rd_c, %rd_mq, %tmp_rd0; ld.global.u16 %mq_u16, [%rd_c]; cvt.u32.u16 %mq_raw, %mq_u16;",
+            "    add.u64 %rd_c, %rd_vq, %tmp_rd0; ld.global.u16 %vq_u16, [%rd_c]; cvt.u32.u16 %vq_raw, %vq_u16;",
+            "",
+            "    shl.b32 %tmp_u0, %lane, 2;",
+            "    add.u32 %idx0, %base, %tmp_u0;",
+            "    mul.wide.u32 %tmp_rd0, %idx0, 2;",
+            "    add.u64 %rd_p_lane, %rd_p, %tmp_rd0;",
+            "    add.u64 %rd_g_lane, %rd_g, %tmp_rd0;",
+            "",
+            "    add.u32 %tmp_u0, %base, 128;",
+            "    setp.le.u32 %p_full, %tmp_u0, %numel;",
+            "    and.pred %p_full, %p_full, %p_align;",
+            "    @!%p_full bra.uni TAIL_LOAD;",
+            "    ld.global.v2.u32 {%p01, %p23}, [%rd_p_lane];",
+            "    ld.global.v2.u32 {%g01, %g23}, [%rd_g_lane];",
+            "    shl.b32 %tmp_u0, %p01, 16;          mov.b32 %p0, %tmp_u0;",
+            "    and.b32 %tmp_u0, %p01, 0xFFFF0000;  mov.b32 %p1, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %p23, 16;          mov.b32 %p2, %tmp_u0;",
+            "    and.b32 %tmp_u0, %p23, 0xFFFF0000;  mov.b32 %p3, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %g01, 16;          mov.b32 %g0, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g01, 0xFFFF0000;  mov.b32 %g1, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %g23, 16;          mov.b32 %g2, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g23, 0xFFFF0000;  mov.b32 %g3, %tmp_u0;",
+            "    bra.uni AFTER_LOAD;",
+            "TAIL_LOAD:",
+        ]
+    )
+    for k in range(4):
+        lines.extend(
+            [
+                f"    add.u32 %tmp_u0, %idx0, {k};",
+                f"    setp.lt.u32 %p_valid{k}, %tmp_u0, %numel;",
+                f"    mov.f32 %p{k}, 0f00000000;",
+                f"    mov.f32 %g{k}, 0f00000000;",
+                "    mov.u16 %tmp_h0, 0;",
+                f"    @%p_valid{k} ld.global.u16 %tmp_h0, [%rd_p_lane + {2 * k}];",
+                f"    @%p_valid{k} cvt.f32.bf16 %p{k}, %tmp_h0;",
+                "    mov.u16 %tmp_h0, 0;",
+                f"    @%p_valid{k} ld.global.u16 %tmp_h0, [%rd_g_lane + {2 * k}];",
+                f"    @%p_valid{k} cvt.f32.bf16 %g{k}, %tmp_h0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "AFTER_LOAD:",
+            "    and.b32 %nib0, %mq_raw, 15;",
+            "    bfe.u32 %nib1, %mq_raw, 4, 4;",
+            "    bfe.u32 %nib2, %mq_raw, 8, 4;",
+            "    shr.u32 %nib3, %mq_raw, 12;",
+            "    shfl.sync.idx.b32 %mold0, %lut_nf4, %nib0, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold1, %lut_nf4, %nib1, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold2, %lut_nf4, %nib2, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold3, %lut_nf4, %nib3, 31, 0xffffffff;",
+            "    and.b32 %nib0, %vq_raw, 15;",
+            "    bfe.u32 %nib1, %vq_raw, 4, 4;",
+            "    bfe.u32 %nib2, %vq_raw, 8, 4;",
+            "    shr.u32 %nib3, %vq_raw, 12;",
+            "    shfl.sync.idx.b32 %vold0, %lut_v, %nib0, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold1, %lut_v, %nib1, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold2, %lut_v, %nib2, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold3, %lut_v, %nib3, 31, 0xffffffff;",
+            "",
+            "    mov.f32 %am_lane, 0f00000000;",
+            "    mov.f32 %as_lane, 0f00000000;",
+        ]
+    )
+
+    for k in range(4):
+        lines.extend(
+            [
+                f"    mul.f32 %m{k}, %b1_sm, %mold{k};",
+                f"    fma.rn.f32 %m{k}, %one_m_b1_c, %g{k}, %m{k};",
+                f"    mul.f32 %tmp_f0, %g{k}, %g{k};",
+                f"    mul.f32 %v_tmp, %b2_sv, %vold{k};",
+                "    fma.rn.f32 %v_tmp, %one_m_b2_c2, %tmp_f0, %v_tmp;",
+                "    max.f32 %v_tmp, %v_tmp, 0f00000000;",
+                f"    sqrt.approx.ftz.f32 %s{k}, %v_tmp;",
+                f"    fma.rn.f32 %denom, %s{k}, %s_inv_bc2, %eps;",
+                "    rcp.approx.ftz.f32 %tmp_f0, %denom;",
+                f"    mul.f32 %tmp_f1, %m{k}, %tmp_f0;",
+                f"    mul.f32 %pnew{k}, %p{k}, %decay;",
+                f"    fma.rn.f32 %pnew{k}, %tmp_f1, %neg_lr_inv_bc1, %pnew{k};",
+                f"    abs.f32 %tmp_f0, %m{k};",
+                "    max.f32 %am_lane, %am_lane, %tmp_f0;",
+                f"    max.f32 %as_lane, %as_lane, %s{k};",
+            ]
+        )
+
+    _emit_v3_lowbias32(lines, "%rng_s", "%idx0")
+    if stochastic_rounding:
+        _emit_bf16x2_sr_pack(lines, "%pnew0", "%pnew1", "%rng_s", "%o01", stochastic=True, use_hw_cvt_rs=hw_rs)
+        _emit_v3_prng_next(lines, "%rng_s", "%rng_u0")
+        _emit_bf16x2_sr_pack(lines, "%pnew2", "%pnew3", "%rng_u0", "%o23", stochastic=True, use_hw_cvt_rs=hw_rs)
+    else:
+        _emit_bf16x2_sr_pack(lines, "%pnew0", "%pnew1", "%rng_s", "%o01", stochastic=False, use_hw_cvt_rs=hw_rs)
+        _emit_bf16x2_sr_pack(lines, "%pnew2", "%pnew3", "%rng_s", "%o23", stochastic=False, use_hw_cvt_rs=hw_rs)
+
+    lines.extend(
+        [
+            "    @!%p_full bra.uni TAIL_STORE;",
+            "    st.global.v2.u32 [%rd_p_lane], {%o01, %o23};",
+            "    bra.uni AFTER_STORE;",
+            "TAIL_STORE:",
+            "    mov.b32 {%sr_h0, %sr_h1}, %o01;",
+            "    @%p_valid0 st.global.u16 [%rd_p_lane + 0], %sr_h0;",
+            "    @%p_valid1 st.global.u16 [%rd_p_lane + 2], %sr_h1;",
+            "    mov.b32 {%sr_h0, %sr_h1}, %o23;",
+            "    @%p_valid2 st.global.u16 [%rd_p_lane + 4], %sr_h0;",
+            "    @%p_valid3 st.global.u16 [%rd_p_lane + 6], %sr_h1;",
+            "AFTER_STORE:",
+            "",
+            "    mov.f32 %sm_new, %am_lane;",
+            "    mov.f32 %s_max, %as_lane;",
+        ]
+    )
+    for off in (16, 8, 4, 2, 1):
+        lines.append(f"    shfl.sync.bfly.b32 %shfl_v, %sm_new, {off}, 31, 0xffffffff;")
+        lines.append("    max.f32 %sm_new, %sm_new, %shfl_v;")
+        lines.append(f"    shfl.sync.bfly.b32 %shfl_v, %s_max, {off}, 31, 0xffffffff;")
+        lines.append("    max.f32 %s_max, %s_max, %shfl_v;")
+
+    lines.extend(
+        [
+            "    mul.f32 %sv_new, %s_max, %s_max;",
+            "    setp.gt.f32 %p_mpos, %sm_new, 0f04000000;",
+            "    max.f32 %tmp_f1, %sm_new, 0f04000000;",
+            "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f1;",
+            "    selp.f32 %inv_sm, %tmp_f0, 0f00000000, %p_mpos;",
+            "    setp.gt.f32 %p_spos, %s_max, 0f04000000;",
+            "    max.f32 %tmp_f1, %s_max, 0f04000000;",
+            "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f1;",
+            "    selp.f32 %inv_s_max, %tmp_f0, 0f00000000, %p_spos;",
+            "    mul.f32 %s_scale_n, %tmp_f1, %s_inv_bc2_n;",
+            "    rcp.approx.ftz.f32 %tmp_f0, %s_scale_n;",
+            "    mul.f32 %eps_hat, %eps, %tmp_f0;",
+            "",
+        ]
+    )
+
+    for k in range(4):
+        lines.extend(
+            [
+                f"    mul.f32 %un{k}, %m{k}, %inv_sm;",
+                f"    fma.rn.f32 %tmp_f0, %un{k}, 0f41800000, 0f41800000;",
+                f"    cvt.rzi.u32.f32 %bin{k}, %tmp_f0;",
+                f"    min.u32 %bin{k}, %bin{k}, 31;",
+            ]
+        )
+    for k in range(4):
+        lines.extend(
+            [
+                f"    shl.b32 %sm_off, %bin{k}, 3;",
+                "    add.u32 %sm_addr, %sm_m_base, %sm_off;",
+                f"    ld.shared.v2.u32 {{%qm{k}, %tmp_u0}}, [%sm_addr];",
+                f"    mov.b32 %mv{k}, %tmp_u0;",
+            ]
+        )
+    lines.append("    mov.u32 %mq_pack, 0;")
+    for k in range(4):
+        lines.extend(
+            [
+                f"    setp.ge.f32 %p_b0, %un{k}, %mv{k};",
+                f"    add.u32 %tmp_u0, %qm{k}, 1;",
+                f"    selp.u32 %qm{k}, %tmp_u0, %qm{k}, %p_b0;",
+                f"    selp.u32 %qm{k}, %qm{k}, 7, %p_mpos;",
+                f"    shl.b32 %tmp_u0, %qm{k}, {4 * k};" if k > 0 else "    mov.u32 %tmp_u0, %qm0;",
+                "    or.b32 %mq_pack, %mq_pack, %tmp_u0;",
+            ]
+        )
+
+    for k in range(4):
+        lines.extend(
+            [
+                f"    mul.f32 %un{k}, %s{k}, %inv_s_max;",
+                f"    mov.b32 %tmp_u0, %un{k};",
+                "    shr.u32 %tmp_u0, %tmp_u0, 21;",
+                f"    sub.s32 %sbin{k}, %tmp_u0, 480;",
+                f"    max.s32 %sbin{k}, %sbin{k}, 0;",
+                f"    min.s32 %sbin{k}, %sbin{k}, 27;",
+            ]
+        )
+    for k in range(4):
+        lines.extend(
+            [
+                f"    shl.b32 %sm_off, %sbin{k}, 4;",
+                "    add.u32 %sm_addr, %sm_v_base, %sm_off;",
+                f"    ld.shared.v4.u32 {{%qv{k}, %tmp_u1, %tmp_u2, %tmp_u3}}, [%sm_addr];",
+                f"    mov.b32 %sa{k}, %tmp_u1;",
+                f"    mov.b32 %sb{k}, %tmp_u2;",
+                f"    mov.b32 %sc{k}, %tmp_u3;",
+            ]
+        )
+    lines.append("    mov.u32 %vq_pack, 0;")
+    for k in range(4):
+        _emit_v3_prng_next(lines, "%rng_s", "%rng_u0")
+        lines.extend(
+            [
+                f"    setp.ge.f32 %p_b0, %un{k}, %sb{k};",
+                f"    add.u32 %tmp_u0, %qv{k}, 1;",
+                f"    selp.u32 %qv{k},  %tmp_u0, %qv{k},  %p_b0;",
+                f"    selp.f32 %qlo{k}, %sb{k},  %sa{k},  %p_b0;",
+                f"    selp.f32 %qhi{k}, %sc{k},  %sb{k},  %p_b0;",
+                "    and.b32 %tmp_u0, %rng_u0, 0x007FFFFF;",
+                "    or.b32  %tmp_u0, %tmp_u0, 0x3F800000;",
+                "    mov.b32 %u_12, %tmp_u0;",
+                f"    add.f32 %a_lo, %qlo{k}, %eps_hat;",
+                f"    sub.f32 %tmp_f0, %qhi{k}, %un{k};",
+                "    mul.f32 %tmp_f1, %a_lo, %tmp_f0;",
+                f"    add.f32 %a_v, %un{k}, %eps_hat;",
+                f"    sub.f32 %tmp_f2, %qhi{k}, %qlo{k};",
+                "    mul.f32 %tmp_f2, %a_v, %tmp_f2;",
+                "    setp.gt.f32 %p_pos, %tmp_f2, 0f00000000;",
+                "    neg.f32 %neg_f2, %tmp_f2;",
+                "    fma.rn.f32 %tmp_f3, %u_12, %tmp_f2, %neg_f2;",
+                "    setp.ge.f32 %p_up, %tmp_f3, %tmp_f1;",
+                "    and.pred %p_up, %p_up, %p_pos;",
+                f"    add.u32 %tmp_u0, %qv{k}, 1;",
+                f"    selp.u32 %qv{k}, %tmp_u0, %qv{k}, %p_up;",
+                f"    selp.u32 %qv{k}, %qv{k}, 0, %p_spos;",
+                f"    shl.b32 %tmp_u0, %qv{k}, {4 * k};" if k > 0 else "    mov.u32 %tmp_u0, %qv0;",
+                "    or.b32 %vq_pack, %vq_pack, %tmp_u0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "    shl.b32 %tmp_u0, %blk_id, 6;",
+            "    shl.b32 %tmp_u1, %lane, 1;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    cvt.u16.u32 %mq_u16, %mq_pack;",
+            "    add.u64 %rd_c, %rd_mq, %tmp_rd0; st.global.u16 [%rd_c], %mq_u16;",
+            "    cvt.u16.u32 %vq_u16, %vq_pack;",
+            "    add.u64 %rd_c, %rd_vq, %tmp_rd0; st.global.u16 [%rd_c], %vq_u16;",
+            "",
+            "    setp.eq.u32 %p_l0, %lane, 0;",
+            "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
+            "    add.u64 %rd_c, %rd_sm, %tmp_rd0; @%p_l0 st.global.f32 [%rd_c], %sm_new;",
+            "    add.u64 %rd_c, %rd_sv, %tmp_rd0; @%p_l0 st.global.f32 [%rd_c], %sv_new;",
+        ]
+    )
+    if int(blocks_per_warp) > 1:
+        if multi_tensor:
+            lines.extend(
+                [
+                    "    add.u32 %g_blk, %g_blk, 1;",
+                    "    setp.lt.u32 %p_loop, %g_blk, %blk_end_w;",
+                    "    @%p_loop bra.uni BLK_LOOP;",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "    add.u32 %blk_id, %blk_id, 1;",
+                    "    setp.lt.u32 %p_loop, %blk_id, %blk_end_w;",
+                    "    @%p_loop bra.uni BLK_LOOP;",
+                ]
+            )
+    lines.extend(
+        [
+            "EXIT:",
+            "    ret;",
+            "}",
+            "",
+        ]
+    )
+    return kname, "\n".join(lines)
+
+
+def _emit_v4_pcg_lcg_step(lines: list[str], state_reg: str) -> None:
+    """Single-``IMAD`` 32-bit PCG-LCG step (full 2^32 period; top 23 bits via ``>> 9``)."""
+    lines.append(f"    mad.lo.u32 {state_reg}, {state_reg}, 747796405, 2891336453;")
+
+
+def generate_zipsr_v4_ptx(
+    *,
+    target: str,
+    stochastic_rounding: bool = True,
+    use_hw_cvt_rs: bool | None = None,
+    multi_tensor: bool = False,
+    blocks_per_warp: int = ZIPSR_V3_BLOCKS_PER_WARP,
+    use_pdl: bool = True,
+    scalar_abi: str = "sleek",
+) -> tuple[str, str]:
+    """Generate clean-room ``v4`` Blackwell-native ``.f32x2`` + ``redux.sync.max.u32`` + PDL PTX 8.8.
+
+    Builds on ``v3`` with five Blackwell-native optimizations verified via ``ptxas`` SASS, ``ncu``, and ``nsys``:
+      1. Native PTX 8.8 ``.f32x2`` vector SIMD (``FMUL2``/``FFMA2``/``FADD2`` — 38 packed ops on ``sm_100a``/``sm_100f``,
+         auto-lowering cleanly to scalar FP32 on ``sm_120a``) across AdamW moments, weight update, NF4 scaling, and
+         division-free preconditioner-space ``v`` stochastic rounding.
+      2. Single-instruction hardware warp max reduction (``redux.sync.max.u32`` -> ``CREDUX.MAX`` on ``sm_100*``,
+         ``REDUX`` on ``sm_120a``), replacing ``10 SHFL.BFLY + 10 FMNMX`` (20 insts -> 2 insts, bit-exact on
+         non-negative IEEE-754 floats).
+      3. Blackwell Programmatic Dependent Launch (PDL): CTA-local shared-memory O(1) LUT setup and ``bar.sync 0``
+         execute before ``griddepcontrol.wait`` (``ACQBULK``), overlapping kernel dispatch & prologue with the
+         upstream kernel's tail; single-site ``griddepcontrol.launch_dependents`` (``PREEXIT``) on the active path
+         keeps ``R2UR = 0`` and ``48`` registers on ``sm_100*`` (``40`` registers / ``91.3%`` occ on ``sm_120a``).
+      4. Scaled-domain NF4 O(1) LUT (``16*mid + 16``, eliminating ``FMUL`` + ``4x SEL(..., 7)``), exact zero-guard
+         ``v`` SR (``>`` eliminating ``4x FSETP.GT`` + ``4x SEL(..., 0)``), hoisted ``eps / sqrt(inv_bc2_next)``
+         (``-1 MUFU.RCP``), and dropped redundant ``max(v, 0)``.
+      5. ``lowbias32`` per-block seed + single-``IMAD`` PCG-LCG PRNG with ``LEA.HI`` 23-bit IEEE uniform synthesis
+         and 2x2 interleaved ``LDS.128`` scheduling (retaining zero-bank-conflict ``SHFL.IDX`` dequantization).
+    """
+    hw_rs = sq.supports_hw_bf16_sr(target) if use_hw_cvt_rs is None else bool(use_hw_cvt_rs)
+    if hw_rs and not sq.supports_hw_bf16_sr(target):
+        hw_rs = False
+    tables = _build_zipsr_v3_o1_tables()
+    m_mid_scaled = (
+        np.asarray(tables["m_mid"], dtype=np.float32) * np.float32(16.0) + np.float32(16.0)
+    ).astype(np.float32)
+    if scalar_abi not in ("sleek", "plugin_0d"):
+        raise ValueError(f"Unsupported scalar_abi {scalar_abi!r}; expected 'sleek' or 'plugin_0d'")
+    is_plug = scalar_abi == "plugin_0d"
+    mt_tag = "_mt" if multi_tensor else ""
+    pdl_tag = "_pdl" if use_pdl else ""
+    abi_tag = "_plug0d" if is_plug else ""
+    kname = (
+        f"sleek_zipsr_v4_k{int(blocks_per_warp)}{mt_tag}{pdl_tag}{abi_tag}"
+        f"_bfloat16_bfloat16_srw{int(stochastic_rounding)}_hw{int(hw_rs)}"
+    )
+
+    def _u32_init(vals: list[int]) -> str:
+        return ", ".join(str(int(v)) for v in vals)
+
+    lines: list[str] = [
+        ".version 8.8",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".const .align 16 .f32 c_nf4[16]     = {{{_f32_const_init(tables['nf4'])}}};",
+        f".const .align 16 .f32 c_v[16]       = {{{_f32_const_init(tables['v_cb'])}}};",
+        f".const .align 16 .u32 c_m_cand[32]  = {{{_u32_init(tables['m_cand'])}}};",
+        f".const .align 16 .f32 c_m_mids[32]  = {{{_f32_const_init(m_mid_scaled)}}};",
+        f".const .align 16 .u32 c_v_c[32]     = {{{_u32_init(tables['v_c'])}}};",
+        f".const .align 16 .f32 c_v_s0[32]    = {{{_f32_const_init(tables['v_s0'])}}};",
+        f".const .align 16 .f32 c_v_s1[32]    = {{{_f32_const_init(tables['v_s1'])}}};",
+        f".const .align 16 .f32 c_v_s2[32]    = {{{_f32_const_init(tables['v_s2'])}}};",
+        "",
+        f".visible .entry {kname}(",
+    ]
+    scalar_params = (
+        [
+            "    .param .u64 p_lr,",
+            "    .param .u64 p_inv_bc1,",
+            "    .param .u64 p_inv_bc2,",
+            "    .param .u64 p_step_f32,",
+        ]
+        if is_plug
+        else [
+            "    .param .u64 p_lr,",
+            "    .param .u64 p_inv_bc1,",
+            "    .param .u64 p_inv_bc2,",
+            "    .param .u64 p_inv_bc2_next,",
+            "    .param .u64 p_clip_scale,",
+            "    .param .u64 p_step_u32,",
+        ]
+    )
+    if multi_tensor:
+        lines.extend(
+            [
+                "    .param .u64 p_desc,",
+                "    .param .u64 p_blk_ends,",
+                "    .param .u32 p_num_tensors,",
+                "    .param .u32 p_total_blocks,",
+                *scalar_params,
+                "    .param .u32 p_seed,",
+                "    .param .f32 p_wd,",
+                "    .param .f32 p_b1,",
+                "    .param .f32 p_b2,",
+                "    .param .f32 p_eps",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    .param .u64 p_param,",
+                "    .param .u64 p_grad,",
+                "    .param .u64 p_mq,",
+                "    .param .u64 p_vq,",
+                "    .param .u64 p_sm,",
+                "    .param .u64 p_sv,",
+                *scalar_params,
+                "    .param .u32 p_numel,",
+                "    .param .u32 p_seed,",
+                "    .param .u32 p_param_id,",
+                "    .param .f32 p_wd,",
+                "    .param .f32 p_b1,",
+                "    .param .f32 p_b2,",
+                "    .param .f32 p_eps",
+            ]
+        )
+    lines.extend(
+        [
+            ") {",
+            "    .shared .align 16 .u32 sm_m[64];",
+            "    .shared .align 16 .u32 sm_v[128];",
+            "    .shared .align 16 .f32 sm_nf4[16];",
+            "    .shared .align 16 .f32 sm_v_deq[16];",
+            "    .reg .pred %p_full, %p_align, %p_valid<4>, %p_b0, %p_fin, %p_up, %p_mpos, %p_spos, %p_l0, %p_loop;",
+            "    .reg .b16 %sr_h0, %sr_h1, %rn_h0, %tmp_h0, %mq_u16, %vq_u16;",
+            "    .reg .b32 %p01, %p23, %g01, %g23, %o01, %o23, %rs_r;",
+            "    .reg .u32 %r_tid, %r_ctaid, %lane, %warp_local, %blk_start, %blk_end_w, %g_blk, %blk_id, %base, %idx0, %numel, %seed, %pid, %step, %rng_step, %rng_base;",
+            "    .reg .u32 %ntensors, %tot_blks, %bs_lo, %bs_hi, %bs_mid, %bs_val, %t_blk_start, %cur_t_end, %t_idx;",
+            "    .reg .u32 %mq_raw, %vq_raw, %mq_pack, %vq_pack, %nib<4>, %qm<4>, %qv<2>, %bin<4>, %tmp_u<4>, %rng_s, %rng_u0;",
+            "    .reg .s32 %sbin<2>;",
+            "    .reg .u64 %rd_desc, %rd_ends, %rd_p, %rd_g, %rd_mq, %rd_vq, %rd_sm, %rd_sv, %rd_sc, %rd_c, %tmp_rd0, %rd_p_lane, %rd_g_lane;",
+            "    .reg .b64 %v_p01, %v_p23, %v_g01, %v_g23, %v_mold01, %v_mold23, %v_vold01, %v_vold23;",
+            "    .reg .b64 %v_m01, %v_m23, %v_v01, %v_v23, %v_s01, %v_s23, %v_invd01, %v_invd23, %v_pnew01, %v_pnew23;",
+            "    .reg .b64 %v_k0, %v_k1, %v_c16, %v_c1, %v_un, %v_qlo, %v_qhi, %v_alo, %v_av, %v_d1, %v_d2, %v_num, %v_den, %v_u12, %v_lhs, %v_eh;",
+            "    .reg .f32 %lut_nf4, %lut_v, %lut_m_mid, %lut_v_s0, %lut_v_s1, %lut_v_s2;",
+            "    .reg .u32 %lut_m_cand, %lut_v_c, %sm_off, %sm_m_base, %sm_v_base, %sm_addr;",
+            "    .reg .f32 %lr, %inv_bc1, %inv_bc2, %inv_bc2_n, %s_inv_bc2, %eps_over_sbc2n;",
+            "    .reg .f32 %clip_s, %wd, %b1, %b2, %one_m_b1_c, %one_m_b2_c2, %b1_sm, %b2_sv, %neg_lr_inv_bc1, %eps, %eps_hat, %decay;",
+            "    .reg .f32 %sm_old, %sv_old, %sm_new, %sv_new, %s_max, %inv_sm16, %inv_s_max;",
+            "    .reg .f32 %p<4>, %g<4>, %m<4>, %s<4>, %mold<4>, %vold<4>, %pnew<4>, %smv<4>, %mv<4>, %sa<2>, %sb<2>, %sc<2>, %qlo<2>, %qhi<2>;",
+            "    .reg .f32 %am_lane, %as_lane, %inv_d<4>, %u_12, %u_12b, %tmp_f<4>;",
+            "",
+            "    mov.u32 %r_tid, %tid.x;",
+            "    mov.u32 %r_ctaid, %ctaid.x;",
+            "    and.b32 %lane, %r_tid, 31;",
+            "    shr.u32 %warp_local, %r_tid, 5;",
+            "",
+            "    setp.lt.u32 %p_l0, %r_tid, 32;",
+            "    @!%p_l0 bra SKIP_SM_INIT;",
+            "    shl.b32 %tmp_u0, %r_tid, 2;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    mov.u64 %rd_c, c_m_cand; add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.u32 %lut_m_cand, [%rd_c];",
+            "    mov.u64 %rd_c, c_m_mids; add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_m_mid,  [%rd_c];",
+            "    mov.u64 %rd_c, c_v_c;    add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.u32 %lut_v_c,    [%rd_c];",
+            "    mov.u64 %rd_c, c_v_s0;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v_s0,   [%rd_c];",
+            "    mov.u64 %rd_c, c_v_s1;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v_s1,   [%rd_c];",
+            "    mov.u64 %rd_c, c_v_s2;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v_s2,   [%rd_c];",
+            "    mov.u32 %sm_m_base, sm_m;",
+            "    mov.u32 %sm_v_base, sm_v;",
+            "    shl.b32 %sm_off, %r_tid, 3;",
+            "    add.u32 %sm_addr, %sm_m_base, %sm_off;",
+            "    mov.b32 %tmp_u1, %lut_m_mid;",
+            "    st.shared.v2.u32 [%sm_addr], {%lut_m_cand, %tmp_u1};",
+            "    shl.b32 %sm_off, %r_tid, 4;",
+            "    add.u32 %sm_addr, %sm_v_base, %sm_off;",
+            "    mov.b32 %tmp_u1, %lut_v_s0;",
+            "    mov.b32 %tmp_u2, %lut_v_s1;",
+            "    mov.b32 %tmp_u3, %lut_v_s2;",
+            "    st.shared.v4.u32 [%sm_addr], {%lut_v_c, %tmp_u1, %tmp_u2, %tmp_u3};",
+            "    setp.lt.u32 %p_l0, %r_tid, 16;",
+            "    @!%p_l0 bra SKIP_SM_INIT;",
+            "    mov.u64 %rd_c, c_nf4; add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_nf4, [%rd_c];",
+            "    mov.u64 %rd_c, c_v;   add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_v,   [%rd_c];",
+            "    mov.u32 %sm_addr, sm_nf4;   add.u32 %sm_addr, %sm_addr, %tmp_u0; st.shared.f32 [%sm_addr], %lut_nf4;",
+            "    mov.u32 %sm_addr, sm_v_deq; add.u32 %sm_addr, %sm_addr, %tmp_u0; st.shared.f32 [%sm_addr], %lut_v;",
+            "SKIP_SM_INIT:",
+            "    bar.sync 0;",
+            "    mov.u32 %sm_m_base, sm_m;",
+            "    mov.u32 %sm_v_base, sm_v;",
+            "    shl.b32 %tmp_u0, %r_ctaid, 2;",
+            "    add.u32 %tmp_u0, %tmp_u0, %warp_local;",
+            f"    mul.lo.u32 %blk_start, %tmp_u0, {int(blocks_per_warp)};"
+            if int(blocks_per_warp) > 1
+            else "    mov.u32 %blk_start, %tmp_u0;",
+            f"    add.u32 %blk_end_w, %blk_start, {int(blocks_per_warp)};",
+            "    and.b32 %tmp_u0, %lane, 15;",
+            "    shl.b32 %tmp_u0, %tmp_u0, 2;",
+            "    mov.u32 %sm_addr, sm_nf4;   add.u32 %sm_addr, %sm_addr, %tmp_u0; ld.shared.f32 %lut_nf4, [%sm_addr];",
+            "    mov.u32 %sm_addr, sm_v_deq; add.u32 %sm_addr, %sm_addr, %tmp_u0; ld.shared.f32 %lut_v,   [%sm_addr];",
+        ]
+    )
+    if multi_tensor:
+        lines.extend(
+            [
+                "    ld.param.u32 %tot_blks, [p_total_blocks];",
+                "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
+                "    @%p_l0 bra.uni EARLY_EXIT;",
+                "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u32 %numel, [p_numel];",
+                "    add.u32 %tmp_u0, %numel, 127;",
+                "    shr.u32 %tot_blks, %tmp_u0, 7;",
+                "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
+                "    @%p_l0 bra.uni EARLY_EXIT;",
+                "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    ld.param.u32 %seed, [p_seed];",
+            "    ld.param.f32 %wd, [p_wd];",
+            "    ld.param.f32 %b1, [p_b1];",
+            "    ld.param.f32 %b2, [p_b2];",
+            "    ld.param.f32 %eps, [p_eps];",
+        ]
+    )
+    if use_pdl:
+        lines.append("    griddepcontrol.wait;")
+
+    if is_plug:
+        # Plugin 0-D scalar ABI: inv_bc2_t = 1/sqrt(1 - beta2^t), step_t = float32(step - 1), clip_scale = 1.0
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_sc, [p_lr];       ld.global.f32 %lr, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc1];  ld.global.f32 %inv_bc1, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc2];  ld.global.f32 %s_inv_bc2, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_step_f32]; ld.global.f32 %tmp_f0, [%rd_sc];",
+                "    cvt.rni.u32.f32 %step, %tmp_f0;",
+                "    add.u32 %step, %step, 1;",
+                "    sub.f32 %one_m_b1_c, 0f3F800000, %b1;",
+                "    sub.f32 %one_m_b2_c2, 0f3F800000, %b2;",
+                "    mul.f32 %tmp_f0, %lr, %wd;",
+                "    sub.f32 %decay, 0f3F800000, %tmp_f0;",
+                "    mul.f32 %neg_lr_inv_bc1, %lr, %inv_bc1;",
+                "    neg.f32 %neg_lr_inv_bc1, %neg_lr_inv_bc1;",
+                "    mul.f32 %tmp_f0, %s_inv_bc2, %s_inv_bc2;",
+                "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                "    sub.f32 %tmp_f0, 0f3F800000, %tmp_f0;",
+                "    mul.f32 %tmp_f0, %tmp_f0, %b2;",
+                "    sub.f32 %tmp_f0, 0f3F800000, %tmp_f0;",
+                "    max.f32 %tmp_f0, %tmp_f0, 0f0D800000;",
+                "    sqrt.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                "    mul.f32 %eps_over_sbc2n, %eps, %tmp_f0;",
+                "    mul.lo.u32 %tmp_u0, %step, 0x9E3779B1;",
+                "    xor.b32 %rng_step, %seed, %tmp_u0;",
+                "    mov.f32 %tmp_f0, 0f41800000;",
+                "    mov.b64 %v_c16, {%tmp_f0, %tmp_f0};",
+                "    mov.f32 %tmp_f1, 0f3F800000;",
+                "    mov.b64 %v_c1, {%tmp_f1, %tmp_f1};",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_sc, [p_lr];           ld.global.f32 %lr, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc1];      ld.global.f32 %inv_bc1, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc2];      ld.global.f32 %inv_bc2, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc2_next]; ld.global.f32 %inv_bc2_n, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_clip_scale];   ld.global.f32 %clip_s, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_step_u32];     ld.global.u32 %step, [%rd_sc];",
+                "    sub.f32 %tmp_f0, 0f3F800000, %b1;",
+                "    mul.f32 %one_m_b1_c, %tmp_f0, %clip_s;",
+                "    sub.f32 %tmp_f0, 0f3F800000, %b2;",
+                "    mul.f32 %tmp_f1, %clip_s, %clip_s;",
+                "    mul.f32 %one_m_b2_c2, %tmp_f0, %tmp_f1;",
+                "    mul.f32 %tmp_f0, %lr, %wd;",
+                "    sub.f32 %decay, 0f3F800000, %tmp_f0;",
+                "    mul.f32 %neg_lr_inv_bc1, %lr, %inv_bc1;",
+                "    neg.f32 %neg_lr_inv_bc1, %neg_lr_inv_bc1;",
+                "    sqrt.approx.ftz.f32 %s_inv_bc2, %inv_bc2;",
+                "    sqrt.approx.ftz.f32 %tmp_f0, %inv_bc2_n;",
+                "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                "    mul.f32 %eps_over_sbc2n, %eps, %tmp_f0;",
+                "    mul.lo.u32 %tmp_u0, %step, 0x9E3779B1;",
+                "    xor.b32 %rng_step, %seed, %tmp_u0;",
+                "    mov.f32 %tmp_f0, 0f41800000;",
+                "    mov.b64 %v_c16, {%tmp_f0, %tmp_f0};",
+                "    mov.f32 %tmp_f1, 0f3F800000;",
+                "    mov.b64 %v_c1, {%tmp_f1, %tmp_f1};",
+            ]
+        )
+
+    if multi_tensor:
+        lines.extend(
+            [
+                "    mov.u32 %g_blk, %blk_start;",
+                "    mov.u32 %cur_t_end, 0;",
+                "",
+                "BLK_LOOP:",
+                "    setp.lt.u32 %p_l0, %g_blk, %cur_t_end;",
+                "    @%p_l0 bra.uni SAME_TENSOR;",
+                "    ld.param.u64 %rd_ends, [p_blk_ends];",
+                "    ld.param.u32 %ntensors, [p_num_tensors];",
+                "    mov.u32 %bs_lo, 0;",
+                "    mov.u32 %bs_hi, %ntensors;",
+                "BS_LOOP:",
+                "    setp.ge.u32 %p_l0, %bs_lo, %bs_hi;",
+                "    @%p_l0 bra.uni BS_DONE;",
+                "    add.u32 %bs_mid, %bs_lo, %bs_hi;",
+                "    shr.u32 %bs_mid, %bs_mid, 1;",
+                "    mul.wide.u32 %tmp_rd0, %bs_mid, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.nc.u32 %bs_val, [%rd_c];",
+                "    setp.le.u32 %p_l0, %bs_val, %g_blk;",
+                "    add.u32 %tmp_u0, %bs_mid, 1;",
+                "    selp.u32 %bs_lo, %tmp_u0, %bs_lo, %p_l0;",
+                "    selp.u32 %bs_hi, %bs_hi, %bs_mid, %p_l0;",
+                "    bra.uni BS_LOOP;",
+                "BS_DONE:",
+                "    mov.u32 %t_idx, %bs_lo;",
+                "    mul.wide.u32 %tmp_rd0, %t_idx, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.nc.u32 %cur_t_end, [%rd_c];",
+                "SAME_TENSOR:",
+                "    ld.param.u64 %rd_desc, [p_desc];",
+                "    mul.wide.u32 %tmp_rd0, %t_idx, 64;",
+                "    add.u64 %rd_c, %rd_desc, %tmp_rd0;",
+                "    ld.global.nc.v2.u64 {%rd_p, %rd_g}, [%rd_c + 0];",
+                "    ld.global.nc.v2.u64 {%rd_mq, %rd_vq}, [%rd_c + 16];",
+                "    ld.global.nc.v2.u64 {%rd_sm, %rd_sv}, [%rd_c + 32];",
+                "    ld.global.nc.v4.u32 {%t_blk_start, %numel, %pid, %tmp_u0}, [%rd_c + 48];",
+                "    or.b64 %tmp_rd0, %rd_p, %rd_g;",
+                "    cvt.u32.u64 %tmp_u0, %tmp_rd0;",
+                "    and.b32 %tmp_u0, %tmp_u0, 7;",
+                "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+                "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
+                "    xor.b32 %rng_base, %rng_step, %tmp_u1;",
+                "    sub.u32 %blk_id, %g_blk, %t_blk_start;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_p, [p_param];",
+                "    ld.param.u64 %rd_g, [p_grad];",
+                "    ld.param.u64 %rd_mq, [p_mq];",
+                "    ld.param.u64 %rd_vq, [p_vq];",
+                "    ld.param.u64 %rd_sm, [p_sm];",
+                "    ld.param.u64 %rd_sv, [p_sv];",
+                "    ld.param.u32 %pid, [p_param_id];",
+                "    or.b64 %tmp_rd0, %rd_p, %rd_g;",
+                "    cvt.u32.u64 %tmp_u0, %tmp_rd0;",
+                "    and.b32 %tmp_u0, %tmp_u0, 7;",
+                "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+                "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
+                "    xor.b32 %rng_base, %rng_step, %tmp_u1;",
+                "    mov.u32 %blk_id, %blk_start;",
+                "",
+                "BLK_LOOP:",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    shl.b32 %base, %blk_id, 7;",
+            "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
+            "    add.u64 %rd_c, %rd_sm, %tmp_rd0; ld.global.f32 %sm_old, [%rd_c];",
+            "    add.u64 %rd_c, %rd_sv, %tmp_rd0; ld.global.f32 %sv_old, [%rd_c];",
+            "    mul.f32 %b1_sm, %b1, %sm_old;",
+            "    mul.f32 %b2_sv, %b2, %sv_old;",
+            "    shl.b32 %tmp_u0, %blk_id, 6;",
+            "    shl.b32 %tmp_u1, %lane, 1;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    add.u64 %rd_c, %rd_mq, %tmp_rd0; ld.global.u16 %mq_u16, [%rd_c]; cvt.u32.u16 %mq_raw, %mq_u16;",
+            "    add.u64 %rd_c, %rd_vq, %tmp_rd0; ld.global.u16 %vq_u16, [%rd_c]; cvt.u32.u16 %vq_raw, %vq_u16;",
+            "",
+            "    shl.b32 %tmp_u0, %lane, 2;",
+            "    add.u32 %idx0, %base, %tmp_u0;",
+            "    mul.wide.u32 %tmp_rd0, %idx0, 2;",
+            "    add.u64 %rd_p_lane, %rd_p, %tmp_rd0;",
+            "    add.u64 %rd_g_lane, %rd_g, %tmp_rd0;",
+            "",
+            "    add.u32 %tmp_u0, %base, 128;",
+            "    setp.le.u32 %p_full, %tmp_u0, %numel;",
+            "    and.pred %p_full, %p_full, %p_align;",
+            "    @!%p_full bra.uni TAIL_LOAD;",
+            "    ld.global.v2.u32 {%p01, %p23}, [%rd_p_lane];",
+            "    ld.global.v2.u32 {%g01, %g23}, [%rd_g_lane];",
+            "    shl.b32 %tmp_u0, %p01, 16;          mov.b32 %p0, %tmp_u0;",
+            "    and.b32 %tmp_u0, %p01, 0xFFFF0000;  mov.b32 %p1, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %p23, 16;          mov.b32 %p2, %tmp_u0;",
+            "    and.b32 %tmp_u0, %p23, 0xFFFF0000;  mov.b32 %p3, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %g01, 16;          mov.b32 %g0, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g01, 0xFFFF0000;  mov.b32 %g1, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %g23, 16;          mov.b32 %g2, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g23, 0xFFFF0000;  mov.b32 %g3, %tmp_u0;",
+            "    bra.uni AFTER_LOAD;",
+            "TAIL_LOAD:",
+        ]
+    )
+    for k in range(4):
+        lines.extend(
+            [
+                f"    add.u32 %tmp_u0, %idx0, {k};",
+                f"    setp.lt.u32 %p_valid{k}, %tmp_u0, %numel;",
+                f"    mov.f32 %p{k}, 0f00000000;",
+                f"    mov.f32 %g{k}, 0f00000000;",
+                "    mov.u16 %tmp_h0, 0;",
+                f"    @%p_valid{k} ld.global.u16 %tmp_h0, [%rd_p_lane + {2 * k}];",
+                f"    @%p_valid{k} cvt.f32.bf16 %p{k}, %tmp_h0;",
+                "    mov.u16 %tmp_h0, 0;",
+                f"    @%p_valid{k} ld.global.u16 %tmp_h0, [%rd_g_lane + {2 * k}];",
+                f"    @%p_valid{k} cvt.f32.bf16 %g{k}, %tmp_h0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "AFTER_LOAD:",
+            "    mov.b64 %v_g01, {%g0, %g1};",
+            "    mov.b64 %v_g23, {%g2, %g3};",
+            "    and.b32 %nib0, %mq_raw, 15;",
+            "    bfe.u32 %nib1, %mq_raw, 4, 4;",
+            "    bfe.u32 %nib2, %mq_raw, 8, 4;",
+            "    shr.u32 %nib3, %mq_raw, 12;",
+            "    shfl.sync.idx.b32 %mold0, %lut_nf4, %nib0, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold1, %lut_nf4, %nib1, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold2, %lut_nf4, %nib2, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold3, %lut_nf4, %nib3, 31, 0xffffffff;",
+            "    mov.b64 %v_mold01, {%mold0, %mold1};",
+            "    mov.b64 %v_mold23, {%mold2, %mold3};",
+            "    mov.b64 %v_k0, {%b1_sm, %b1_sm};",
+            "    mov.b64 %v_k1, {%one_m_b1_c, %one_m_b1_c};",
+            "    mul.rn.f32x2 %v_m01, %v_k0, %v_mold01;",
+            "    mul.rn.f32x2 %v_m23, %v_k0, %v_mold23;",
+            "    fma.rn.f32x2 %v_m01, %v_k1, %v_g01, %v_m01;",
+            "    fma.rn.f32x2 %v_m23, %v_k1, %v_g23, %v_m23;",
+            "    mul.rn.f32x2 %v_g01, %v_g01, %v_g01;",
+            "    mul.rn.f32x2 %v_g23, %v_g23, %v_g23;",
+            "    and.b32 %nib0, %vq_raw, 15;",
+            "    bfe.u32 %nib1, %vq_raw, 4, 4;",
+            "    bfe.u32 %nib2, %vq_raw, 8, 4;",
+            "    shr.u32 %nib3, %vq_raw, 12;",
+            "    shfl.sync.idx.b32 %vold0, %lut_v, %nib0, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold1, %lut_v, %nib1, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold2, %lut_v, %nib2, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %vold3, %lut_v, %nib3, 31, 0xffffffff;",
+            "    mov.b64 %v_vold01, {%vold0, %vold1};",
+            "    mov.b64 %v_vold23, {%vold2, %vold3};",
+            "    mov.b64 %v_k0, {%b2_sv, %b2_sv};",
+            "    mov.b64 %v_k1, {%one_m_b2_c2, %one_m_b2_c2};",
+            "    mul.rn.f32x2 %v_v01, %v_k0, %v_vold01;",
+            "    mul.rn.f32x2 %v_v23, %v_k0, %v_vold23;",
+            "    fma.rn.f32x2 %v_v01, %v_k1, %v_g01, %v_v01;",
+            "    fma.rn.f32x2 %v_v23, %v_k1, %v_g23, %v_v23;",
+            "    mov.b64 {%tmp_f0, %tmp_f1}, %v_v01;",
+            "    mov.b64 {%tmp_f2, %tmp_f3}, %v_v23;",
+            "    sqrt.approx.ftz.f32 %s0, %tmp_f0;",
+            "    sqrt.approx.ftz.f32 %s1, %tmp_f1;",
+            "    sqrt.approx.ftz.f32 %s2, %tmp_f2;",
+            "    sqrt.approx.ftz.f32 %s3, %tmp_f3;",
+            "    mov.b64 %v_s01, {%s0, %s1};",
+            "    mov.b64 %v_s23, {%s2, %s3};",
+            "    mov.b64 %v_k0, {%s_inv_bc2, %s_inv_bc2};",
+            "    mov.b64 %v_k1, {%eps, %eps};",
+            "    fma.rn.f32x2 %v_v01, %v_s01, %v_k0, %v_k1;",
+            "    fma.rn.f32x2 %v_v23, %v_s23, %v_k0, %v_k1;",
+            "    mov.b64 {%tmp_f0, %tmp_f1}, %v_v01;",
+            "    mov.b64 {%tmp_f2, %tmp_f3}, %v_v23;",
+            "    rcp.approx.ftz.f32 %inv_d0, %tmp_f0;",
+            "    rcp.approx.ftz.f32 %inv_d1, %tmp_f1;",
+            "    rcp.approx.ftz.f32 %inv_d2, %tmp_f2;",
+            "    rcp.approx.ftz.f32 %inv_d3, %tmp_f3;",
+            "    mov.b64 %v_invd01, {%inv_d0, %inv_d1};",
+            "    mov.b64 %v_invd23, {%inv_d2, %inv_d3};",
+            "    mul.rn.f32x2 %v_invd01, %v_m01, %v_invd01;",
+            "    mul.rn.f32x2 %v_invd23, %v_m23, %v_invd23;",
+            "    mov.b64 %v_p01, {%p0, %p1};",
+            "    mov.b64 %v_p23, {%p2, %p3};",
+            "    mov.b64 %v_k0, {%decay, %decay};",
+            "    mov.b64 %v_k1, {%neg_lr_inv_bc1, %neg_lr_inv_bc1};",
+            "    mul.rn.f32x2 %v_pnew01, %v_p01, %v_k0;",
+            "    mul.rn.f32x2 %v_pnew23, %v_p23, %v_k0;",
+            "    fma.rn.f32x2 %v_pnew01, %v_invd01, %v_k1, %v_pnew01;",
+            "    fma.rn.f32x2 %v_pnew23, %v_invd23, %v_k1, %v_pnew23;",
+            "    mov.b64 {%pnew0, %pnew1}, %v_pnew01;",
+            "    mov.b64 {%pnew2, %pnew3}, %v_pnew23;",
+            "    mov.b64 {%m0, %m1}, %v_m01;",
+            "    mov.b64 {%m2, %m3}, %v_m23;",
+            "    abs.f32 %tmp_f0, %m0; abs.f32 %tmp_f1, %m1; max.f32 %am_lane, %tmp_f0, %tmp_f1;",
+            "    abs.f32 %tmp_f2, %m2; abs.f32 %tmp_f3, %m3; max.f32 %tmp_f2, %tmp_f2, %tmp_f3;",
+            "    max.f32 %am_lane, %am_lane, %tmp_f2;",
+            "    max.f32 %as_lane, %s0, %s1; max.f32 %tmp_f0, %s2, %s3; max.f32 %as_lane, %as_lane, %tmp_f0;",
+        ]
+    )
+
+    _emit_v3_lowbias32(lines, "%rng_s", "%idx0")
+    if stochastic_rounding:
+        _emit_bf16x2_sr_pack(lines, "%pnew0", "%pnew1", "%rng_s", "%o01", stochastic=True, use_hw_cvt_rs=hw_rs)
+        _emit_v4_pcg_lcg_step(lines, "%rng_s")
+        lines.extend(
+            [
+                "    shr.u32 %tmp_u0, %rng_s, 16;",
+                "    xor.b32 %rng_u0, %rng_s, %tmp_u0;",
+            ]
+        )
+        _emit_bf16x2_sr_pack(lines, "%pnew2", "%pnew3", "%rng_u0", "%o23", stochastic=True, use_hw_cvt_rs=hw_rs)
+    else:
+        _emit_bf16x2_sr_pack(lines, "%pnew0", "%pnew1", "%rng_s", "%o01", stochastic=False, use_hw_cvt_rs=hw_rs)
+        _emit_bf16x2_sr_pack(lines, "%pnew2", "%pnew3", "%rng_s", "%o23", stochastic=False, use_hw_cvt_rs=hw_rs)
+
+    lines.extend(
+        [
+            "    @!%p_full bra.uni TAIL_STORE;",
+            "    st.global.v2.u32 [%rd_p_lane], {%o01, %o23};",
+            "    bra.uni AFTER_STORE;",
+            "TAIL_STORE:",
+            "    mov.b32 {%sr_h0, %sr_h1}, %o01;",
+            "    @%p_valid0 st.global.u16 [%rd_p_lane + 0], %sr_h0;",
+            "    @%p_valid1 st.global.u16 [%rd_p_lane + 2], %sr_h1;",
+            "    mov.b32 {%sr_h0, %sr_h1}, %o23;",
+            "    @%p_valid2 st.global.u16 [%rd_p_lane + 4], %sr_h0;",
+            "    @%p_valid3 st.global.u16 [%rd_p_lane + 6], %sr_h1;",
+            "AFTER_STORE:",
+            "",
+            "    mov.b32 %tmp_u0, %am_lane;",
+            "    redux.sync.max.u32 %tmp_u0, %tmp_u0, 0xffffffff;",
+            "    mov.b32 %sm_new, %tmp_u0;",
+            "    mov.b32 %tmp_u1, %as_lane;",
+            "    redux.sync.max.u32 %tmp_u1, %tmp_u1, 0xffffffff;",
+            "    mov.b32 %s_max, %tmp_u1;",
+            "",
+            "    mul.f32 %sv_new, %s_max, %s_max;",
+            "    setp.gt.f32 %p_mpos, %sm_new, 0f04000000;",
+            "    max.f32 %tmp_f1, %sm_new, 0f04000000;",
+            "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f1;",
+            "    mul.f32 %tmp_f0, %tmp_f0, 0f41800000;",
+            "    selp.f32 %inv_sm16, %tmp_f0, 0f00000000, %p_mpos;",
+            "    setp.gt.f32 %p_spos, %s_max, 0f04000000;",
+            "    max.f32 %tmp_f1, %s_max, 0f04000000;",
+            "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f1;",
+            "    selp.f32 %inv_s_max, %tmp_f0, 0f00000000, %p_spos;",
+            "    mul.f32 %eps_hat, %eps_over_sbc2n, %tmp_f0;",
+            "",
+            "    mov.b64 %v_k0, {%inv_sm16, %inv_sm16};",
+            "    fma.rn.f32x2 %v_m01, %v_m01, %v_k0, %v_c16;",
+            "    fma.rn.f32x2 %v_m23, %v_m23, %v_k0, %v_c16;",
+            "    mov.b64 {%smv0, %smv1}, %v_m01;",
+            "    mov.b64 {%smv2, %smv3}, %v_m23;",
+        ]
+    )
+    for k in range(4):
+        lines.extend(
+            [
+                f"    cvt.rzi.u32.f32 %bin{k}, %smv{k};",
+                f"    min.u32 %bin{k}, %bin{k}, 31;",
+            ]
+        )
+    for k in range(4):
+        lines.extend(
+            [
+                f"    shl.b32 %sm_off, %bin{k}, 3;",
+                "    add.u32 %sm_addr, %sm_m_base, %sm_off;",
+                f"    ld.shared.v2.u32 {{%qm{k}, %tmp_u0}}, [%sm_addr];",
+                f"    mov.b32 %mv{k}, %tmp_u0;",
+            ]
+        )
+    lines.append("    mov.u32 %mq_pack, 0;")
+    for k in range(4):
+        lines.extend(
+            [
+                f"    setp.ge.f32 %p_b0, %smv{k}, %mv{k};",
+                f"    add.u32 %tmp_u0, %qm{k}, 1;",
+                f"    selp.u32 %qm{k}, %tmp_u0, %qm{k}, %p_b0;",
+                f"    shl.b32 %tmp_u0, %qm{k}, {4 * k};" if k > 0 else "    mov.u32 %tmp_u0, %qm0;",
+                "    or.b32 %mq_pack, %mq_pack, %tmp_u0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    mov.b64 %v_k0, {%inv_s_max, %inv_s_max};",
+            "    mul.rn.f32x2 %v_s01, %v_s01, %v_k0;",
+            "    mul.rn.f32x2 %v_s23, %v_s23, %v_k0;",
+            "    mov.b64 %v_eh, {%eps_hat, %eps_hat};",
+            "    mov.b64 {%s0, %s1}, %v_s01;",
+            "    mov.b64 {%s2, %s3}, %v_s23;",
+            "    mov.u32 %vq_pack, 0;",
+        ]
+    )
+    for pair_idx in range(2):
+        k0 = 2 * pair_idx
+        k1 = 2 * pair_idx + 1
+        for loc, k in enumerate((k0, k1)):
+            lines.extend(
+                [
+                    f"    mov.b32 %tmp_u0, %s{k};",
+                    "    shr.u32 %tmp_u0, %tmp_u0, 21;",
+                    f"    sub.s32 %sbin{loc}, %tmp_u0, 480;",
+                    f"    max.s32 %sbin{loc}, %sbin{loc}, 0;",
+                    f"    min.s32 %sbin{loc}, %sbin{loc}, 27;",
+                    f"    shl.b32 %sm_off, %sbin{loc}, 4;",
+                    "    add.u32 %sm_addr, %sm_v_base, %sm_off;",
+                    f"    ld.shared.v4.u32 {{%qv{loc}, %tmp_u1, %tmp_u2, %tmp_u3}}, [%sm_addr];",
+                    f"    mov.b32 %sa{loc}, %tmp_u1;",
+                    f"    mov.b32 %sb{loc}, %tmp_u2;",
+                    f"    mov.b32 %sc{loc}, %tmp_u3;",
+                ]
+            )
+        for loc, k in enumerate((k0, k1)):
+            lines.extend(
+                [
+                    f"    setp.ge.f32 %p_b0, %s{k}, %sb{loc};",
+                    f"    add.u32 %tmp_u0, %qv{loc}, 1;",
+                    f"    selp.u32 %qv{loc}, %tmp_u0, %qv{loc}, %p_b0;",
+                    f"    selp.f32 %qlo{loc}, %sb{loc}, %sa{loc}, %p_b0;",
+                    f"    selp.f32 %qhi{loc}, %sc{loc}, %sb{loc}, %p_b0;",
+                ]
+            )
+        _emit_v4_pcg_lcg_step(lines, "%rng_s")
+        lines.extend(
+            [
+                "    shr.u32 %tmp_u0, %rng_s, 9;",
+                "    or.b32  %tmp_u0, %tmp_u0, 0x3F800000;",
+                "    mov.b32 %u_12, %tmp_u0;",
+            ]
+        )
+        _emit_v4_pcg_lcg_step(lines, "%rng_s")
+        lines.extend(
+            [
+                "    shr.u32 %tmp_u1, %rng_s, 9;",
+                "    or.b32  %tmp_u1, %tmp_u1, 0x3F800000;",
+                "    mov.b32 %u_12b, %tmp_u1;",
+                f"    mov.b64 %v_un, {{%s{k0}, %s{k1}}};",
+                "    mov.b64 %v_qlo, {%qlo0, %qlo1};",
+                "    mov.b64 %v_qhi, {%qhi0, %qhi1};",
+                "    add.rn.f32x2 %v_alo, %v_qlo, %v_eh;",
+                "    sub.rn.f32x2 %v_d1,  %v_qhi, %v_un;",
+                "    mul.rn.f32x2 %v_num, %v_alo, %v_d1;",
+                "    add.rn.f32x2 %v_av,  %v_un,  %v_eh;",
+                "    sub.rn.f32x2 %v_d2,  %v_qhi, %v_qlo;",
+                "    mul.rn.f32x2 %v_den, %v_av,  %v_d2;",
+                "    mov.b64 %v_u12, {%u_12, %u_12b};",
+                "    sub.rn.f32x2 %v_u12, %v_u12, %v_c1;",
+                "    mul.rn.f32x2 %v_lhs, %v_u12, %v_den;",
+                "    mov.b64 {%tmp_f0, %tmp_f1}, %v_lhs;",
+                "    mov.b64 {%tmp_f2, %tmp_f3}, %v_num;",
+                "    setp.gt.f32 %p_up, %tmp_f0, %tmp_f2;",
+                "    add.u32 %tmp_u0, %qv0, 1;",
+                "    selp.u32 %qv0, %tmp_u0, %qv0, %p_up;",
+                "    setp.gt.f32 %p_up, %tmp_f1, %tmp_f3;",
+                "    add.u32 %tmp_u0, %qv1, 1;",
+                "    selp.u32 %qv1, %tmp_u0, %qv1, %p_up;",
+                f"    shl.b32 %tmp_u0, %qv0, {4 * k0};" if k0 > 0 else "    mov.u32 %tmp_u0, %qv0;",
+                "    or.b32 %vq_pack, %vq_pack, %tmp_u0;",
+                f"    shl.b32 %tmp_u0, %qv1, {4 * k1};",
+                "    or.b32 %vq_pack, %vq_pack, %tmp_u0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "    shl.b32 %tmp_u0, %blk_id, 6;",
+            "    shl.b32 %tmp_u1, %lane, 1;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    cvt.u16.u32 %mq_u16, %mq_pack;",
+            "    add.u64 %rd_c, %rd_mq, %tmp_rd0; st.global.u16 [%rd_c], %mq_u16;",
+            "    cvt.u16.u32 %vq_u16, %vq_pack;",
+            "    add.u64 %rd_c, %rd_vq, %tmp_rd0; st.global.u16 [%rd_c], %vq_u16;",
+            "",
+            "    setp.eq.u32 %p_l0, %lane, 0;",
+            "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
+            "    add.u64 %rd_c, %rd_sm, %tmp_rd0; @%p_l0 st.global.f32 [%rd_c], %sm_new;",
+            "    add.u64 %rd_c, %rd_sv, %tmp_rd0; @%p_l0 st.global.f32 [%rd_c], %sv_new;",
+        ]
+    )
+    if int(blocks_per_warp) > 1:
+        idx_reg = "%g_blk" if multi_tensor else "%blk_id"
+        lines.extend(
+            [
+                f"    add.u32 {idx_reg}, {idx_reg}, 1;",
+                f"    setp.lt.u32 %p_loop, {idx_reg}, %blk_end_w;",
+                "    @%p_loop bra.uni BLK_LOOP;",
+            ]
+        )
+    if use_pdl:
+        lines.extend(
+            [
+                "    griddepcontrol.launch_dependents;",
+                "    ret;",
+                "EARLY_EXIT:",
+                "    ret;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "EARLY_EXIT:",
+                "    ret;",
+            ]
+        )
+    lines.extend(["}", ""])
+    return kname, "\n".join(lines)
+
+
+def _is_v3_fast_path(kernel_version: str, mode: str, dt_p: str, dt_g: str, sr_first_moment: bool) -> bool:
+    return (
+        kernel_version == "v3"
+        and mode == "zipsr"
+        and dt_p == "bfloat16"
+        and dt_g == "bfloat16"
+        and not sr_first_moment
+    )
+
+
+def _is_v4_fast_path(kernel_version: str, mode: str, dt_p: str, dt_g: str, sr_first_moment: bool) -> bool:
+    return (
+        kernel_version == "v4"
+        and mode == "zipsr"
+        and dt_p == "bfloat16"
+        and dt_g == "bfloat16"
+        and not sr_first_moment
+    )
+
+
+def _is_mt_fast_path(kernel_version: str, mode: str, dt_p: str, dt_g: str, sr_first_moment: bool) -> bool:
+    return _is_v4_fast_path(kernel_version, mode, dt_p, dt_g, sr_first_moment) or _is_v3_fast_path(
+        kernel_version, mode, dt_p, dt_g, sr_first_moment
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def compile_zipsr_v3_mt_cubin(
+    target: str,
+    stochastic_rounding: bool,
+    use_hw_cvt_rs: bool | None = None,
+    allow_spill: bool = False,
+    blocks_per_warp: int = ZIPSR_V3_BLOCKS_PER_WARP,
+) -> tuple[str, bytes, dict[str, int], str]:
+    """Pure-CPU compile & spill-check the capturable fused multi-tensor ``v3`` ZipSR kernel."""
+    kname, ptx = generate_zipsr_v3_ptx(
+        target=target,
+        stochastic_rounding=stochastic_rounding,
+        use_hw_cvt_rs=use_hw_cvt_rs,
+        multi_tensor=True,
+        blocks_per_warp=blocks_per_warp,
+    )
+    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill)
+    return kname, cubin, stats, ptx
+
+
+@functools.lru_cache(maxsize=32)
+def compile_zipsr_v4_mt_cubin(
+    target: str,
+    stochastic_rounding: bool,
+    use_hw_cvt_rs: bool | None = None,
+    allow_spill: bool = False,
+    blocks_per_warp: int = ZIPSR_V3_BLOCKS_PER_WARP,
+    use_pdl: bool = True,
+    scalar_abi: str = "sleek",
+) -> tuple[str, bytes, dict[str, int], str]:
+    """Pure-CPU compile, fence-lint, and spill-check the fused multi-tensor ``v4`` (``.f32x2`` + PDL) kernel."""
+    kname, ptx = generate_zipsr_v4_ptx(
+        target=target,
+        stochastic_rounding=stochastic_rounding,
+        use_hw_cvt_rs=use_hw_cvt_rs,
+        multi_tensor=True,
+        blocks_per_warp=blocks_per_warp,
+        use_pdl=use_pdl,
+        scalar_abi=scalar_abi,
+    )
+    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill, lint=True)
+    return kname, cubin, stats, ptx
+
+
 @functools.lru_cache(maxsize=64)
 def compile_zipsr_cubin(
     target: str,
@@ -501,18 +2411,59 @@ def compile_zipsr_cubin(
     sr_first_moment: bool,
     use_hw_cvt_rs: bool | None = None,
     allow_spill: bool = False,
+    kernel_version: str = "v4",
+    use_pdl: bool = True,
+    scalar_abi: str = "sleek",
 ) -> tuple[str, bytes, dict[str, int], str]:
-    """Pure-CPU compile & spill-check a ZipSR-AdamW kernel for any Blackwell target."""
-    kname, ptx = generate_zipsr_ptx(
-        target=target,
-        dt_p=dt_p,
-        dt_g=dt_g,
-        mode=mode,
-        stochastic_rounding=stochastic_rounding,
-        sr_first_moment=sr_first_moment,
-        use_hw_cvt_rs=use_hw_cvt_rs,
-    )
-    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill)
+    """Pure-CPU compile & spill-check a ZipSR-AdamW kernel for any Blackwell target.
+
+    ``kernel_version="v4"`` (default) selects the Blackwell-native ``.f32x2`` + ``redux.sync.max.u32`` +
+    PDL + O(1) LUT kernel for BF16/BF16 ``mode="zipsr"`` (``sr_first_moment=False``) and falls back
+    cleanly to ``"v1"`` for other dtypes/modes. Pass ``"v3"``, ``"v2"``, or ``"v1"`` for exact ablations.
+    """
+    if kernel_version not in ("v1", "v2", "v3", "v4"):
+        raise ValueError(f"Unsupported kernel_version {kernel_version!r}; expected 'v1', 'v2', 'v3', or 'v4'")
+    do_lint = False
+    if _is_v4_fast_path(kernel_version, mode, dt_p, dt_g, sr_first_moment):
+        kname, ptx = generate_zipsr_v4_ptx(
+            target=target,
+            stochastic_rounding=stochastic_rounding,
+            use_hw_cvt_rs=use_hw_cvt_rs,
+            multi_tensor=False,
+            use_pdl=use_pdl,
+            scalar_abi=scalar_abi,
+        )
+        do_lint = True
+    elif _is_v3_fast_path(kernel_version, mode, dt_p, dt_g, sr_first_moment):
+        kname, ptx = generate_zipsr_v3_ptx(
+            target=target,
+            stochastic_rounding=stochastic_rounding,
+            use_hw_cvt_rs=use_hw_cvt_rs,
+            multi_tensor=False,
+        )
+    elif (
+        kernel_version == "v2"
+        and mode == "zipsr"
+        and dt_p == "bfloat16"
+        and dt_g == "bfloat16"
+        and not sr_first_moment
+    ):
+        kname, ptx = generate_zipsr_v2_ptx(
+            target=target,
+            stochastic_rounding=stochastic_rounding,
+            use_hw_cvt_rs=use_hw_cvt_rs,
+        )
+    else:
+        kname, ptx = generate_zipsr_ptx(
+            target=target,
+            dt_p=dt_p,
+            dt_g=dt_g,
+            mode=mode,
+            stochastic_rounding=stochastic_rounding,
+            sr_first_moment=sr_first_moment,
+            use_hw_cvt_rs=use_hw_cvt_rs,
+        )
+    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill, lint=do_lint)
     return kname, cubin, stats, ptx
 
 
@@ -540,11 +2491,25 @@ def zipsr_step_numpy_param(
     stochastic_rounding: bool,
     sr_first_moment: bool,
     is_bf16_u16: bool = False,
+    kernel_version: str = "v1",
 ) -> None:
     """Bit-faithful CPU NumPy oracle for one ZipSR / ZE-EDEN / naive-RTN parameter update."""
     n = int(param.size)
     n_blocks = (n + ZIPSR_BLOCK_SIZE - 1) // ZIPSR_BLOCK_SIZE
     v_cb = _ZIP_V_F32 if mode in ("zipsr", "naive_rtn") else _ZE_V_F32
+    use_v3_prng = kernel_version == "v3" and mode == "zipsr" and is_bf16_u16 and not sr_first_moment
+    use_v4_prng = kernel_version == "v4" and mode == "zipsr" and is_bf16_u16 and not sr_first_moment
+
+    def _v3_prng_step_np(st: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        with np.errstate(over="ignore"):
+            st_n = (st + np.uint32(0x9E3779B9)).astype(np.uint32)
+            out = (st_n ^ (st_n >> np.uint32(16))) * np.uint32(0x85EBCA6B)
+            out = (out ^ (out >> np.uint32(13))).astype(np.uint32)
+        return st_n, out
+
+    def _v4_lcg_step_np(st: np.ndarray) -> np.ndarray:
+        with np.errstate(over="ignore"):
+            return (st * np.uint32(747796405) + np.uint32(2891336453)).astype(np.uint32)
 
     if is_bf16_u16:
         p_flat = bf16_u16_to_f32(param.reshape(-1)).astype(np.float32)
@@ -577,10 +2542,28 @@ def zipsr_step_numpy_param(
     p_new = (p_flat * np.float32(1.0 - lr * weight_decay) - np.float32(lr) * (m_hat / denom)).astype(np.float32)
 
     idx_arr = np.arange(n, dtype=np.uint32)
+    v3_rng_state: np.ndarray | None = None
+    if use_v3_prng or use_v4_prng:
+        idx0_full = np.arange(0, n_blocks * ZIPSR_BLOCK_SIZE, 4, dtype=np.uint32)
+        v3_rng_state = sq.lowbias32_np(seed, step_u32, param_id, idx0_full, 0)
     if is_bf16_u16:
         if stochastic_rounding:
-            r_w = sq.lowbias32_np(seed, step_u32, param_id, idx_arr, 0)
-            param.reshape(-1)[:] = sq.sr_f32_to_bf16_u16_np(p_new, r_w)
+            if (use_v3_prng or use_v4_prng) and v3_rng_state is not None:
+                r0 = v3_rng_state
+                if use_v4_prng:
+                    v3_rng_state = _v4_lcg_step_np(v3_rng_state)
+                    r1 = (v3_rng_state ^ (v3_rng_state >> np.uint32(16))).astype(np.uint32)
+                else:
+                    v3_rng_state, r1 = _v3_prng_step_np(v3_rng_state)
+                r_w_full = np.empty(n_blocks * ZIPSR_BLOCK_SIZE, dtype=np.uint32)
+                r_w_full[0::4] = r0 & np.uint32(0xFFFF)
+                r_w_full[1::4] = r0 >> np.uint32(16)
+                r_w_full[2::4] = r1 & np.uint32(0xFFFF)
+                r_w_full[3::4] = r1 >> np.uint32(16)
+                param.reshape(-1)[:] = sq.sr_f32_to_bf16_u16_np(p_new, r_w_full[:n])
+            else:
+                r_w = sq.lowbias32_np(seed, step_u32, param_id, idx_arr, 0)
+                param.reshape(-1)[:] = sq.sr_f32_to_bf16_u16_np(p_new, r_w)
         else:
             param.reshape(-1)[:] = f32_to_bf16_u16(p_new)
     elif param.dtype == np.float32:
@@ -620,9 +2603,24 @@ def zipsr_step_numpy_param(
     qlo_v = v_cb[idx_v]
     qhi_v = v_cb[idx_v + 1]
     if mode == "zipsr":
-        idx_full = np.arange(n_blocks * ZIPSR_BLOCK_SIZE, dtype=np.uint32).reshape(n_blocks, ZIPSR_BLOCK_SIZE)
-        r_v = sq.lowbias32_np(seed, step_u32, param_id, idx_full, 0x9E3779B9)
-        u_rv = (r_v >> np.uint32(8)).astype(np.float32) * np.float32(2.0**-24)
+        if use_v4_prng and v3_rng_state is not None:
+            r_v_full = np.empty(n_blocks * ZIPSR_BLOCK_SIZE, dtype=np.uint32)
+            for k in range(4):
+                v3_rng_state = _v4_lcg_step_np(v3_rng_state)
+                r_v_full[k::4] = v3_rng_state
+            u12 = ((r_v_full >> np.uint32(9)) | np.uint32(0x3F800000)).view(np.float32)
+            u_rv = (u12 - np.float32(1.0)).reshape(n_blocks, ZIPSR_BLOCK_SIZE)
+        elif use_v3_prng and v3_rng_state is not None:
+            r_v_full = np.empty(n_blocks * ZIPSR_BLOCK_SIZE, dtype=np.uint32)
+            for k in range(4):
+                v3_rng_state, rk = _v3_prng_step_np(v3_rng_state)
+                r_v_full[k::4] = rk
+            u12 = ((r_v_full & np.uint32(0x007FFFFF)) | np.uint32(0x3F800000)).view(np.float32)
+            u_rv = (u12 - np.float32(1.0)).reshape(n_blocks, ZIPSR_BLOCK_SIZE)
+        else:
+            idx_full = np.arange(n_blocks * ZIPSR_BLOCK_SIZE, dtype=np.uint32).reshape(n_blocks, ZIPSR_BLOCK_SIZE)
+            r_v = sq.lowbias32_np(seed, step_u32, param_id, idx_full, 0x9E3779B9)
+            u_rv = (r_v >> np.uint32(8)).astype(np.float32) * np.float32(2.0**-24)
         v_lo = sv_new[:, None] * qlo_v
         v_hi = sv_new[:, None] * qhi_v
         a_lo = np.sqrt(v_lo * np.float32(inv_bc2_next)) + np.float32(eps)
@@ -636,7 +2634,7 @@ def zipsr_step_numpy_param(
             np.float32(1.0),
         )
         p_lo_v = np.clip(p_lo_v, np.float32(0.0), np.float32(1.0))
-        up_v = u_rv >= p_lo_v
+        up_v = (u_rv > p_lo_v) if use_v4_prng else (u_rv >= p_lo_v)
     elif mode == "ze_eden":
         v_lo = sv_new[:, None] * qlo_v
         v_hi = sv_new[:, None] * qhi_v
@@ -697,11 +2695,15 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         target: str | None = None,
         allow_spill: bool = False,
         locality_domain: int | None = None,
+        kernel_version: str = "v4",
+        use_pdl: bool = True,
     ) -> None:
         if int(block_size) != ZIPSR_BLOCK_SIZE:
             raise ValueError(f"ZipSRAdamW currently supports block_size={ZIPSR_BLOCK_SIZE}, got {block_size}")
         if mode not in ("zipsr", "ze_eden", "naive_rtn"):
             raise ValueError(f"ZipSRAdamW mode must be 'zipsr', 'ze_eden', or 'naive_rtn', got {mode!r}")
+        if kernel_version not in ("v1", "v2", "v3", "v4"):
+            raise ValueError(f"ZipSRAdamW kernel_version must be 'v1', 'v2', 'v3', or 'v4', got {kernel_version!r}")
 
         self._init_base(
             params,
@@ -721,6 +2723,10 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         self.stochastic_rounding = bool(stochastic_rounding)
         self.sr_first_moment = bool(sr_first_moment)
         self.sr_param_names = frozenset(sr_param_names or ())
+        self.kernel_version = str(kernel_version)
+        self.use_pdl = bool(use_pdl)
+        self._mt_desc_buf: Any = None
+        self._mt_ends_buf: Any = None
 
         if self.is_numpy:
             self.target = target or "cpu"
@@ -833,13 +2839,105 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         clip_ops = self._build_clip_ops(grads, target=self.target)
         self._bound_tick = self._build_tick_u32_callable(target=self.target)
 
-        updates: list[tuple[sleek.NativeKernel, tuple[int, int, int], tuple[int, int, int], list[Any]]] = []
+        updates: list[tuple[sleek.NativeKernel, tuple[int, int, int], tuple[int, int, int], list[Any], bool]] = []
+        mt_names: list[str] = []
+        per_tensor_names: list[str] = []
         for nm in self.param_names:
+            p = self.params[nm]
+            g = grads[nm]
+            if _is_mt_fast_path(self.kernel_version, self.mode, str(p.dtype.name), str(g.dtype.name), self._use_sr_m(nm)):
+                mt_names.append(nm)
+            else:
+                per_tensor_names.append(nm)
+
+        min_mt = 1 if self.kernel_version == "v4" else 2
+        if len(mt_names) >= min_mt:
+            desc_bytes = bytearray()
+            blk_ends: list[int] = []
+            cur_blk = 0
+            for nm in mt_names:
+                p = self.params[nm]
+                g = grads[nm]
+                n_blocks = self._n_blocks[nm]
+                desc_bytes.extend(
+                    struct.pack(
+                        "<6Q4I",
+                        int(p.data_ptr()),
+                        int(g.data_ptr()),
+                        int(self.q_arena.view("m_q", nm).data_ptr()),
+                        int(self.q_arena.view("v_q", nm).data_ptr()),
+                        int(self.scale_arena.view("s_m", nm).data_ptr()),
+                        int(self.scale_arena.view("s_v", nm).data_ptr()),
+                        cur_blk,
+                        int(p.numel()),
+                        int(self._param_ids[nm]),
+                        0,
+                    )
+                )
+                cur_blk += n_blocks
+                blk_ends.append(cur_blk)
+            self._mt_desc_buf = sleek.from_numpy(np.frombuffer(desc_bytes, dtype=np.uint8).copy()).to("cuda")
+            self._mt_ends_buf = sleek.from_numpy(np.asarray(blk_ends, dtype=np.uint32)).to("cuda")
+            if self.kernel_version == "v4":
+                kname, cubin, _, _ = compile_zipsr_v4_mt_cubin(
+                    self.target,
+                    self.stochastic_rounding,
+                    self.use_hw_cvt_rs,
+                    self.allow_spill,
+                    use_pdl=self.use_pdl,
+                )
+                nk_mt = get_native_kernel(
+                    "zipsr_exp",
+                    ("zipsr_v4_mt", self.target, self.stochastic_rounding, self.use_hw_cvt_rs, self.use_pdl),
+                    kname,
+                    cubin,
+                )
+                mt_pdl = self.use_pdl
+            else:
+                kname, cubin, _, _ = compile_zipsr_v3_mt_cubin(
+                    self.target,
+                    self.stochastic_rounding,
+                    self.use_hw_cvt_rs,
+                    self.allow_spill,
+                )
+                nk_mt = get_native_kernel(
+                    "zipsr_exp",
+                    ("zipsr_v3_mt", self.target, self.stochastic_rounding, self.use_hw_cvt_rs),
+                    kname,
+                    cubin,
+                )
+                mt_pdl = False
+            blks_per_cta = 4 * ZIPSR_V3_BLOCKS_PER_WARP
+            grid_x = (cur_blk + blks_per_cta - 1) // blks_per_cta
+            mt_args: list[Any] = [
+                self._mt_desc_buf,
+                self._mt_ends_buf,
+                ("u32", len(mt_names)),
+                ("u32", cur_blk),
+                self._s_lr,
+                self._s_inv_bc1,
+                self._s_inv_bc2,
+                self._s_inv_bc2_next,
+                self._s_clip_scale,
+                self._step_buf,
+                ("u32", self.seed),
+                ("f32", self.weight_decay),
+                ("f32", self.beta1),
+                ("f32", self.beta2),
+                ("f32", self.eps),
+            ]
+            updates.append((nk_mt, (grid_x, 1, 1), (128, 1, 1), mt_args, mt_pdl))
+        else:
+            per_tensor_names = list(self.param_names)
+
+        for nm in per_tensor_names:
             p = self.params[nm]
             g = grads[nm]
             dt_p = str(p.dtype.name)
             dt_g = str(g.dtype.name)
             sr_m = self._use_sr_m(nm)
+            is_v4_k = _is_v4_fast_path(self.kernel_version, self.mode, dt_p, dt_g, sr_m)
+            eff_pdl = bool(self.use_pdl and is_v4_k)
             kname, cubin, _, _ = compile_zipsr_cubin(
                 self.target,
                 dt_p,
@@ -849,16 +2947,23 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                 sr_m,
                 self.use_hw_cvt_rs,
                 self.allow_spill,
+                self.kernel_version,
+                eff_pdl,
             )
             nk = get_native_kernel(
                 "zipsr_exp",
-                ("zipsr", self.target, dt_p, dt_g, self.mode, self.stochastic_rounding, sr_m, self.use_hw_cvt_rs),
+                ("zipsr", self.kernel_version, self.target, dt_p, dt_g, self.mode, self.stochastic_rounding, sr_m, self.use_hw_cvt_rs, eff_pdl),
                 kname,
                 cubin,
             )
             numel = int(p.numel())
             n_blocks = self._n_blocks[nm]
-            grid_x = (n_blocks + 3) // 4
+            blks_per_cta = (
+                4 * ZIPSR_V3_BLOCKS_PER_WARP
+                if _is_mt_fast_path(self.kernel_version, self.mode, dt_p, dt_g, sr_m)
+                else 4
+            )
+            grid_x = (n_blocks + blks_per_cta - 1) // blks_per_cta
             args: list[Any] = [
                 p,
                 g,
@@ -880,7 +2985,7 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                 ("f32", self.beta2),
                 ("f32", self.eps),
             ]
-            updates.append((nk, (grid_x, 1, 1), (128, 1, 1), args))
+            updates.append((nk, (grid_x, 1, 1), (128, 1, 1), args, eff_pdl))
 
         self._bound_clip_ops = clip_ops
         self._bound_updates = updates
@@ -899,6 +3004,8 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         sr_param_names: set[str] | tuple[str, ...] | list[str] | None = None,
         use_hw_cvt_rs: bool | None = None,
         allow_spill: bool = False,
+        kernel_version: str = "v4",
+        use_pdl: bool = True,
     ) -> dict[tuple[Any, ...], Any]:
         """Precompile all ``ZipSRAdamW`` GPU cubins & clip kernels on CPU without touching any GPU."""
         prefer_arch = (target is None) and (use_hw_cvt_rs is not False)
@@ -916,9 +3023,13 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             use_u32_tick=True,
             allow_spill=allow_spill,
         )
+        mt_count = 0
         for nm, (_psh, dt_p) in param_specs.items():
             _gsh, dt_g = g_specs[nm]
             sr_m = bool(sr_first_moment) or (nm in sr_set)
+            if _is_mt_fast_path(kernel_version, mode, dt_p, dt_g, sr_m):
+                mt_count += 1
+            eff_pdl = bool(use_pdl and _is_v4_fast_path(kernel_version, mode, dt_p, dt_g, sr_m))
             key = ("zipsr", eff_target, dt_p, dt_g, mode, bool(stochastic_rounding), sr_m, use_hw_cvt_rs)
             if key not in cache:
                 cache[key] = compile_zipsr_cubin(
@@ -928,6 +3039,27 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                     mode,
                     bool(stochastic_rounding),
                     sr_m,
+                    use_hw_cvt_rs,
+                    allow_spill,
+                    kernel_version,
+                    eff_pdl,
+                )
+        min_mt = 1 if kernel_version == "v4" else 2
+        if mt_count >= min_mt:
+            if kernel_version == "v4":
+                mt_key = ("zipsr_v4_mt", eff_target, bool(stochastic_rounding), use_hw_cvt_rs, bool(use_pdl))
+                cache[mt_key] = compile_zipsr_v4_mt_cubin(
+                    eff_target,
+                    bool(stochastic_rounding),
+                    use_hw_cvt_rs,
+                    allow_spill,
+                    use_pdl=bool(use_pdl),
+                )
+            else:
+                mt_key = ("zipsr_v3_mt", eff_target, bool(stochastic_rounding), use_hw_cvt_rs)
+                cache[mt_key] = compile_zipsr_v3_mt_cubin(
+                    eff_target,
+                    bool(stochastic_rounding),
                     use_hw_cvt_rs,
                     allow_spill,
                 )
@@ -1039,6 +3171,7 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                     stochastic_rounding=self.stochastic_rounding,
                     sr_first_moment=self._use_sr_m(nm),
                     is_bf16_u16=(self.params[nm].dtype == np.uint16),
+                    kernel_version=self.kernel_version,
                 )
             return
 
@@ -1046,8 +3179,8 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         self.step_count += 1
         self._launch_clip_ops()
         self._bound_tick()
-        for nk, grid, block, args in self._bound_updates:
-            nk.launch(grid, block, args)
+        for nk, grid, block, args, pdl_flag in self._bound_updates:
+            nk.launch(grid, block, args, pdl=pdl_flag)
 
 
 # --------------------------------------------------------------------------- Lazy PyTorch Drop-In (Zero Top-Level Import)
@@ -1128,6 +3261,8 @@ def _build_torch_zipsr_class() -> type:
             use_hw_cvt_rs: bool | None = None,
             target: str | None = None,
             allow_spill: bool = False,
+            kernel_version: str = "v4",
+            use_pdl: bool = True,
         ) -> None:
             if lr < 0.0:
                 raise ValueError(f"Invalid learning rate: {lr}")
@@ -1137,6 +3272,8 @@ def _build_torch_zipsr_class() -> type:
                 raise ValueError(f"Invalid betas: {betas}")
             if mode not in ("zipsr", "ze_eden", "naive_rtn"):
                 raise ValueError(f"Unsupported mode {mode!r}; expected 'zipsr', 'ze_eden', or 'naive_rtn'")
+            if kernel_version not in ("v1", "v2", "v3", "v4"):
+                raise ValueError(f"Unsupported kernel_version {kernel_version!r}; expected 'v1', 'v2', 'v3', or 'v4'")
             if max_grad_norm is not None and float(max_grad_norm) <= 0.0:
                 raise ValueError(f"max_grad_norm must be > 0, got {max_grad_norm}")
             parsed_params, param_names = _extract_named_params(params)
@@ -1157,9 +3294,12 @@ def _build_torch_zipsr_class() -> type:
             self.use_hw_cvt_rs: bool | None = use_hw_cvt_rs
             self._explicit_target: str | None = target
             self.allow_spill: bool = bool(allow_spill)
+            self.kernel_version: str = str(kernel_version)
+            self.use_pdl: bool = bool(use_pdl)
             self._param_id_counter: int = 0
             self._group_state: dict[int, dict[str, Any]] = {}
             self._clip_bufs: dict[str, torch.Tensor] | None = None
+            self._mt_cache: dict[int, tuple[tuple[tuple[int, int], ...], torch.Tensor, torch.Tensor, int]] = {}
 
         def _resolve_eff_target(self) -> str:
             prefer_arch = (self._explicit_target is None) and (self.use_hw_cvt_rs is not False)
@@ -1311,6 +3451,49 @@ def _build_torch_zipsr_class() -> type:
                 _add(self._clip_bufs.get("raw"))
             return total
 
+        def _get_or_build_mt_buffers(
+            self,
+            gi: int,
+            v3_pairs: list[tuple[torch.Tensor, torch.Tensor]],
+            device: torch.device,
+        ) -> tuple[torch.Tensor, torch.Tensor, int]:
+            key = tuple((int(p.data_ptr()), int(g.data_ptr())) for p, g in v3_pairs)
+            cached = self._mt_cache.get(gi)
+            if cached is not None and cached[0] == key:
+                return cached[1], cached[2], cached[3]
+            if _is_capturing():
+                raise RuntimeError(
+                    "TorchZipSRAdamW: parameter/grad addresses changed during CUDA Graph capture; "
+                    "run at least 1 warmup step with fixed grad buffers before capture."
+                )
+            desc_bytes = bytearray()
+            blk_ends: list[int] = []
+            cur_blk = 0
+            for p, g in v3_pairs:
+                st = self._ensure_param_state(p)
+                n_blocks = int(st["n_blocks"])
+                desc_bytes.extend(
+                    struct.pack(
+                        "<6Q4I",
+                        int(p.data_ptr()),
+                        int(g.data_ptr()),
+                        int(st["m_q"].data_ptr()),
+                        int(st["v_q"].data_ptr()),
+                        int(st["s_m"].data_ptr()),
+                        int(st["s_v"].data_ptr()),
+                        cur_blk,
+                        int(p.numel()),
+                        int(st["param_id"]),
+                        0,
+                    )
+                )
+                cur_blk += n_blocks
+                blk_ends.append(cur_blk)
+            desc_gpu = torch.from_numpy(np.frombuffer(desc_bytes, dtype=np.uint8).copy()).to(device=device)
+            ends_gpu = torch.from_numpy(np.asarray(blk_ends, dtype=np.int32)).to(device=device)
+            self._mt_cache[gi] = (key, desc_gpu, ends_gpu, cur_blk)
+            return desc_gpu, ends_gpu, cur_blk
+
         def prepare(self) -> None:
             """Eagerly allocate state buffers and precompile PTX kernels before ``torch.cuda.CUDAGraph`` capture."""
             eff_target = self._resolve_eff_target()
@@ -1318,17 +3501,26 @@ def _build_torch_zipsr_class() -> type:
             if self.max_grad_norm is not None and len(self.param_groups) > 1:
                 ag.StaticArenaOptimizer.compile_tick_u32_cubin(eff_target, False, self.allow_spill)
             for gi, group in enumerate(self.param_groups):
+                mt_cnt = 0
+                mt_ready_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                first_dev: torch.device | None = None
                 for p in group["params"]:
                     if not p.is_cuda:
                         raise RuntimeError("TorchZipSRAdamW requires CUDA tensors")
                     if p.dtype not in dt_map:
                         raise TypeError(f"TorchZipSRAdamW: unsupported param dtype {p.dtype}")
+                    first_dev = p.device
                     self._ensure_clip_bufs(p.device)
                     self._ensure_group_state(gi, group, p.device)
                     self._ensure_param_state(p)
                     dt_p = dt_map[p.dtype]
                     dt_g = dt_map[p.grad.dtype] if (p.grad is not None and p.grad.dtype in dt_map) else dt_p
                     sr_m = self._use_sr_m(p, group)
+                    if _is_mt_fast_path(self.kernel_version, self.mode, dt_p, dt_g, sr_m):
+                        mt_cnt += 1
+                        if p.grad is not None and p.grad.is_contiguous():
+                            mt_ready_pairs.append((p, p.grad))
+                    eff_pdl = bool(self.use_pdl and _is_v4_fast_path(self.kernel_version, self.mode, dt_p, dt_g, sr_m))
                     kname, cubin, _, _ = compile_zipsr_cubin(
                         eff_target,
                         dt_p,
@@ -1338,13 +3530,46 @@ def _build_torch_zipsr_class() -> type:
                         sr_m,
                         self.use_hw_cvt_rs,
                         self.allow_spill,
+                        self.kernel_version,
+                        eff_pdl,
                     )
                     get_native_kernel(
                         "zipsr_exp",
-                        ("zipsr", eff_target, dt_p, dt_g, self.mode, self.stochastic_rounding, sr_m, self.use_hw_cvt_rs),
+                        ("zipsr", self.kernel_version, eff_target, dt_p, dt_g, self.mode, self.stochastic_rounding, sr_m, self.use_hw_cvt_rs, eff_pdl),
                         kname,
                         cubin,
                     )
+                min_mt = 1 if self.kernel_version == "v4" else 2
+                if mt_cnt >= min_mt:
+                    if self.kernel_version == "v4":
+                        mt_kname, mt_cubin, _, _ = compile_zipsr_v4_mt_cubin(
+                            eff_target,
+                            self.stochastic_rounding,
+                            self.use_hw_cvt_rs,
+                            self.allow_spill,
+                            use_pdl=self.use_pdl,
+                        )
+                        get_native_kernel(
+                            "zipsr_exp",
+                            ("zipsr_v4_mt", eff_target, self.stochastic_rounding, self.use_hw_cvt_rs, self.use_pdl),
+                            mt_kname,
+                            mt_cubin,
+                        )
+                    else:
+                        mt_kname, mt_cubin, _, _ = compile_zipsr_v3_mt_cubin(
+                            eff_target,
+                            self.stochastic_rounding,
+                            self.use_hw_cvt_rs,
+                            self.allow_spill,
+                        )
+                        get_native_kernel(
+                            "zipsr_exp",
+                            ("zipsr_v3_mt", eff_target, self.stochastic_rounding, self.use_hw_cvt_rs),
+                            mt_kname,
+                            mt_cubin,
+                        )
+                    if first_dev is not None and len(mt_ready_pairs) == mt_cnt:
+                        self._get_or_build_mt_buffers(gi, mt_ready_pairs, first_dev)
 
         def explain(self) -> str:
             n_elems = sum(int(p.numel()) for g in self.param_groups for p in g["params"])
@@ -1424,13 +3649,85 @@ def _build_torch_zipsr_class() -> type:
                     stream=raw_stream,
                 )
 
-                for p, g in pairs:
+                mt_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                other_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                if self.kernel_version in ("v3", "v4") and self.mode == "zipsr":
+                    for p, g in pairs:
+                        if _is_mt_fast_path(self.kernel_version, self.mode, dt_map[p.dtype], dt_map[g.dtype], self._use_sr_m(p, group)):
+                            mt_pairs.append((p, g))
+                        else:
+                            other_pairs.append((p, g))
+                else:
+                    other_pairs = pairs
+
+                min_mt = 1 if self.kernel_version == "v4" else 2
+                if len(mt_pairs) >= min_mt:
+                    desc_gpu, ends_gpu, total_blocks = self._get_or_build_mt_buffers(gi, mt_pairs, first_ref.device)
+                    if self.kernel_version == "v4":
+                        mt_kname, mt_cubin, _, _ = compile_zipsr_v4_mt_cubin(
+                            eff_target,
+                            self.stochastic_rounding,
+                            self.use_hw_cvt_rs,
+                            self.allow_spill,
+                            use_pdl=self.use_pdl,
+                        )
+                        nk_mt = get_native_kernel(
+                            "zipsr_exp",
+                            ("zipsr_v4_mt", eff_target, self.stochastic_rounding, self.use_hw_cvt_rs, self.use_pdl),
+                            mt_kname,
+                            mt_cubin,
+                        )
+                        mt_pdl = self.use_pdl
+                    else:
+                        mt_kname, mt_cubin, _, _ = compile_zipsr_v3_mt_cubin(
+                            eff_target,
+                            self.stochastic_rounding,
+                            self.use_hw_cvt_rs,
+                            self.allow_spill,
+                        )
+                        nk_mt = get_native_kernel(
+                            "zipsr_exp",
+                            ("zipsr_v3_mt", eff_target, self.stochastic_rounding, self.use_hw_cvt_rs),
+                            mt_kname,
+                            mt_cubin,
+                        )
+                        mt_pdl = False
+                    blks_per_cta = 4 * ZIPSR_V3_BLOCKS_PER_WARP
+                    grid_x = (total_blocks + blks_per_cta - 1) // blks_per_cta
+                    nk_mt.launch(
+                        (grid_x, 1, 1),
+                        (128, 1, 1),
+                        [
+                            desc_gpu,
+                            ends_gpu,
+                            ("u32", len(mt_pairs)),
+                            ("u32", total_blocks),
+                            gs["lr"],
+                            gs["inv_bc1"],
+                            gs["inv_bc2"],
+                            gs["inv_bc2_next"],
+                            clip_bufs["clip_scale"],
+                            gs["step_buf"],
+                            ("u32", self.seed),
+                            ("f32", wd),
+                            ("f32", beta1),
+                            ("f32", beta2),
+                            ("f32", eps),
+                        ],
+                        stream=raw_stream,
+                        pdl=mt_pdl,
+                    )
+                else:
+                    other_pairs = pairs
+
+                for p, g in other_pairs:
                     st = self._ensure_param_state(p)
                     numel = int(p.numel())
                     n_blocks = int(st["n_blocks"])
                     dt_p = dt_map[p.dtype]
                     dt_g = dt_map[g.dtype]
                     sr_m = self._use_sr_m(p, group)
+                    eff_pdl = bool(self.use_pdl and _is_v4_fast_path(self.kernel_version, self.mode, dt_p, dt_g, sr_m))
                     kname, cubin, _, _ = compile_zipsr_cubin(
                         eff_target,
                         dt_p,
@@ -1440,14 +3737,21 @@ def _build_torch_zipsr_class() -> type:
                         sr_m,
                         self.use_hw_cvt_rs,
                         self.allow_spill,
+                        self.kernel_version,
+                        eff_pdl,
                     )
                     nk = get_native_kernel(
                         "zipsr_exp",
-                        ("zipsr", eff_target, dt_p, dt_g, self.mode, self.stochastic_rounding, sr_m, self.use_hw_cvt_rs),
+                        ("zipsr", self.kernel_version, eff_target, dt_p, dt_g, self.mode, self.stochastic_rounding, sr_m, self.use_hw_cvt_rs, eff_pdl),
                         kname,
                         cubin,
                     )
-                    grid_x = (n_blocks + 3) // 4
+                    blks_per_cta = (
+                        4 * ZIPSR_V3_BLOCKS_PER_WARP
+                        if _is_mt_fast_path(self.kernel_version, self.mode, dt_p, dt_g, sr_m)
+                        else 4
+                    )
+                    grid_x = (n_blocks + blks_per_cta - 1) // blks_per_cta
                     nk.launch(
                         (grid_x, 1, 1),
                         (128, 1, 1),
@@ -1473,6 +3777,7 @@ def _build_torch_zipsr_class() -> type:
                             ("f32", eps),
                         ],
                         stream=raw_stream,
+                        pdl=eff_pdl,
                     )
             return loss
 
@@ -1491,10 +3796,16 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "ZE_EDEN_V_CODEBOOK",
     "ZIPSR_BLOCK_SIZE",
+    "ZIPSR_V3_BLOCKS_PER_WARP",
     "ZIPSR_V_CODEBOOK",
     "TorchZipSRAdamW",
     "ZipSRAdamW",
     "compile_zipsr_cubin",
+    "compile_zipsr_v3_mt_cubin",
+    "compile_zipsr_v4_mt_cubin",
     "generate_zipsr_ptx",
+    "generate_zipsr_v2_ptx",
+    "generate_zipsr_v3_ptx",
+    "generate_zipsr_v4_ptx",
     "zipsr_step_numpy_param",
 ]
