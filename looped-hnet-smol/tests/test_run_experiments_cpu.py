@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,6 +32,7 @@ def _load_local(name: str):
 
 
 _re = _load_local("run_experiments")
+_rm = _load_local("run_modal")
 
 
 def _ast_forbidden_imports(py_path: Path) -> list[str]:
@@ -54,9 +56,12 @@ def _ast_forbidden_imports(py_path: Path) -> list[str]:
 
 
 def test_zero_torch_and_zero_private_sleek_imports() -> None:
-    for path in (ROOT / "run_experiments.py", Path(__file__).resolve()):
+    for path in (ROOT / "run_experiments.py", ROOT / "run_modal.py", Path(__file__).resolve()):
         assert _ast_forbidden_imports(path) == [], f"Forbidden imports in {path}"
     assert "torch" not in sys.modules
+    # Audit SEVERE-2 guard: zero single-batch last_aux router_health_report calls in run_modal.py
+    rm_src = (ROOT / "run_modal.py").read_text(encoding="utf-8")
+    assert "last_aux" not in rm_src, "run_modal.py must use RouterHealthAccumulator, never last_aux!"
 
 
 def test_config_roundtrip_pure_nll_and_mcap_fractions(tmp_path: Path) -> None:
@@ -213,3 +218,210 @@ def test_full_cpu_smoke_all_experiments_and_resume(tmp_path: Path) -> None:
     resume_s = time.perf_counter() - t0
     assert rc2 == 0
     assert resume_s < 10.0, f"Expected fast resume skip, took {resume_s:.2f}s"
+
+
+def test_v3_causality_guard_and_sample_std() -> None:
+    # _mean_std uses unbiased sample_std (ddof=1)
+    st = _re._mean_std([1.0, 3.0])
+    assert st["ddof"] == 1
+    assert st["mean"] == pytest.approx(2.0)
+    assert st["sample_std"] == pytest.approx(math.sqrt(2.0))
+    assert st["std"] == pytest.approx(math.sqrt(2.0))
+
+    # Fail-closed causality guard refuses non-causal legacy modes even when allow_noncausal_legacy=True
+    for bad_dm in ("entropy_coupled", "entropy_coupled_v2"):
+        cfg_bad = _re.make_experiment_config(
+            "looped_hnet1_smol",
+            scale="tiny_ci",
+            budget="iso_flop",
+            cpu_smoke=True,
+            steps=2,
+            depth_mode=bad_dm,
+            allow_noncausal_legacy=True,
+        )
+        with pytest.raises(ValueError, match="causality guard refused"):
+            _re.assert_strictly_causal_v3_config(cfg_bad)
+        with pytest.raises(ValueError, match="refused"):
+            _re._resolve_v3_winner(out_dir=ROOT / "results", winner_mode=bad_dm)
+        with pytest.raises(ValueError, match="refused"):
+            _rm._build_b200_v3_config("looped_hnet1_smol_v3", v3_depth_mode=bad_dm)
+
+
+def test_r109_v3_cli_cpu_smoke_all_modes(tmp_path: Path) -> None:
+    out_dir = tmp_path / "v3_smoke"
+
+    # 1. hw_prof_v3 (all arms including bpe_smol v4k/v16k, pdl, bf16_actgrad, l2_persist, mcap125, mxfp8, hnet1)
+    rc_hw = _re.main(["--exp", "hw_prof_v3", "--cpu-smoke", "--out-dir", str(out_dir)])
+    assert rc_hw == 0
+    hw_doc = json.loads((out_dir / _re.V3_RECEIPT_FILES["hw_prof_v3"]).read_text(encoding="utf-8"))
+    for arm in (
+        "bpe_smol_v4096_base",
+        "bpe_smol_v16384_opt",
+        "looped_hnet1_v3_base",
+        "looped_hnet1_v3_pdl",
+        "looped_hnet1_v3_bf16_actgrad",
+        "looped_hnet1_v3_l2_persist",
+        "looped_hnet1_v3_mcap125",
+        "looped_hnet1_v3_mxfp8",
+        "hnet1_smol_v3_opt",
+    ):
+        assert arm in hw_doc["profiles"], f"Missing hw_prof_v3 arm {arm}"
+        p = hw_doc["profiles"][arm]
+        assert p["theoretical_mflops_per_byte"] > 0.0
+        assert p["actual_gpu_mflops_per_byte"] >= p["theoretical_mflops_per_byte"]
+        assert p["causality_guard"]["strictly_causal"] is True
+        assert p["causality_guard"]["max_prefix_diff"] == 0.0
+
+    # Single-arm --nsys-target 3-step capture mode
+    rc_nsys = _re.main(
+        [
+            "--exp",
+            "hw_prof_v3",
+            "--cpu-smoke",
+            "--out-dir",
+            str(out_dir),
+            "--nsys-target",
+            "looped_hnet1_v3_mcap125",
+        ]
+    )
+    assert rc_nsys == 0
+    assert (out_dir / "exp5_v3_nsys_looped_hnet1_v3_mcap125.json").is_file()
+
+    # 2. 2v3 (all 8 strictly causal depth & outer-skip arms + r_test sweep!)
+    rc_2v3 = _re.main(
+        [
+            "--exp",
+            "2v3",
+            "--cpu-smoke",
+            "--steps-override",
+            "2",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_2v3 == 0
+    e2v3 = json.loads((out_dir / _re.V3_RECEIPT_FILES["2v3"]).read_text(encoding="utf-8"))
+    assert len(e2v3["runs"]) == 8
+    assert e2v3["summary"]["recommended_winner"] is not None
+    for r in e2v3["runs"].values():
+        assert r["nan_count"] == 0
+        assert r["enable_pdl"] is True
+        assert r["act_grad_dtype"] == "bfloat16"
+        assert r["causality_guard"]["strictly_causal"] is True
+        assert "final_overflow_frac_full_rows" in r
+        assert "peak_midrun_overflow_frac" in r
+        assert len(r["f_trajectory"]) >= 2
+        assert r["theoretical_mflops_per_byte"] > 0.0
+        assert r["actual_gpu_mflops_per_byte"] >= r["theoretical_mflops_per_byte"]
+        assert set(r["r_test_sweep"].keys()) == {"r1", "r2", "r4", "r6"}
+
+    # 3. 1av3 (2 seeds in smoke -> exercises Trainer.reset_weights(..., seed=s), sample_std ddof=1, iso checkpoints)
+    rc_1av3 = _re.main(
+        [
+            "--exp",
+            "1av3",
+            "--cpu-smoke",
+            "--steps-override",
+            "2",
+            "--seeds",
+            "0,1",
+            "--v3-winner-mode",
+            "causal_pchunk_depth",
+            "--v3-winner-overrides",
+            '{"residual_proj_lr_scale": 0.25}',
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_1av3 == 0
+    e1av3 = json.loads((out_dir / _re.V3_RECEIPT_FILES["1av3"]).read_text(encoding="utf-8"))
+    assert len(e1av3["runs"]) == 10  # 5 arms x 2 seeds
+    for arm in ("bpe_smol", "bpe_smol_lr2x", "looped_bpe_smol", "hnet1_smol", "looped_hnet1_smol_v3"):
+        assert arm in e1av3["summary"]
+        assert e1av3["summary"][arm]["domains"]["mixed_val"]["ddof"] == 1
+        assert e1av3["summary"][arm]["domains"]["mixed_val"]["n"] == 2
+        assert "sample_std" in e1av3["summary"][arm]["domains"]["mixed_val"]
+    assert set(e1av3["iso_checkpoints"].keys()) == {"iso_byte", "iso_actual_gpu_flop", "iso_wall_clock"}
+
+    # 4. 1bv3 (canonical enwik8 v3 + iso_byte / iso_actual_gpu_flop / iso_wall_clock)
+    rc_1bv3 = _re.main(
+        [
+            "--exp",
+            "1bv3",
+            "--cpu-smoke",
+            "--steps-override",
+            "2",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_1bv3 == 0
+    e1bv3 = json.loads((out_dir / _re.V3_RECEIPT_FILES["1bv3"]).read_text(encoding="utf-8"))
+    assert len(e1bv3["runs"]) == 5
+    assert "iso_byte" in e1bv3 and "iso_actual_gpu_flop" in e1bv3 and "iso_wall_clock" in e1bv3
+    for r in e1bv3["runs"].values():
+        assert math.isfinite(r["eval"]["enwik8_val"]["bpb"])
+        assert math.isfinite(r["eval"]["enwik8_test"]["bpb"])
+
+    # 5. 1cv3 (byte-matched algorithmic OOD + rope_pos_jitter=128 + r_test sweep)
+    rc_1cv3 = _re.main(
+        [
+            "--exp",
+            "1cv3",
+            "--cpu-smoke",
+            "--steps-override",
+            "2",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_1cv3 == 0
+    e1cv3 = json.loads((out_dir / _re.V3_RECEIPT_FILES["1cv3"]).read_text(encoding="utf-8"))
+    assert len(e1cv3["runs"]) == 4
+    for r in e1cv3["runs"].values():
+        assert r["target_train_bytes"] > 0
+        assert r["byte_match_ratio"] > 0.0
+        for sp in ("id", "ood"):
+            assert math.isfinite(r["algorithmic_eval"]["splits"][sp]["all"]["answer_bpb"])
+    assert set(e1cv3["runs"]["exp1cv3_looped_hnet1_smol_v3"]["r_test_sweep"].keys()) == {"r1", "r4", "r6"}
+
+
+def test_run_modal_dry_run_gate1_opt_and_crossover_v3(tmp_path: Path) -> None:
+    out_g1 = tmp_path / "gate1_dry.json"
+    rc_g1 = _rm.main(["--dry-run", "--mode", "gate1_opt", "--json-out", str(out_g1)])
+    assert rc_g1 == 0
+    g1 = json.loads(out_g1.read_text(encoding="utf-8"))
+    assert g1["mode"] == "gate1_opt"
+    assert g1["modal_spend_usd"] == 0.0
+    assert g1["torch_imported"] is False
+    assert g1["clc_and_mxfp8_plan"]["clc_tile_schedule"] == "clc"
+    assert len(g1["clc_and_mxfp8_plan"]["mxfp8_programs_planned"]) == 6
+    assert all(v["strictly_causal"] for v in g1["variants"])
+
+    out_xv3 = tmp_path / "crossover_v3_dry.json"
+    rc_xv3 = _rm.main(
+        [
+            "--dry-run",
+            "--mode",
+            "crossover_v3",
+            "--target-bytes",
+            "200000000",
+            "--v3-depth-mode",
+            "causal_pchunk_depth",
+            "--json-out",
+            str(out_xv3),
+        ]
+    )
+    assert rc_xv3 == 0
+    xv3 = json.loads(out_xv3.read_text(encoding="utf-8"))
+    assert xv3["mode"] == "crossover_v3"
+    assert xv3["modal_spend_usd"] == 0.0
+    assert xv3["torch_imported"] is False
+    assert xv3["batch_size"] == 16
+    assert xv3["planned_byte_steps"] == 6104
+    assert [v["variant"] for v in xv3["variants"]] == ["bpe_smol", "hnet1_smol", "looped_hnet1_smol_v3"]
+    assert xv3["variants"][0]["peak_lr"] == pytest.approx(1e-3)
+    assert xv3["variants"][1]["peak_lr"] == pytest.approx(5e-4)
+    assert xv3["variants"][2]["peak_lr"] == pytest.approx(5e-4)
+    assert xv3["bundle_manifest"]["tokenizer_file"] == "bpe_v16384.json"
+    assert xv3["v3_config"]["r_test_values"] == [1, 2, 3, 4, 6, 8, 12]

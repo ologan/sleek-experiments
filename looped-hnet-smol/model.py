@@ -170,6 +170,7 @@ ChunkLayer = _hr_dc.ChunkLayer
 DeChunkLayer = _hr_dc.DeChunkLayer
 dynamic_doc_attention = _hr_dc.dynamic_doc_attention
 dynamic_doc_attention_f64 = _hr_dc.dynamic_doc_attention_f64
+segment_broadcast_numpy = _hr_dc.segment_broadcast_numpy
 mamba2_block_forward = _hr_m2.mamba2_block_forward
 mamba2_block_prefill_numpy = _hr_m2.mamba2_block_prefill_numpy
 mamba2_init_params = _hr_m2.mamba2_init_params
@@ -183,6 +184,9 @@ CoreSpec = _ls_mods["protocols"].CoreSpec
 __all__ = [
     "LoopedHNetSmolModel",
     "batch_to_cuda",
+    "causal_pchunk_depth_weights",
+    "causal_pchunk_depth_weights_numpy",
+    "compile_all_model_v3_ptx",
     "compose_byte_offsets",
     "entropy_coupled_depth_weights",
     "entropy_coupled_depth_weights_numpy",
@@ -1893,6 +1897,745 @@ def _step_delta_l2_reduce_ptx(target: str) -> tuple[str, str]:
     return kname, "\n".join(lines)
 
 
+# --- 7. R109-v3 Strictly Causal Depth & Expected-NLL Pure-PTX Helpers ---
+
+_BLACKWELL_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_103f", "sm_107f")
+
+
+def _scale_by_vec_idx_ptx(target: str, *, in_dt: str, out_dt: str) -> tuple[str, str]:
+    """Zero-spill elementwise ``dst[i] = src[i] * vec[k]`` (used for both fwd and bwd)."""
+    tgt = str(target).strip()
+    ish, osh = _elem_shift(in_dt), _elem_shift(out_dt)
+    need_h16 = "bfloat16" in (in_dt, out_dt)
+    kname = f"r109_scale_vec_idx_{in_dt}_{out_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_src,",
+        "    .param .u64 p_vec,",
+        "    .param .u64 p_dst,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_i, %r_N, %r_k;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_w, %f_v;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_i, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    setp.ge.u32 %p_oob, %r_i, %r_N;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    cvt.u64.u32 %rd_off, %r_k;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_vec];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_w, [%rd_ptr];",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_i;",
+        f"    shl.b64 %rd_off, %rd_off, {ish};",
+        "    ld.param.u64 %rd_base, [p_src];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_ld_elem(in_dt, "%f_v", "%rd_ptr", "%h0"),
+        "    mul.f32 %f_v, %f_v, %f_w;",
+        "    cvt.u64.u32 %rd_off, %r_i;",
+        f"    shl.b64 %rd_off, %rd_off, {osh};",
+        "    ld.param.u64 %rd_base, [p_dst];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        *emit_st_elem(out_dt, "%f_v", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _bcast_1d_to_3d_f32_ptx(target: str) -> tuple[str, str]:
+    """Zero-spill broadcast ``f32[R] -> f32[B, S, R]``."""
+    tgt = str(target).strip()
+    kname = "r109_bcast_1d_to_3d_f32"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_vec,",
+        "    .param .u64 p_dst,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_R",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_i, %r_N, %r_R, %r_k;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_v;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_i, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    setp.ge.u32 %p_oob, %r_i, %r_N;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    rem.u32 %r_k, %r_i, %r_R;",
+        "    cvt.u64.u32 %rd_off, %r_k;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_vec];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_v, [%rd_ptr];",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_i;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_dst];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_v;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _causal_router_feats_f32_ptx(target: str) -> tuple[str, str]:
+    """Strictly causal Ouro gate features ``(p_chunk - 1/N, log1p(prev_chunk_len)/log1p(N))``."""
+    tgt = str(target).strip()
+    kname = "r109_causal_router_feats_f32"
+    ln2_hex = _f32_hex(math.log(2.0))
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_starts,",
+        "    .param .u64 p_doc,",
+        "    .param .u64 p_pchunk,",
+        "    .param .u64 p_pfeat,",
+        "    .param .u64 p_lfeat,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_S,",
+        "    .param .f32 p_ntgt,",
+        "    .param .f32 p_inv_ntgt,",
+        "    .param .f32 p_inv_log1p_n",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_inv, %p_jpos, %p_same;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M, %r_S, %r_j;",
+        "    .reg .s32 %s_doc, %s_pdoc, %s_st, %s_pst, %s_diff;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr, %rd_pptr;",
+        "    .reg .f32 %f_pc, %f_pf, %f_lf, %f_plen, %f_ntgt, %f_inv_n, %f_inv_ln;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_doc];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %s_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_inv, %s_doc, 0;",
+        "    @%p_inv bra WRITE_ZERO;",
+        "",
+        "    ld.param.u32 %r_S, [p_S];",
+        "    rem.u32 %r_j, %r_m, %r_S;",
+        "    setp.gt.u32 %p_jpos, %r_j, 0;",
+        "    mov.s32 %s_pdoc, -2;",
+        "    sub.u64 %rd_pptr, %rd_ptr, 4;",
+        "    @%p_jpos ld.global.s32 %s_pdoc, [%rd_pptr];",
+        "    setp.eq.s32 %p_same, %s_doc, %s_pdoc;",
+        "    and.pred %p_same, %p_same, %p_jpos;",
+        "",
+        "    ld.param.f32 %f_ntgt, [p_ntgt];",
+        "    mov.f32 %f_plen, %f_ntgt;",
+        "    @!%p_same bra COMPUTE;",
+        "    ld.param.u64 %rd_base, [p_starts];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %s_st, [%rd_ptr];",
+        "    sub.u64 %rd_pptr, %rd_ptr, 4;",
+        "    ld.global.s32 %s_pst, [%rd_pptr];",
+        "    sub.s32 %s_diff, %s_st, %s_pst;",
+        "    max.s32 %s_diff, %s_diff, 1;",
+        "    cvt.rn.f32.s32 %f_plen, %s_diff;",
+        "",
+        "COMPUTE:",
+        "    ld.param.u64 %rd_base, [p_pchunk];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_pc, [%rd_ptr];",
+        "    ld.param.f32 %f_inv_n, [p_inv_ntgt];",
+        "    sub.f32 %f_pf, %f_pc, %f_inv_n;",
+        "    add.f32 %f_lf, %f_plen, 0f3F800000;",
+        "    lg2.approx.f32 %f_lf, %f_lf;",
+        f"    mul.f32 %f_lf, %f_lf, {ln2_hex};",
+        "    ld.param.f32 %f_inv_ln, [p_inv_log1p_n];",
+        "    mul.f32 %f_lf, %f_lf, %f_inv_ln;",
+        "    bra STORE;",
+        "",
+        "WRITE_ZERO:",
+        "    mov.f32 %f_pf, 0f00000000;",
+        "    mov.f32 %f_lf, 0f00000000;",
+        "STORE:",
+        "    ld.param.u64 %rd_base, [p_pfeat];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_pf;",
+        "    ld.param.u64 %rd_base, [p_lfeat];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_lf;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _affine_2feats_fwd_ptx(target: str) -> tuple[str, str]:
+    """Zero-spill ``out[m] = wp[0] * f0[m] + wl[0] * f1[m]``."""
+    tgt = str(target).strip()
+    kname = "r109_affine_2feats_fwd"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_f0,",
+        "    .param .u64 p_f1,",
+        "    .param .u64 p_w0,",
+        "    .param .u64 p_w1,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_M",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_w0, %f_w1, %f_a, %f_b, %f_y;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u64 %rd_base, [p_w0];",
+        "    ld.global.f32 %f_w0, [%rd_base];",
+        "    ld.param.u64 %rd_base, [p_w1];",
+        "    ld.global.f32 %f_w1, [%rd_base];",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_f0];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_a, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_f1];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_b, [%rd_ptr];",
+        "    mul.f32 %f_y, %f_w0, %f_a;",
+        "    fma.rn.f32 %f_y, %f_w1, %f_b, %f_y;",
+        "    ld.param.u64 %rd_base, [p_out];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_y;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _affine_2feats_bwd_ptx(target: str) -> tuple[str, str]:
+    """Deterministic zero-atomic single-CTA backward for ``_affine_2feats``."""
+    tgt = str(target).strip()
+    kname = "r109_affine_2feats_bwd"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_f0,",
+        "    .param .u64 p_f1,",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_dw0,",
+        "    .param .u64 p_dw1,",
+        "    .param .u32 p_M",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_0[8];",
+        "    .shared .align 4 .f32 sm_1[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0, %p_null;",
+        "    .reg .u32 %r_tid, %r_m, %r_M, %lane, %warp;",
+        "    .reg .u64 %rd_f0, %rd_f1, %rd_dy, %rd_off, %rd_ptr, %rd_out, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_a, %f_b, %f_dy, %f_s0, %f_s1, %sh;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u64 %rd_f0, [p_f0];",
+        "    ld.param.u64 %rd_f1, [p_f1];",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "",
+        "    mov.f32 %f_s0, 0f00000000;",
+        "    mov.f32 %f_s1, 0f00000000;",
+        "    mov.u32 %r_m, %r_tid;",
+        "LOOP_M:",
+        "    setp.ge.u32 %p_done, %r_m, %r_M;",
+        "    @%p_done bra END_M;",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_dy, %rd_off;",
+        "    ld.global.f32 %f_dy, [%rd_ptr];",
+        "    add.u64 %rd_ptr, %rd_f0, %rd_off;",
+        "    ld.global.f32 %f_a, [%rd_ptr];",
+        "    add.u64 %rd_ptr, %rd_f1, %rd_off;",
+        "    ld.global.f32 %f_b, [%rd_ptr];",
+        "    fma.rn.f32 %f_s0, %f_dy, %f_a, %f_s0;",
+        "    fma.rn.f32 %f_s1, %f_dy, %f_b, %f_s1;",
+        "    add.u32 %r_m, %r_m, 256;",
+        "    bra LOOP_M;",
+        "END_M:",
+        *emit_cta_reduce_sum_256("%f_s0", "sm_0", label="AFTER_AF2_0"),
+        *emit_cta_reduce_sum_256("%f_s1", "sm_1", label="AFTER_AF2_1"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_out, [p_dw0];",
+        "    setp.eq.u64 %p_null, %rd_out, 0;",
+        "    @%p_null bra WR_1;",
+        "    st.global.f32 [%rd_out], %f_s0;",
+        "WR_1:",
+        "    ld.param.u64 %rd_out, [p_dw1];",
+        "    setp.eq.u64 %p_null, %rd_out, 0;",
+        "    @%p_null bra DONE;",
+        "    st.global.f32 [%rd_out], %f_s1;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _causal_pchunk_weights_ptx(target: str) -> tuple[str, str]:
+    """Strictly causal zero-param spatial-depth weights (ONLY p_chunk + prev_chunk_len, NO chunk_ends!)."""
+    tgt = str(target).strip()
+    kname = "r109_causal_pchunk_weights"
+    log2e_hex = _f32_hex(1.0 / math.log(2.0))
+    ln2_hex = _f32_hex(math.log(2.0))
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_starts,",
+        "    .param .u64 p_doc,",
+        "    .param .u64 p_pchunk,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_S,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_Rtr,",
+        "    .param .f32 p_ntgt,",
+        "    .param .f32 p_log1p_n,",
+        "    .param .f32 p_inv_denom,",
+        "    .param .f32 p_wp,",
+        "    .param .f32 p_wl,",
+        "    .param .f32 p_inv_temp",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_r1, %p_inv, %p_jpos, %p_same, %p_done, %p_gt;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M, %r_S, %r_R, %r_Rtr, %r_j, %r_k, %r_rtr_m1;",
+        "    .reg .s32 %s_doc, %s_pdoc, %s_st, %s_pst, %s_diff;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_out, %rd_ptr, %rd_pptr, %rd_k;",
+        "    .reg .f32 %f_plen, %f_ntgt, %f_logn, %f_invd, %f_wp, %f_wl, %f_invt;",
+        "    .reg .f32 %f_lp, %f_slen, %f_pc, %f_sprob, %f_s, %f_inv_rtr;",
+        "    .reg .f32 %f_u, %f_diff, %f_logit, %f_mx, %f_sum, %f_ex, %f_w, %f_unif;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    mul.wide.u32 %rd_off, %r_m, %r_R;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_out, %rd_out, %rd_off;",
+        "",
+        "    setp.le.u32 %p_r1, %r_R, 1;",
+        "    @%p_r1 bra WRITE_R1;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_doc];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %s_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_inv, %s_doc, 0;",
+        "    @%p_inv bra WRITE_UNIF;",
+        "",
+        "    ld.param.u32 %r_S, [p_S];",
+        "    rem.u32 %r_j, %r_m, %r_S;",
+        "    setp.gt.u32 %p_jpos, %r_j, 0;",
+        "    mov.s32 %s_pdoc, -2;",
+        "    sub.u64 %rd_pptr, %rd_ptr, 4;",
+        "    @%p_jpos ld.global.s32 %s_pdoc, [%rd_pptr];",
+        "    setp.eq.s32 %p_same, %s_doc, %s_pdoc;",
+        "    and.pred %p_same, %p_same, %p_jpos;",
+        "",
+        "    ld.param.f32 %f_ntgt, [p_ntgt];",
+        "    mov.f32 %f_plen, %f_ntgt;",
+        "    @!%p_same bra COMP_SURP;",
+        "    ld.param.u64 %rd_base, [p_starts];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %s_st, [%rd_ptr];",
+        "    sub.u64 %rd_pptr, %rd_ptr, 4;",
+        "    ld.global.s32 %s_pst, [%rd_pptr];",
+        "    sub.s32 %s_diff, %s_st, %s_pst;",
+        "    max.s32 %s_diff, %s_diff, 1;",
+        "    cvt.rn.f32.s32 %f_plen, %s_diff;",
+        "",
+        "COMP_SURP:",
+        "    add.f32 %f_lp, %f_plen, 0f3F800000;",
+        "    lg2.approx.f32 %f_lp, %f_lp;",
+        f"    mul.f32 %f_lp, %f_lp, {ln2_hex};",
+        "    ld.param.f32 %f_logn, [p_log1p_n];",
+        "    ld.param.f32 %f_invd, [p_inv_denom];",
+        "    sub.f32 %f_slen, %f_logn, %f_lp;",
+        "    mul.f32 %f_slen, %f_slen, %f_invd;",
+        "    fma.rn.f32 %f_slen, %f_slen, 0f3F000000, 0f3F000000;",
+        "    max.f32 %f_slen, %f_slen, 0f00000000;",
+        "    min.f32 %f_slen, %f_slen, 0f3F800000;",
+        "",
+        "    ld.param.u64 %rd_base, [p_pchunk];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_pc, [%rd_ptr];",
+        "    sub.f32 %f_sprob, %f_pc, 0f3F000000;",
+        "    mul.f32 %f_sprob, %f_sprob, 0f40000000;",
+        "    max.f32 %f_sprob, %f_sprob, 0f00000000;",
+        "    min.f32 %f_sprob, %f_sprob, 0f3F800000;",
+        "",
+        "    ld.param.f32 %f_wp, [p_wp];",
+        "    ld.param.f32 %f_wl, [p_wl];",
+        "    mul.f32 %f_s, %f_wp, %f_sprob;",
+        "    fma.rn.f32 %f_s, %f_wl, %f_slen, %f_s;",
+        "    max.f32 %f_s, %f_s, 0f00000000;",
+        "    min.f32 %f_s, %f_s, 0f3F800000;",
+        "",
+        "    ld.param.u32 %r_Rtr, [p_Rtr];",
+        "    sub.u32 %r_rtr_m1, %r_Rtr, 1;",
+        "    max.u32 %r_rtr_m1, %r_rtr_m1, 1;",
+        "    cvt.rn.f32.u32 %f_inv_rtr, %r_rtr_m1;",
+        "    rcp.rn.f32 %f_inv_rtr, %f_inv_rtr;",
+        "    ld.param.f32 %f_invt, [p_inv_temp];",
+        "",
+        "    mov.f32 %f_mx, 0fFF7FFFFF;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_MAX:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra END_MAX;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    mul.f32 %f_u, %f_u, %f_inv_rtr;",
+        "    sub.f32 %f_diff, %f_u, %f_s;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_invt;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    setp.gt.f32 %p_gt, %f_logit, %f_mx;",
+        "    selp.f32 %f_mx, %f_logit, %f_mx, %p_gt;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_MAX;",
+        "END_MAX:",
+        "",
+        "    mov.f32 %f_sum, 0f00000000;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_SUM:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra END_SUM;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    mul.f32 %f_u, %f_u, %f_inv_rtr;",
+        "    sub.f32 %f_diff, %f_u, %f_s;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_invt;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    sub.f32 %f_logit, %f_logit, %f_mx;",
+        f"    mul.f32 %f_logit, %f_logit, {log2e_hex};",
+        "    ex2.approx.f32 %f_ex, %f_logit;",
+        "    add.f32 %f_sum, %f_sum, %f_ex;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_SUM;",
+        "END_SUM:",
+        "",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_WR:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra DONE;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    mul.f32 %f_u, %f_u, %f_inv_rtr;",
+        "    sub.f32 %f_diff, %f_u, %f_s;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_invt;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    sub.f32 %f_logit, %f_logit, %f_mx;",
+        f"    mul.f32 %f_logit, %f_logit, {log2e_hex};",
+        "    ex2.approx.f32 %f_ex, %f_logit;",
+        "    div.rn.f32 %f_w, %f_ex, %f_sum;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    add.u64 %rd_ptr, %rd_out, %rd_k;",
+        "    st.global.f32 [%rd_ptr], %f_w;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_WR;",
+        "",
+        "WRITE_R1:",
+        "    st.global.f32 [%rd_out], 0f3F800000;",
+        "    bra DONE;",
+        "",
+        "WRITE_UNIF:",
+        "    cvt.rn.f32.u32 %f_unif, %r_R;",
+        "    rcp.rn.f32 %f_unif, %f_unif;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_UNIF:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra DONE;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    add.u64 %rd_ptr, %rd_out, %rd_k;",
+        "    st.global.f32 [%rd_ptr], %f_unif;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_UNIF;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _weighted_nll_1step_fwd_ptx(target: str) -> tuple[str, str]:
+    """Deterministic zero-atomic per-step Ouro expected NLL term ``mean_valid(p_byte * (-logp))``."""
+    tgt = str(target).strip()
+    kname = "r109_wnll_1step_fwd"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_logp,",
+        "    .param .u64 p_pb,",
+        "    .param .u64 p_tgt,",
+        "    .param .u64 p_loss,",
+        "    .param .u64 p_nval,",
+        "    .param .u32 p_M,",
+        "    .param .s32 p_ign",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_num[8];",
+        "    .shared .align 4 .f32 sm_nv[8];",
+        "    .reg .pred %p_done, %p_ign, %p_l0, %p_t0, %p_vpos;",
+        "    .reg .u32 %r_tid, %r_m, %r_M, %lane, %warp;",
+        "    .reg .s32 %s_tgt, %s_ign;",
+        "    .reg .u64 %rd_lp, %rd_pb, %rd_tg, %rd_off, %rd_ptr, %rd_out, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_lp, %f_pb, %f_num, %f_nv, %f_res, %sh;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.s32 %s_ign, [p_ign];",
+        "    ld.param.u64 %rd_lp, [p_logp];",
+        "    ld.param.u64 %rd_pb, [p_pb];",
+        "    ld.param.u64 %rd_tg, [p_tgt];",
+        "",
+        "    mov.f32 %f_num, 0f00000000;",
+        "    mov.f32 %f_nv, 0f00000000;",
+        "    mov.u32 %r_m, %r_tid;",
+        "LOOP_M:",
+        "    setp.ge.u32 %p_done, %r_m, %r_M;",
+        "    @%p_done bra END_M;",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_tg, %rd_off;",
+        "    ld.global.s32 %s_tgt, [%rd_ptr];",
+        "    setp.eq.s32 %p_ign, %s_tgt, %s_ign;",
+        "    @%p_ign bra NEXT_M;",
+        "    add.u64 %rd_ptr, %rd_lp, %rd_off;",
+        "    ld.global.f32 %f_lp, [%rd_ptr];",
+        "    add.u64 %rd_ptr, %rd_pb, %rd_off;",
+        "    ld.global.f32 %f_pb, [%rd_ptr];",
+        "    neg.f32 %f_lp, %f_lp;",
+        "    fma.rn.f32 %f_num, %f_pb, %f_lp, %f_num;",
+        "    add.f32 %f_nv, %f_nv, 0f3F800000;",
+        "NEXT_M:",
+        "    add.u32 %r_m, %r_m, 256;",
+        "    bra LOOP_M;",
+        "END_M:",
+        *emit_cta_reduce_sum_256("%f_num", "sm_num", label="AFTER_WNLL_NUM"),
+        *emit_cta_reduce_sum_256("%f_nv", "sm_nv", label="AFTER_WNLL_NV"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    setp.gt.f32 %p_vpos, %f_nv, 0f00000000;",
+        "    @!%p_vpos bra ZERO_OUT;",
+        "    div.rn.f32 %f_res, %f_num, %f_nv;",
+        "    bra STORE_OUT;",
+        "ZERO_OUT:",
+        "    mov.f32 %f_res, 0f00000000;",
+        "STORE_OUT:",
+        "    ld.param.u64 %rd_out, [p_loss];",
+        "    st.global.f32 [%rd_out], %f_res;",
+        "    ld.param.u64 %rd_out, [p_nval];",
+        "    st.global.f32 [%rd_out], %f_nv;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _weighted_nll_1step_bwd_ptx(target: str) -> tuple[str, str]:
+    """Zero-spill elementwise backward for ``_weighted_nll_1step``."""
+    tgt = str(target).strip()
+    kname = "r109_wnll_1step_bwd"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_logp,",
+        "    .param .u64 p_pb,",
+        "    .param .u64 p_tgt,",
+        "    .param .u64 p_nval,",
+        "    .param .u64 p_dloss,",
+        "    .param .u64 p_dlogp,",
+        "    .param .u64 p_dpb,",
+        "    .param .u32 p_M,",
+        "    .param .s32 p_ign",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_vzero, %p_ign, %p_null;",
+        "    .reg .u32 %r_bx, %r_tid, %r_m, %r_M;",
+        "    .reg .s32 %s_tgt, %s_ign;",
+        "    .reg .u64 %rd_base, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_nv, %f_dl, %f_sc, %f_lp, %f_pb, %f_dlp, %f_dpb;",
+        "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_m, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    setp.ge.u32 %p_oob, %r_m, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_m;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    ld.param.u64 %rd_base, [p_nval];",
+        "    ld.global.f32 %f_nv, [%rd_base];",
+        "    setp.le.f32 %p_vzero, %f_nv, 0f00000000;",
+        "    @%p_vzero bra WRITE_ZERO;",
+        "",
+        "    ld.param.s32 %s_ign, [p_ign];",
+        "    ld.param.u64 %rd_base, [p_tgt];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.s32 %s_tgt, [%rd_ptr];",
+        "    setp.eq.s32 %p_ign, %s_tgt, %s_ign;",
+        "    @%p_ign bra WRITE_ZERO;",
+        "",
+        "    ld.param.u64 %rd_base, [p_dloss];",
+        "    ld.global.f32 %f_dl, [%rd_base];",
+        "    div.rn.f32 %f_sc, %f_dl, %f_nv;",
+        "    ld.param.u64 %rd_base, [p_logp];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_lp, [%rd_ptr];",
+        "    ld.param.u64 %rd_base, [p_pb];",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    ld.global.f32 %f_pb, [%rd_ptr];",
+        "    neg.f32 %f_dlp, %f_sc;",
+        "    mul.f32 %f_dlp, %f_dlp, %f_pb;",
+        "    neg.f32 %f_dpb, %f_lp;",
+        "    mul.f32 %f_dpb, %f_dpb, %f_sc;",
+        "    bra STORE;",
+        "",
+        "WRITE_ZERO:",
+        "    mov.f32 %f_dlp, 0f00000000;",
+        "    mov.f32 %f_dpb, 0f00000000;",
+        "STORE:",
+        "    ld.param.u64 %rd_base, [p_dlogp];",
+        "    setp.eq.u64 %p_null, %rd_base, 0;",
+        "    @%p_null bra WR_PB;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_dlp;",
+        "WR_PB:",
+        "    ld.param.u64 %rd_base, [p_dpb];",
+        "    setp.eq.u64 %p_null, %rd_base, 0;",
+        "    @%p_null bra DONE;",
+        "    add.u64 %rd_ptr, %rd_base, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_dpb;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def compile_all_model_v3_ptx(
+    targets: Sequence[str] = _BLACKWELL_TARGETS,
+) -> dict[str, dict[str, dict[str, int]]]:
+    """Offline CPU audit compiling every new R109-v3 PTX kernel across Blackwell targets (0 B spills, lint=True)."""
+    emitters: list[Callable[[str], tuple[str, str]]] = [
+        lambda t: _scale_by_vec_idx_ptx(t, in_dt="bfloat16", out_dt="bfloat16"),
+        lambda t: _scale_by_vec_idx_ptx(t, in_dt="float32", out_dt="float32"),
+        lambda t: _scale_by_vec_idx_ptx(t, in_dt="float32", out_dt="bfloat16"),
+        _bcast_1d_to_3d_f32_ptx,
+        _causal_router_feats_f32_ptx,
+        _affine_2feats_fwd_ptx,
+        _affine_2feats_bwd_ptx,
+        _causal_pchunk_weights_ptx,
+        _weighted_nll_1step_fwd_ptx,
+        _weighted_nll_1step_bwd_ptx,
+    ]
+    report: dict[str, dict[str, dict[str, int]]] = {}
+    for fn in emitters:
+        for tgt in targets:
+            kname, ptx_src = fn(str(tgt))
+            _, stats = compile_ptx_to_cubin(ptx_src, target=str(tgt), allow_spill=False, lint=True)
+            report.setdefault(kname, {})[str(tgt)] = {
+                "stack_bytes": int(stats.get("stack_bytes", 0)),
+                "spill_stores": int(stats.get("spill_stores", 0)),
+                "spill_loads": int(stats.get("spill_loads", 0)),
+                "registers": int(stats.get("registers", 0)),
+            }
+    return report
+
+
 # ---------------------------------------------------------------------------
 # Traced sleek.autograd Custom-VJP Operations (Exact CPU f64 + Pure-PTX GPU)
 # ---------------------------------------------------------------------------
@@ -3091,6 +3834,535 @@ def _step_delta_l2(h_cur: ag.Var, h_prev: ag.Var, doc_id: ag.Var | None) -> ag.V
     return out
 
 
+def _scale_by_vec_idx(h: ag.Var, vec: ag.Var, idx: int) -> ag.Var:
+    """Multiply tensor ``h`` by runtime scalar ``vec[idx]`` (exact 0 grad when ``vec[idx] == 0``)."""
+    n_elems = int(math.prod(h.shape))
+    k = int(idx)
+    v_sg = ag.stop_gradient(vec)
+    hn, vn = h.name, v_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        w = float(ctx[vn].reshape(-1)[k])
+        ctx[outs[0]][...] = (ctx[hn].astype(np.float64) * w).astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is not None:
+            w = float(ctx[vn].reshape(-1)[k])
+            ctx[dins[0]][...] = (ctx[douts[0]].astype(np.float64) * w).astype(ctx[dins[0]].dtype)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        idt = _check_dt(ctx[ins[0]], "h")
+        odt = _check_dt(ctx[outs[0]], "out")
+        kn, ptx = _scale_by_vec_idx_ptx(tgt, in_dt=idt, out_dt=odt)
+        nk = _load_r104_kernel(("r109_svec", idt, odt), kn, ptx, tgt)
+        nk.launch(
+            grid=((n_elems + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], ctx[outs[0]], ("u32", n_elems), ("u32", k)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is None:
+            return
+        tgt = str(resolve_target(None))
+        dydt = _check_dt(ctx[douts[0]], "dy")
+        dhdt = _check_dt(ctx[dins[0]], "dh")
+        kn, ptx = _scale_by_vec_idx_ptx(tgt, in_dt=dydt, out_dt=dhdt)
+        nk = _load_r104_kernel(("r109_svec", dydt, dhdt), kn, ptx, tgt)
+        nk.launch(
+            grid=((n_elems + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[douts[0]], ctx[ins[1]], ctx[dins[0]], ("u32", n_elems), ("u32", k)],
+            stream=resolve_stream(ref=ctx[douts[0]]),
+        )
+
+    (out,) = ag.custom_vjp(
+        f"r109_scale_vec_idx_{k}",
+        inputs=(h, v_sg),
+        out_specs=((f"svec_{k}", h.shape, h.dtype),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(1,),
+        deterministic=True,
+    )
+    return out
+
+
+def _bcast_1d_to_3d(vec_r: ag.Var, *, b_dim: int, s_dim: int) -> ag.Var:
+    """Broadcast detached ``f32[r]`` selector to ``f32[B, S, r]`` telemetry."""
+    r_dim = int(vec_r.shape[0])
+    n_elems = int(b_dim) * int(s_dim) * r_dim
+    v_sg = ag.stop_gradient(vec_r)
+    vn = v_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        arr = np.broadcast_to(ctx[vn].astype(np.float32)[None, None, :], (b_dim, s_dim, r_dim))
+        ctx[outs[0]][...] = arr
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _bcast_1d_to_3d_f32_ptx(tgt)
+        nk = _load_r104_kernel(("r109_bcast1d3d",), kn, ptx, tgt)
+        nk.launch(
+            grid=((n_elems + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[outs[0]], ("u32", n_elems), ("u32", r_dim)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (out,) = ag.custom_vjp(
+        "r109_bcast_1d_to_3d",
+        inputs=(v_sg,),
+        out_specs=(("exit_probs", (b_dim, s_dim, r_dim), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return out
+
+
+def _causal_router_feats_numpy(
+    chunk_starts: np.ndarray,
+    chunk_doc_id: np.ndarray,
+    p_chunk: np.ndarray,
+    *,
+    target_ratio: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact ``float64`` strictly causal Ouro router features (ZERO ``chunk_ends``!)."""
+    st = np.asarray(chunk_starts, dtype=np.int64)
+    doc = np.asarray(chunk_doc_id, dtype=np.int64)
+    pc = np.asarray(p_chunk, dtype=np.float64).reshape(st.shape)
+    b_dim, s_dim = st.shape
+    nt = float(target_ratio)
+    inv_nt = 1.0 / max(nt, 1e-6)
+    inv_logn = 1.0 / max(math.log1p(nt), 1e-6)
+
+    prev_len = np.full((b_dim, s_dim), nt, dtype=np.float64)
+    if s_dim > 1:
+        same_doc = (doc[:, 1:] >= 0) & (doc[:, 1:] == doc[:, :-1])
+        diff = np.maximum(st[:, 1:] - st[:, :-1], 1).astype(np.float64)
+        prev_len[:, 1:] = np.where(same_doc, diff, nt)
+
+    valid = doc >= 0
+    p_feat = np.where(valid, pc - inv_nt, 0.0)
+    l_feat = np.where(valid, np.log1p(prev_len) * inv_logn, 0.0)
+    return p_feat.reshape(b_dim * s_dim), l_feat.reshape(b_dim * s_dim)
+
+
+def _causal_router_feats(
+    chunk_starts: ag.Var,
+    chunk_doc_id: ag.Var,
+    p_chunk: ag.Var,
+    *,
+    target_ratio: float,
+) -> tuple[ag.Var, ag.Var]:
+    """Compute detached strictly causal ``(p_feat, len_feat)`` each ``f32[B*S]``."""
+    b_dim, s_dim = int(chunk_starts.shape[0]), int(chunk_starts.shape[1])
+    m_rows = b_dim * s_dim
+    nt = float(target_ratio)
+    inv_nt = 1.0 / max(nt, 1e-6)
+    inv_logn = 1.0 / max(math.log1p(nt), 1e-6)
+
+    st_sg = ag.stop_gradient(chunk_starts)
+    doc_sg = ag.stop_gradient(chunk_doc_id)
+    pc_sg = ag.stop_gradient(p_chunk)
+    stn, docn, pcn = st_sg.name, doc_sg.name, pc_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        pf, lf = _causal_router_feats_numpy(ctx[stn], ctx[docn], ctx[pcn], target_ratio=nt)
+        ctx[outs[0]][...] = pf.astype(ctx[outs[0]].dtype)
+        ctx[outs[1]][...] = lf.astype(ctx[outs[1]].dtype)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _causal_router_feats_f32_ptx(tgt)
+        nk = _load_r104_kernel(("r109_crfeats",), kn, ptx, tgt)
+        nk.launch(
+            grid=((m_rows + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[ins[2]],
+                ctx[outs[0]],
+                ctx[outs[1]],
+                ("u32", m_rows),
+                ("u32", s_dim),
+                ("f32", nt),
+                ("f32", inv_nt),
+                ("f32", inv_logn),
+            ],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    pf_v, lf_v = ag.custom_vjp(
+        "r109_causal_router_feats",
+        inputs=(st_sg, doc_sg, pc_sg),
+        out_specs=(("p_feat", (m_rows,), "float32"), ("l_feat", (m_rows,), "float32")),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return pf_v, lf_v
+
+
+def _affine_2feats(f0: ag.Var, f1: ag.Var, w0: ag.Var, w1: ag.Var) -> ag.Var:
+    """Compute ``z[m, 0] = w0[0] * f0[m] + w1[0] * f1[m]`` with deterministic zero-atomic backward."""
+    m_rows = int(math.prod(f0.shape))
+    f0_sg = ag.stop_gradient(f0)
+    f1_sg = ag.stop_gradient(f1)
+    f0n, f1n, w0n, w1n = f0_sg.name, f1_sg.name, w0.name, w1.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        a = float(ctx[w0n].reshape(-1)[0])
+        b = float(ctx[w1n].reshape(-1)[0])
+        y = (a * ctx[f0n].astype(np.float64).reshape(m_rows) + b * ctx[f1n].astype(np.float64).reshape(m_rows)).reshape(
+            m_rows, 1
+        )
+        ctx[outs[0]][...] = y.astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dy = ctx[douts[0]].astype(np.float64).reshape(m_rows)
+        if dins[2] is not None:
+            ctx[dins[2]][0] = float(np.sum(dy * ctx[f0n].astype(np.float64).reshape(m_rows)))
+        if dins[3] is not None:
+            ctx[dins[3]][0] = float(np.sum(dy * ctx[f1n].astype(np.float64).reshape(m_rows)))
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _affine_2feats_fwd_ptx(tgt)
+        nk = _load_r104_kernel(("r109_af2_fwd",), kn, ptx, tgt)
+        nk.launch(
+            grid=((m_rows + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[ctx[ins[0]], ctx[ins[1]], ctx[ins[2]], ctx[ins[3]], ctx[outs[0]], ("u32", m_rows)],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[2] is None and dins[3] is None:
+            return
+        tgt = str(resolve_target(None))
+        kn, ptx = _affine_2feats_bwd_ptx(tgt)
+        nk = _load_r104_kernel(("r109_af2_bwd",), kn, ptx, tgt)
+        null = ("u64", 0)
+        nk.launch(
+            grid=(1, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[douts[0]],
+                ctx[dins[2]] if dins[2] is not None else null,
+                ctx[dins[3]] if dins[3] is not None else null,
+                ("u32", m_rows),
+            ],
+            stream=resolve_stream(ref=ctx[douts[0]]),
+        )
+
+    (out,) = ag.custom_vjp(
+        "r109_affine_2feats",
+        inputs=(f0_sg, f1_sg, w0, w1),
+        out_specs=(("gate_rf", (m_rows, 1), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(0, 1),
+        deterministic=True,
+    )
+    return out
+
+
+def causal_pchunk_depth_weights_numpy(
+    chunk_starts: np.ndarray,
+    chunk_doc_id: np.ndarray,
+    p_chunk: np.ndarray,
+    *,
+    target_ratio: float,
+    loop_depth: int,
+    train_loop_depth: int | None = None,
+    temp: float = 0.15,
+    p_weight: float = 0.65,
+    len_weight: float = 0.35,
+) -> np.ndarray:
+    """Exact ``float64`` oracle for zero-param strictly causal spatial-depth coupling.
+
+    Uses ONLY strictly causal ``p_chunk[j]`` and ``prev_chunk_len[j] = chunk_starts[j] - chunk_starts[j-1]``
+    within the same document (resetting to ``target_ratio`` at document start), analytically centered
+    at ``target_ratio`` — ZERO ``chunk_ends``, ZERO future tokens, ZERO whole-sequence statistics!
+    """
+    st = np.asarray(chunk_starts, dtype=np.int64)
+    doc = np.asarray(chunk_doc_id, dtype=np.int64)
+    pc = np.asarray(p_chunk, dtype=np.float64).reshape(st.shape)
+    b_dim, s_dim = st.shape
+    r = int(loop_depth)
+    if r <= 1:
+        return np.ones((b_dim, s_dim, 1), dtype=np.float64)
+
+    r_tr = int(r if train_loop_depth is None else train_loop_depth)
+    nt = float(target_ratio)
+    log1p_n = math.log1p(nt)
+    denom = max(log1p_n - math.log(2.0), 1e-6)
+
+    prev_len = np.full((b_dim, s_dim), nt, dtype=np.float64)
+    if s_dim > 1:
+        same_doc = (doc[:, 1:] >= 0) & (doc[:, 1:] == doc[:, :-1])
+        diff = np.maximum(st[:, 1:] - st[:, :-1], 1).astype(np.float64)
+        prev_len[:, 1:] = np.where(same_doc, diff, nt)
+
+    s_len = np.clip(0.5 + 0.5 * (log1p_n - np.log1p(prev_len)) / denom, 0.0, 1.0)
+    s_prob = np.clip(2.0 * (pc - 0.5), 0.0, 1.0)
+    w_tot = max(float(p_weight) + float(len_weight), 1e-12)
+    wp = float(p_weight) / w_tot
+    wl = float(len_weight) / w_tot
+    surprise = np.clip(wp * s_prob + wl * s_len, 0.0, 1.0)
+
+    r_tr_denom = float(max(1, r_tr - 1))
+    u_k = (np.arange(r, dtype=np.float64) / r_tr_denom)[None, None, :]
+    logits = -((u_k - surprise[:, :, None]) ** 2) / float(temp)
+    logits -= np.max(logits, axis=-1, keepdims=True)
+    ex = np.exp(logits)
+    w = ex / np.sum(ex, axis=-1, keepdims=True)
+    unif = np.full((1, 1, r), 1.0 / float(r), dtype=np.float64)
+    return np.where((doc >= 0)[:, :, None], w, unif)
+
+
+def causal_pchunk_depth_weights(
+    chunk_starts: ag.Var,
+    chunk_doc_id: ag.Var,
+    p_chunk: ag.Var,
+    *,
+    target_ratio: float,
+    loop_depth: int,
+    train_loop_depth: int | None = None,
+    temp: float = 0.15,
+    p_weight: float = 0.65,
+    len_weight: float = 0.35,
+) -> ag.Var:
+    """Strictly causal zero-param spatial-depth weights ``f32[B, S, r]`` (ZERO ``chunk_ends``)."""
+    b_dim, s_dim = int(chunk_starts.shape[0]), int(chunk_starts.shape[1])
+    m_rows = b_dim * s_dim
+    r = int(loop_depth)
+    r_tr = int(r if train_loop_depth is None else train_loop_depth)
+    nt = float(target_ratio)
+    log1p_n = math.log1p(nt)
+    inv_denom = 1.0 / max(log1p_n - math.log(2.0), 1e-6)
+    w_tot = max(float(p_weight) + float(len_weight), 1e-12)
+    wp = float(p_weight) / w_tot
+    wl = float(len_weight) / w_tot
+    inv_temp = 1.0 / float(temp)
+
+    st_sg = ag.stop_gradient(chunk_starts)
+    doc_sg = ag.stop_gradient(chunk_doc_id)
+    pc_sg = ag.stop_gradient(p_chunk)
+    stn, docn, pcn = st_sg.name, doc_sg.name, pc_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        w = causal_pchunk_depth_weights_numpy(
+            ctx[stn],
+            ctx[docn],
+            ctx[pcn],
+            target_ratio=nt,
+            loop_depth=r,
+            train_loop_depth=r_tr,
+            temp=temp,
+            p_weight=p_weight,
+            len_weight=len_weight,
+        )
+        ctx[outs[0]][...] = w.astype(ctx[outs[0]].dtype)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _causal_pchunk_weights_ptx(tgt)
+        nk = _load_r104_kernel(("r109_causal_pchunk",), kn, ptx, tgt)
+        nk.launch(
+            grid=((m_rows + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[ins[2]],
+                ctx[outs[0]],
+                ("u32", m_rows),
+                ("u32", s_dim),
+                ("u32", r),
+                ("u32", r_tr),
+                ("f32", nt),
+                ("f32", log1p_n),
+                ("f32", inv_denom),
+                ("f32", wp),
+                ("f32", wl),
+                ("f32", inv_temp),
+            ],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (weights,) = ag.custom_vjp(
+        "r109_causal_pchunk_weights",
+        inputs=(st_sg, doc_sg, pc_sg),
+        out_specs=(("causal_weights", (b_dim, s_dim, r), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return weights
+
+
+def _weighted_nll_1step(
+    logp: ag.Var,
+    p_byte: ag.Var,
+    target_ids: ag.Var,
+    *,
+    ignore_index: int = -100,
+) -> ag.Var:
+    """Compute ``mean_{tgt != ign}(p_byte * (-logp))`` with exact analytic backward on ``(logp, p_byte)``."""
+    m_rows = int(math.prod(logp.shape))
+    ign = int(ignore_index)
+    tgt_sg = ag.stop_gradient(target_ids)
+    lpn, pbn, tgn = logp.name, p_byte.name, tgt_sg.name
+    nval_box: list[str] = []
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        lp = ctx[lpn].astype(np.float64).reshape(m_rows)
+        pb = ctx[pbn].astype(np.float64).reshape(m_rows)
+        valid = (ctx[tgn].reshape(m_rows) != ign).astype(np.float64)
+        nv = float(np.sum(valid))
+        ctx[outs[1]][0] = nv
+        if nv <= 0.0:
+            ctx[outs[0]][0] = 0.0
+            return
+        ctx[outs[0]][0] = float(np.sum(valid * pb * (-lp))) / nv
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        nv = float(ctx[nval_box[0]].reshape(-1)[0])
+        if nv <= 0.0:
+            if dins[0] is not None:
+                ctx[dins[0]].fill(0.0)
+            if dins[1] is not None:
+                ctx[dins[1]].fill(0.0)
+            return
+        dl = float(ctx[douts[0]].reshape(-1)[0])
+        sc = dl / nv
+        valid = (ctx[tgn].reshape(m_rows) != ign).astype(np.float64)
+        if dins[0] is not None:
+            pb = ctx[pbn].astype(np.float64).reshape(m_rows)
+            ctx[dins[0]][...] = ((-sc) * valid * pb).reshape(ctx[dins[0]].shape).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            lp = ctx[lpn].astype(np.float64).reshape(m_rows)
+            ctx[dins[1]][...] = (sc * valid * (-lp)).reshape(ctx[dins[1]].shape).astype(ctx[dins[1]].dtype)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _weighted_nll_1step_fwd_ptx(tgt)
+        nk = _load_r104_kernel(("r109_wnll_fwd",), kn, ptx, tgt)
+        nk.launch(
+            grid=(1, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[ins[2]],
+                ctx[outs[0]],
+                ctx[outs[1]],
+                ("u32", m_rows),
+                ("i32", ign),
+            ],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is None and dins[1] is None:
+            return
+        tgt = str(resolve_target(None))
+        kn, ptx = _weighted_nll_1step_bwd_ptx(tgt)
+        nk = _load_r104_kernel(("r109_wnll_bwd",), kn, ptx, tgt)
+        null = ("u64", 0)
+        nk.launch(
+            grid=((m_rows + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[ins[2]],
+                ctx[outs[1]],
+                ctx[douts[0]],
+                ctx[dins[0]] if dins[0] is not None else null,
+                ctx[dins[1]] if dins[1] is not None else null,
+                ("u32", m_rows),
+                ("i32", ign),
+            ],
+            stream=resolve_stream(ref=ctx[douts[0]]),
+        )
+
+    loss_v, nval_v = ag.custom_vjp(
+        "r109_wnll_1step",
+        inputs=(logp, p_byte, tgt_sg),
+        out_specs=(("wnll_loss", (1,), "float32"), ("wnll_nval", (1,), "float32")),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(0, 1, 2),
+        saved_output_indices=(1,),
+        deterministic=True,
+    )
+    nval_box.append(nval_v.name)
+    return loss_v
+
+
 # ---------------------------------------------------------------------------
 # Internal Transformer Block, Init & Float64 Reference Helpers
 # ---------------------------------------------------------------------------
@@ -3381,11 +4653,25 @@ class LoopedHNetSmolModel:
             for st_cfg in self._stage_cfgs:
                 si = st_cfg.stage_idx
                 for li in range(st_cfg.num_encoder_layers):
-                    specs.update(mamba2_param_specs(st_cfg.mamba2, prefix=f"s{si}_enc{li}_", dtype=dt))
+                    specs.update(
+                        mamba2_param_specs(
+                            st_cfg.mamba2,
+                            prefix=f"s{si}_enc{li}_",
+                            dtype=dt,
+                            split_dt_proj=bool(c.split_dt_proj),
+                        )
+                    )
                 specs.update(RoutingModule.param_specs(st_cfg, prefix=f"s{si}_router_", dtype=dt))
                 specs.update(DeChunkLayer.param_specs(st_cfg, prefix=f"s{si}_dechunk_", dtype=dt))
                 for li in range(st_cfg.num_decoder_layers):
-                    specs.update(mamba2_param_specs(st_cfg.mamba2, prefix=f"s{si}_dec{li}_", dtype=dt))
+                    specs.update(
+                        mamba2_param_specs(
+                            st_cfg.mamba2,
+                            prefix=f"s{si}_dec{li}_",
+                            dtype=dt,
+                            split_dt_proj=bool(c.split_dt_proj),
+                        )
+                    )
         else:
             specs["embed_weight"] = ((int(c.vocab_size), int(c.hidden_size)), dt)
 
@@ -3403,6 +4689,9 @@ class LoopedHNetSmolModel:
         if c.has_ouro_gate:
             specs["core_exit_gate_w"] = ((int(c.hidden_size),), "float32")
             specs["core_exit_gate_b"] = ((1,), "float32")
+            if c.has_ouro_causal_router_feats:
+                specs["core_exit_gate_wp"] = ((1,), "float32")
+                specs["core_exit_gate_wl"] = ((1,), "float32")
         for i in range(int(c.num_coda_layers)):
             specs.update(_layer_param_specs(c, layer_prefix=f"coda_l{i}_", dtype=dt))
         if c.is_hierarchical and c.add_main_final_norm:
@@ -3429,7 +4718,12 @@ class LoopedHNetSmolModel:
                 si = st_cfg.stage_idx
                 for li in range(st_cfg.num_encoder_layers):
                     params.update(
-                        mamba2_init_params(st_cfg.mamba2, prefix=f"s{si}_enc{li}_", seed=base_seed + 100 * (si + 1) + li)
+                        mamba2_init_params(
+                            st_cfg.mamba2,
+                            prefix=f"s{si}_enc{li}_",
+                            seed=base_seed + 100 * (si + 1) + li,
+                            split_dt_proj=bool(c.split_dt_proj),
+                        )
                     )
                 params.update(RoutingModule.init_params(st_cfg, prefix=f"s{si}_router_"))
                 params.update(
@@ -3438,7 +4732,10 @@ class LoopedHNetSmolModel:
                 for li in range(st_cfg.num_decoder_layers):
                     params.update(
                         mamba2_init_params(
-                            st_cfg.mamba2, prefix=f"s{si}_dec{li}_", seed=base_seed + 100 * (si + 1) + 70 + li
+                            st_cfg.mamba2,
+                            prefix=f"s{si}_dec{li}_",
+                            seed=base_seed + 100 * (si + 1) + 70 + li,
+                            split_dt_proj=bool(c.split_dt_proj),
                         )
                     )
         else:
@@ -3464,6 +4761,9 @@ class LoopedHNetSmolModel:
                 rng_tr, (int(c.hidden_size),), 1.0 / math.sqrt(float(c.hidden_size))
             )
             params["core_exit_gate_b"] = np.full((1,), float(c.ouro_gate_bias_init), dtype=np.float32)
+            if c.has_ouro_causal_router_feats:
+                params["core_exit_gate_wp"] = np.zeros((1,), dtype=np.float32)
+                params["core_exit_gate_wl"] = np.zeros((1,), dtype=np.float32)
         if c.is_hierarchical and c.add_main_final_norm:
             params["core_final_norm"] = np.ones((int(c.hidden_size),), dtype=np.float32)
 
@@ -3511,11 +4811,19 @@ class LoopedHNetSmolModel:
             for st_cfg in self._stage_cfgs:
                 si = st_cfg.stage_idx
                 for li in range(st_cfg.num_encoder_layers):
-                    scales.update(mamba2_param_wd_scales(st_cfg.mamba2, prefix=f"s{si}_enc{li}_"))
+                    scales.update(
+                        mamba2_param_wd_scales(
+                            st_cfg.mamba2, prefix=f"s{si}_enc{li}_", split_dt_proj=bool(c.split_dt_proj)
+                        )
+                    )
                 scales.update(RoutingModule.param_wd_scales(st_cfg, prefix=f"s{si}_router_"))
                 scales.update(DeChunkLayer.param_wd_scales(st_cfg, prefix=f"s{si}_dechunk_"))
                 for li in range(st_cfg.num_decoder_layers):
-                    scales.update(mamba2_param_wd_scales(st_cfg.mamba2, prefix=f"s{si}_dec{li}_"))
+                    scales.update(
+                        mamba2_param_wd_scales(
+                            st_cfg.mamba2, prefix=f"s{si}_dec{li}_", split_dt_proj=bool(c.split_dt_proj)
+                        )
+                    )
         else:
             scales["embed_weight"] = emb_wd
 
@@ -3531,6 +4839,9 @@ class LoopedHNetSmolModel:
         if c.has_ouro_gate:
             scales["core_exit_gate_w"] = 1.0
             scales["core_exit_gate_b"] = 0.0
+            if c.has_ouro_causal_router_feats:
+                scales["core_exit_gate_wp"] = 0.0
+                scales["core_exit_gate_wl"] = 0.0
         for i in range(int(c.num_coda_layers)):
             scales.update(_layer_wd_scales(c, layer_prefix=f"coda_l{i}_"))
         if c.is_hierarchical and c.add_main_final_norm:
@@ -3576,6 +4887,12 @@ class LoopedHNetSmolModel:
         if use_embedding_segments:
             specs["embed_offsets"] = ((int(c.vocab_size) + 1,), "int32")
             specs["embed_pos"] = ((m,), "int32")
+        if c.depth_mode == "random_depth" and int(c.loop_depth) >= 2:
+            specs["depth_select"] = ((int(c.loop_depth),), "float32")
+        if c.depth_mode == "ouro_deep_sup" and c.ouro_deep_sup_mode == "two_step" and int(c.loop_depth) >= 2:
+            specs["aux_depth_select"] = ((int(c.loop_depth),), "float32")
+        if c.is_hierarchical and float(c.byte_skip_dropout_prob) > 0.0:
+            specs["byte_skip_mask"] = ((m, 1), "float32")
         return specs
 
     def prepare_batch_numpy(
@@ -3586,6 +4903,11 @@ class LoopedHNetSmolModel:
         pos_ids: np.ndarray | None = None,
         use_embedding_segments: bool = False,
         jitter_rng: np.random.Generator | None = None,
+        depth_rng: np.random.Generator | None = None,
+        step_depth_k: int | None = None,
+        aux_step_depth_k: int | None = None,
+        byte_skip_rng: np.random.Generator | None = None,
+        training: bool = True,
     ) -> dict[str, np.ndarray]:
         """Convert a ``data_pipeline.PackedBatch`` OR ``int[B, seq_len + 1]`` array to a model batch dict."""
         c = self.cfg
@@ -3652,6 +4974,46 @@ class LoopedHNetSmolModel:
             off, pos = ag.prepare_embedding_segments(inp, int(c.vocab_size))
             batch["embed_offsets"] = off
             batch["embed_pos"] = pos
+        if c.depth_mode == "random_depth" and int(c.loop_depth) >= 2:
+            r = int(c.loop_depth)
+            ds = np.zeros((r,), dtype=np.float32)
+            if step_depth_k is not None:
+                kk = int(step_depth_k)
+                if not (1 <= kk <= r):
+                    raise ValueError(f"step_depth_k ({kk}) must be in [1, {r}]")
+                ds[kk - 1] = 1.0
+            elif depth_rng is not None and training:
+                kk = int(depth_rng.integers(c.effective_random_depth_min, c.effective_random_depth_max + 1))
+                ds[kk - 1] = 1.0
+            else:
+                ds[r - 1] = 1.0
+            batch["depth_select"] = ds
+        if c.depth_mode == "ouro_deep_sup" and c.ouro_deep_sup_mode == "two_step" and int(c.loop_depth) >= 2:
+            r = int(c.loop_depth)
+            ads = np.zeros((r,), dtype=np.float32)
+            if aux_step_depth_k is not None:
+                kk = int(aux_step_depth_k)
+                if not (1 <= kk <= r):
+                    raise ValueError(f"aux_step_depth_k ({kk}) must be in [1, {r}]")
+                ads[kk - 1] = 1.0
+            elif depth_rng is not None and training:
+                kk = int(depth_rng.integers(1, r))  # sample intermediate step in {1..r-1}
+                ads[kk - 1] = 1.0
+            else:
+                ads[max(0, (r // 2) - 1)] = 1.0
+            batch["aux_depth_select"] = ads
+        if c.is_hierarchical and float(c.byte_skip_dropout_prob) > 0.0:
+            p_drop = float(c.byte_skip_dropout_prob)
+            if training:
+                rng_bs = (
+                    byte_skip_rng
+                    if byte_skip_rng is not None
+                    else np.random.default_rng(int(c.byte_skip_dropout_seed))
+                )
+                keep = (rng_bs.random((b * l_dim, 1)) >= p_drop).astype(np.float32)
+                batch["byte_skip_mask"] = keep * np.float32(1.0 / (1.0 - p_drop))
+            else:
+                batch["byte_skip_mask"] = np.ones((b * l_dim, 1), dtype=np.float32)
         return batch
 
     # ------------------------------------------------------------------
@@ -3671,12 +5033,25 @@ class LoopedHNetSmolModel:
         p_chunk: ag.Var | None,
         target_ratio: float,
         aux: dict[str, ag.Var],
-    ) -> tuple[ag.Var, ag.Var]:
+        depth_select: ag.Var | None = None,
+        aux_depth_select: ag.Var | None = None,
+        return_ouro_branches: bool = False,
+        return_2d: bool = False,
+    ) -> Any:
         c = self.cfg
-        b_dim, s_dim, d_dim = (int(v) for v in x_3d.shape)
-        m_rows = b_dim * s_dim
-
-        x_2d = ag.reshape(x_3d, (m_rows, d_dim))
+        if x_3d.ndim == 2:
+            if doc_id is not None:
+                b_dim, s_dim = int(doc_id.shape[0]), int(doc_id.shape[1])
+            else:
+                s_dim = int(c.main_seq_len)
+                b_dim = int(x_3d.shape[0]) // s_dim
+            d_dim = int(x_3d.shape[1])
+            m_rows = b_dim * s_dim
+            x_2d = x_3d
+        else:
+            b_dim, s_dim, d_dim = (int(v) for v in x_3d.shape)
+            m_rows = b_dim * s_dim
+            x_2d = ag.reshape(x_3d, (m_rows, d_dim))
 
         # 1. Optional Prelude layers (RQ3a)
         pre_sched = c.prelude_rope_schedule()
@@ -3709,7 +5084,7 @@ class LoopedHNetSmolModel:
                     doc_id=doc_id,
                 )
 
-        # 2. Recurrent Core (r >= 1) with RQ2 depth modes, RQ3b TBPTT & RQ3c injection
+        # 2. Recurrent Core (r >= 1) with RQ2 / R109-v3 depth modes, RQ3b TBPTT & RQ3c injection
         r = int(c.loop_depth)
         bptt_k = c.effective_bptt_steps
         detach_after = r - bptt_k
@@ -3732,9 +5107,30 @@ class LoopedHNetSmolModel:
                 )
             return cur
 
-        # Precompute spatial-surprise depth weights for entropy_coupled / entropy_coupled_v2 (zero extra params!)
+        # Precompute spatial-surprise depth weights (strictly causal OR quarantined legacy)
         ent_weights_3d: ag.Var | None = None
-        if c.depth_mode in ("entropy_coupled", "entropy_coupled_v2") and r >= 2:
+        if c.depth_mode == "causal_pchunk_depth" and r >= 2:
+            if chunk_starts is not None and doc_id is not None and p_chunk is not None:
+                ent_weights_3d = causal_pchunk_depth_weights(
+                    chunk_starts,
+                    doc_id,
+                    p_chunk,
+                    target_ratio=target_ratio,
+                    loop_depth=r,
+                    train_loop_depth=c.effective_train_loop_depth,
+                    temp=c.entropy_temp,
+                    p_weight=c.causal_depth_p_weight,
+                    len_weight=c.causal_depth_len_weight,
+                )
+            else:
+                r_tr_denom = float(max(1, int(c.effective_train_loop_depth) - 1))
+                u = np.arange(r, dtype=np.float64) / r_tr_denom
+                lg = -((u - 0.5) ** 2) / float(c.entropy_temp)
+                lg -= np.max(lg)
+                ex = np.exp(lg)
+                w_fb = (ex / np.sum(ex)).tolist()
+                ent_weights_3d = _const_exit_probs(x_2d, w_fb, b_dim=b_dim, s_dim=s_dim)
+        elif c.depth_mode in ("entropy_coupled", "entropy_coupled_v2") and r >= 2:
             if chunk_starts is not None and chunk_ends is not None and doc_id is not None and p_chunk is not None:
                 if c.depth_mode == "entropy_coupled_v2":
                     ent_weights_3d = entropy_coupled_v2_depth_weights(
@@ -3759,7 +5155,6 @@ class LoopedHNetSmolModel:
                         temp=c.entropy_temp,
                     )
             else:
-                # Non-hierarchical fallback (e.g. looped_bpe_smol with entropy_coupled(_v2))
                 if c.depth_mode == "entropy_coupled_v2":
                     r_tr_denom = float(max(1, int(c.effective_train_loop_depth) - 1))
                     u = np.arange(r, dtype=np.float64) / r_tr_denom
@@ -3773,15 +5168,34 @@ class LoopedHNetSmolModel:
                 w_fb = (ex / np.sum(ex)).tolist()
                 ent_weights_3d = _const_exit_probs(x_2d, w_fb, b_dim=b_dim, s_dim=s_dim)
 
+        # Precompute strictly causal Ouro router features ONCE when enabled
+        p_feat: ag.Var | None = None
+        len_feat: ag.Var | None = None
+        if (
+            r >= 2
+            and c.has_ouro_causal_router_feats
+            and chunk_starts is not None
+            and doc_id is not None
+            and p_chunk is not None
+        ):
+            p_feat, len_feat = _causal_router_feats(
+                chunk_starts,
+                doc_id,
+                p_chunk,
+                target_ratio=target_ratio,
+            )
+
         fixed_prior_w = c.fixed_prior_weights(r) if (c.depth_mode == "fixed_prior" and r >= 2) else ()
-        ouro_prior_w = c.ouro_prior_weights(r) if (c.depth_mode == "ouro" and r >= 2) else ()
+        ouro_prior_w = c.ouro_prior_weights(r) if (c.depth_mode in ("ouro", "ouro_deep_sup") and r >= 2) else ()
 
         h_pre = x_2d
         h_pre_active = h_pre
         h_cur = x_2d
         accum_h: ag.Var | None = None
+        accum_aux_h: ag.Var | None = None
         survival: ag.Var | None = None
         ouro_probs: list[ag.Var] = []
+        ouro_h_steps: list[ag.Var] = []
         step_deltas_list: list[ag.Var] = []
         mor_loss_terms: list[ag.Var] = []
 
@@ -3816,12 +5230,20 @@ class LoopedHNetSmolModel:
             if emit_loop_telemetry:
                 step_deltas_list.append(_step_delta_l2(h_cur, h_prev, doc_id))
 
-            # RQ2 Depth Aggregation
-            if r >= 2 and c.depth_mode == "ouro":
+            # RQ2 / R109-v3 Depth Aggregation
+            if r >= 2 and c.depth_mode in ("ouro", "ouro_deep_sup"):
                 w_gate = params["core_exit_gate_w"]
                 b_gate = params["core_exit_gate_b"]
                 if step_idx < r - 1:
                     z_k = _row_dot_bias(h_cur, w_gate, b_gate)
+                    if p_feat is not None and len_feat is not None:
+                        z_rf = _affine_2feats(
+                            p_feat,
+                            len_feat,
+                            params["core_exit_gate_wp"],
+                            params["core_exit_gate_wl"],
+                        )
+                        z_k = ag.add(z_k, z_rf)
                     q_k = ag.sigmoid(z_k)
                     one_minus_q_k = ag.sigmoid(ag.neg(z_k))
                     if survival is None:
@@ -3834,16 +5256,25 @@ class LoopedHNetSmolModel:
                     assert survival is not None
                     p_k = survival
                 ouro_probs.append(p_k)
-                contrib = _row_scale_2d(h_cur, p_k, b_dim=b_dim, s_dim=s_dim)
-                accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
+                ouro_h_steps.append(h_cur)
+                if c.depth_mode == "ouro" or c.ouro_deep_sup_mode == "two_step" or (not return_ouro_branches):
+                    contrib = _row_scale_2d(h_cur, p_k, b_dim=b_dim, s_dim=s_dim)
+                    accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
+                if c.depth_mode == "ouro_deep_sup" and c.ouro_deep_sup_mode == "two_step" and aux_depth_select is not None:
+                    aux_c = _scale_by_vec_idx(h_cur, aux_depth_select, step_idx)
+                    accum_aux_h = aux_c if accum_aux_h is None else ag.add(accum_aux_h, aux_c)
                 if c.mor_loss_weight > 0.0:
                     mor_loss_terms.append(
                         _kl_term_1step(p_k, doc_id, prior_prob=ouro_prior_w[step_idx], weight=c.mor_loss_weight)
                     )
+            elif r >= 2 and c.depth_mode == "random_depth":
+                if depth_select is not None:
+                    contrib = _scale_by_vec_idx(h_cur, depth_select, step_idx)
+                    accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
             elif r >= 2 and c.depth_mode == "fixed_prior":
                 contrib = ag.scale(h_cur, float(fixed_prior_w[step_idx]))
                 accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
-            elif r >= 2 and c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
+            elif r >= 2 and c.depth_mode in ("causal_pchunk_depth", "entropy_coupled", "entropy_coupled_v2"):
                 assert ent_weights_3d is not None
                 w_k = _extract_col_f32(ent_weights_3d, step_idx)
                 contrib = _row_scale_2d(h_cur, w_k, b_dim=b_dim, s_dim=s_dim)
@@ -3856,6 +5287,8 @@ class LoopedHNetSmolModel:
                     h_pre_active = ag.stop_gradient(h_pre)
                 if accum_h is not None:
                     accum_h = ag.stop_gradient(accum_h)
+                if accum_aux_h is not None:
+                    accum_aux_h = ag.stop_gradient(accum_aux_h)
                 if survival is not None:
                     survival = ag.stop_gradient(survival)
 
@@ -3872,11 +5305,17 @@ class LoopedHNetSmolModel:
         if emit_loop_telemetry:
             if r == 1:
                 aux["exit_probs"] = _const_exit_probs(out_2d, (1.0,), b_dim=b_dim, s_dim=s_dim)
-            elif c.depth_mode == "ouro":
+            elif c.depth_mode in ("ouro", "ouro_deep_sup"):
                 aux["exit_probs"] = _pack_cols_to_3d(ouro_probs, b_dim=b_dim, s_dim=s_dim)
+            elif c.depth_mode == "random_depth":
+                if depth_select is not None:
+                    aux["exit_probs"] = _bcast_1d_to_3d(depth_select, b_dim=b_dim, s_dim=s_dim)
+                else:
+                    one_hot = [0.0] * (r - 1) + [1.0]
+                    aux["exit_probs"] = _const_exit_probs(out_2d, one_hot, b_dim=b_dim, s_dim=s_dim)
             elif c.depth_mode == "fixed_prior":
                 aux["exit_probs"] = _const_exit_probs(out_2d, fixed_prior_w, b_dim=b_dim, s_dim=s_dim)
-            elif c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
+            elif c.depth_mode in ("causal_pchunk_depth", "entropy_coupled", "entropy_coupled_v2"):
                 assert ent_weights_3d is not None
                 aux["exit_probs"] = ent_weights_3d
             else:
@@ -3884,13 +5323,29 @@ class LoopedHNetSmolModel:
                 aux["exit_probs"] = _const_exit_probs(out_2d, one_hot, b_dim=b_dim, s_dim=s_dim)
             aux["step_deltas"] = _pack_scalars_to_1d(step_deltas_list)
 
-        # 3. Optional Coda layers (RQ3a)
+        # 3. Optional Coda layers (RQ3a) + core_final_norm
         coda_sched = c.coda_rope_schedule()
-        for i in range(int(c.num_coda_layers)):
-            if c.checkpoint_core:
-                with ag.region(f"coda_l{i}", recompute=True):
-                    out_2d = _smol_block_2d(
-                        out_2d,
+
+        def _apply_coda_and_norm(h_in_2d: ag.Var) -> ag.Var:
+            cur = h_in_2d
+            for i in range(int(c.num_coda_layers)):
+                if c.checkpoint_core:
+                    with ag.region(f"coda_l{i}", recompute=True):
+                        cur = _smol_block_2d(
+                            cur,
+                            cfg=c,
+                            b_dim=b_dim,
+                            s_dim=s_dim,
+                            use_rope=coda_sched[i],
+                            params=params,
+                            layer_prefix=f"coda_l{i}_",
+                            rope_cos=rope_cos,
+                            rope_sin=rope_sin,
+                            doc_id=doc_id,
+                        )
+                else:
+                    cur = _smol_block_2d(
+                        cur,
                         cfg=c,
                         b_dim=b_dim,
                         s_dim=s_dim,
@@ -3901,24 +5356,34 @@ class LoopedHNetSmolModel:
                         rope_sin=rope_sin,
                         doc_id=doc_id,
                     )
-            else:
-                out_2d = _smol_block_2d(
-                    out_2d,
-                    cfg=c,
-                    b_dim=b_dim,
-                    s_dim=s_dim,
-                    use_rope=coda_sched[i],
-                    params=params,
-                    layer_prefix=f"coda_l{i}_",
-                    rope_cos=rope_cos,
-                    rope_sin=rope_sin,
-                    doc_id=doc_id,
-                )
+            if c.is_hierarchical and c.add_main_final_norm:
+                cur = ag.rms_norm(cur, params["core_final_norm"], eps=c.rms_norm_eps)
+            return cur
 
-        if c.is_hierarchical and c.add_main_final_norm:
-            out_2d = ag.rms_norm(out_2d, params["core_final_norm"], eps=c.rms_norm_eps)
+        if return_ouro_branches and c.depth_mode == "ouro_deep_sup" and r >= 2:
+            if c.ouro_deep_sup_mode == "full":
+                br_h = [
+                    _apply_coda_and_norm(hk) if return_2d else ag.reshape(_apply_coda_and_norm(hk), (b_dim, s_dim, d_dim))
+                    for hk in ouro_h_steps
+                ]
+                br_p = [ag.reshape(pk, (b_dim, s_dim, 1)) for pk in ouro_probs]
+                return br_h, br_p, mor_loss
+            # two_step mode: [blended, aux_step]
+            h_aux_2d = accum_aux_h if accum_aux_h is not None else ouro_h_steps[max(0, (r // 2) - 1)]
+            br_h = [
+                _apply_coda_and_norm(out_2d)
+                if return_2d
+                else ag.reshape(_apply_coda_and_norm(out_2d), (b_dim, s_dim, d_dim)),
+                _apply_coda_and_norm(h_aux_2d)
+                if return_2d
+                else ag.reshape(_apply_coda_and_norm(h_aux_2d), (b_dim, s_dim, d_dim)),
+            ]
+            return br_h, [], mor_loss
 
-        return ag.reshape(out_2d, (b_dim, s_dim, d_dim)), mor_loss
+        final_2d = _apply_coda_and_norm(out_2d)
+        if return_2d:
+            return final_2d, mor_loss
+        return ag.reshape(final_2d, (b_dim, s_dim, d_dim)), mor_loss
 
     # ------------------------------------------------------------------
     # Traced Recursive H-Net Stages + Loss Function
@@ -3936,14 +5401,40 @@ class LoopedHNetSmolModel:
         aux: dict[str, ag.Var],
         mor_box: list[ag.Var],
         prev_byte_starts: ag.Var | None = None,
-    ) -> ag.Var:
+        *,
+        depth_select: ag.Var | None = None,
+        aux_depth_select: ag.Var | None = None,
+        byte_skip_mask: ag.Var | None = None,
+        return_ouro_branches: bool = False,
+    ) -> Any:
+        c = self.cfg
         st_cfg = self._stage_cfgs[stage_idx]
         si = st_cfg.stage_idx
-        h = x
-        for li in range(st_cfg.num_encoder_layers):
-            h = mamba2_block_forward(h, params, st_cfg.mamba2, prefix=f"s{si}_enc{li}_", doc_id=doc_id)
+        b_dim, l_dim = int(doc_id.shape[0]), int(doc_id.shape[1])
+        d_dim = int(st_cfg.d_model)
+        keep_2d = bool(c.keep_residual_2d)
 
-        routing = RoutingModule.route_forward(h, doc_id, params, st_cfg, prefix=f"s{si}_router_")
+        h = x
+        if keep_2d and h.ndim == 3:
+            h = ag.reshape(h, (b_dim * l_dim, d_dim))
+        elif (not keep_2d) and h.ndim == 2:
+            h = ag.reshape(h, (b_dim, l_dim, d_dim))
+
+        for li in range(st_cfg.num_encoder_layers):
+            h = mamba2_block_forward(
+                h,
+                params,
+                st_cfg.mamba2,
+                prefix=f"s{si}_enc{li}_",
+                doc_id=doc_id,
+                split_dt_proj=bool(c.split_dt_proj),
+                reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
+                keep_residual_2d=keep_2d,
+                use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+            )
+
+        h_3d = ag.reshape(h, (b_dim, l_dim, d_dim)) if h.ndim == 2 else h
+        routing = RoutingModule.route_forward(h_3d, doc_id, params, st_cfg, prefix=f"s{si}_router_")
         ratio_losses.append(routing.ratio_loss)
 
         aux[f"s{si}_b_mask"] = routing.b_mask_i32
@@ -3960,10 +5451,52 @@ class LoopedHNetSmolModel:
             else compose_byte_offsets(prev_byte_starts, routing.chunk_starts)
         )
 
-        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward(h, routing, st_cfg)
+        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward(h_3d, routing, st_cfg)
+
+        # Outer byte-skip dropout regularization (stage 0 only; 100% causal per-position mask)
+        h_skip_3d = h_3d
+        if stage_idx == 0 and byte_skip_mask is not None:
+            h_2d_for_skip = h if h.ndim == 2 else ag.reshape(h_3d, (b_dim * l_dim, d_dim))
+            h_skip_3d = ag.reshape(_row_scale_2d(h_2d_for_skip, byte_skip_mask, b_dim=b_dim, s_dim=l_dim), (b_dim, l_dim, d_dim))
+
+        res_scale = c.effective_residual_bypass_scale
+
+        def _decode_one_branch(z_m: ag.Var) -> ag.Var:
+            hd = DeChunkLayer.forward(
+                z_m,
+                h_skip_3d,
+                p_chunk,
+                routing,
+                params,
+                st_cfg,
+                prefix=f"s{si}_dechunk_",
+                ste_mode=c.ste_mode,
+                residual_scale=res_scale,
+            )
+            if keep_2d and hd.ndim == 3:
+                hd = ag.reshape(hd, (b_dim * l_dim, d_dim))
+            for li in range(st_cfg.num_decoder_layers):
+                hd = mamba2_block_forward(
+                    hd,
+                    params,
+                    st_cfg.mamba2,
+                    prefix=f"s{si}_dec{li}_",
+                    doc_id=doc_id,
+                    split_dt_proj=bool(c.split_dt_proj),
+                    reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
+                    keep_residual_2d=keep_2d,
+                    use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+                )
+            # Keep stage-0 output 2-D so dec_last->final_norm triggers fuse_add_rms_norm!
+            # Inner stages (> 0) return 3-D [B, L_stage, D_stage] to outer DeChunkLayer.
+            if stage_idx > 0 and hd.ndim == 2:
+                hd = ag.reshape(hd, (b_dim, l_dim, d_dim))
+            return hd
+
+        is_ouro_multi = bool(return_ouro_branches and c.depth_mode == "ouro_deep_sup" and int(c.loop_depth) >= 2)
 
         if stage_idx + 1 < len(self._stage_cfgs):
-            z_main = self._forward_stage_var(
+            inner_out = self._forward_stage_var(
                 stage_idx + 1,
                 x_next,
                 chunk_doc_id,
@@ -3974,10 +5507,29 @@ class LoopedHNetSmolModel:
                 aux,
                 mor_box,
                 prev_byte_starts=byte_starts,
+                depth_select=depth_select,
+                aux_depth_select=aux_depth_select,
+                byte_skip_mask=None,
+                return_ouro_branches=is_ouro_multi,
             )
+            if is_ouro_multi:
+                z_list, p_list = inner_out
+                h_dec_list = [_decode_one_branch(zm) for zm in z_list]
+                p_up_list = [
+                    ag.segment_broadcast(
+                        pk,
+                        routing.chunk_idx,
+                        routing.chunk_starts,
+                        routing.chunk_ends,
+                        chunk_counts=routing.chunk_counts,
+                    )
+                    for pk in p_list
+                ]
+                return h_dec_list, p_up_list
+            z_main = inner_out
         else:
-            if self.cfg.any_uses_rope():
-                if self.cfg.pos_mode == "byte_offset_3_1":
+            if c.any_uses_rope():
+                if c.pos_mode == "byte_offset_3_1":
                     assert rope_cos_in is not None and rope_sin_in is not None
                     cos_c, sin_c = gather_rope_by_pos(rope_cos_in, rope_sin_in, byte_starts)
                 else:
@@ -3985,7 +5537,7 @@ class LoopedHNetSmolModel:
             else:
                 cos_c, sin_c = None, None
 
-            z_main, mor_loss = self._run_main_core_var(
+            core_res = self._run_main_core_var(
                 x_next,
                 params=params,
                 doc_id=chunk_doc_id,
@@ -3996,23 +5548,29 @@ class LoopedHNetSmolModel:
                 p_chunk=p_chunk,
                 target_ratio=float(st_cfg.target_ratio),
                 aux=aux,
+                depth_select=depth_select,
+                aux_depth_select=aux_depth_select,
+                return_ouro_branches=is_ouro_multi,
             )
+            if is_ouro_multi:
+                z_list, p_list, mor_loss = core_res
+                mor_box.append(mor_loss)
+                h_dec_list = [_decode_one_branch(zm) for zm in z_list]
+                p_up_list = [
+                    ag.segment_broadcast(
+                        pk,
+                        routing.chunk_idx,
+                        routing.chunk_starts,
+                        routing.chunk_ends,
+                        chunk_counts=routing.chunk_counts,
+                    )
+                    for pk in p_list
+                ]
+                return h_dec_list, p_up_list
+            z_main, mor_loss = core_res
             mor_box.append(mor_loss)
 
-        h_dec = DeChunkLayer.forward(
-            z_main,
-            h,
-            p_chunk,
-            routing,
-            params,
-            st_cfg,
-            prefix=f"s{si}_dechunk_",
-            ste_mode=self.cfg.ste_mode,
-            residual_scale=float(self.cfg.residual_bypass_scale),
-        )
-        for li in range(st_cfg.num_decoder_layers):
-            h_dec = mamba2_block_forward(h_dec, params, st_cfg.mamba2, prefix=f"s{si}_dec{li}_", doc_id=doc_id)
-        return h_dec
+        return _decode_one_branch(z_main)
 
     def make_loss_fn(
         self,
@@ -4030,6 +5588,44 @@ class LoopedHNetSmolModel:
         ign = int(ignore_index)
         param_keys = tuple(self.param_specs(dtype=dtype).keys())
         has_rope = c.any_uses_rope()
+        is_ouro_ds = bool(c.depth_mode == "ouro_deep_sup" and int(c.loop_depth) >= 2)
+        keep_2d = bool(c.keep_residual_2d)
+
+        def _compute_ouro_ds_lm_loss(
+            h_list: list[ag.Var],
+            p_byte_list: list[ag.Var],
+            *,
+            d_out: int,
+            final_norm_w: ag.Var,
+            lm_w: ag.Var,
+            target_ids: ag.Var,
+            aux_dict: dict[str, ag.Var],
+        ) -> ag.Var:
+            if c.ouro_deep_sup_mode == "full":
+                terms: list[ag.Var] = []
+                for hk, pk_b in zip(h_list, p_byte_list, strict=True):
+                    hk_2d = hk if hk.ndim == 2 else ag.reshape(hk, (b_dim * l_dim, d_out))
+                    hf_k = ag.rms_norm(hk_2d, final_norm_w, eps=c.rms_norm_eps)
+                    logp_k = ag.linear_logprobs(hf_k, lm_w, target_ids, ignore_index=ign)
+                    pb_flat = ag.reshape(pk_b, (b_dim * l_dim,))
+                    terms.append(_weighted_nll_1step(logp_k, pb_flat, target_ids, ignore_index=ign))
+                lm_l = terms[0]
+                for t_v in terms[1:]:
+                    lm_l = ag.add(lm_l, t_v)
+                return lm_l
+            # two_step mode: h_list = [h_blended, h_aux]
+            h0 = h_list[0] if h_list[0].ndim == 2 else ag.reshape(h_list[0], (b_dim * l_dim, d_out))
+            h1 = h_list[1] if h_list[1].ndim == 2 else ag.reshape(h_list[1], (b_dim * l_dim, d_out))
+            hf0 = ag.rms_norm(h0, final_norm_w, eps=c.rms_norm_eps)
+            hf1 = ag.rms_norm(h1, final_norm_w, eps=c.rms_norm_eps)
+            loss_main = ag.linear_cross_entropy(hf0, lm_w, target_ids, ignore_index=ign, z_loss=float(c.z_loss_coeff))
+            loss_aux = ag.linear_cross_entropy(hf1, lm_w, target_ids, ignore_index=ign, z_loss=0.0)
+            aux_dict["lm_loss_main"] = ag.stop_gradient(loss_main)
+            aux_dict["lm_loss_aux"] = ag.stop_gradient(loss_aux)
+            w_aux = float(c.ouro_deep_sup_aux_weight)
+            if w_aux > 0.0:
+                return ag.add(loss_main, ag.scale(loss_aux, w_aux))
+            return loss_main
 
         def loss_fn(**kwargs: ag.Var) -> ag.Var | tuple[ag.Var, dict[str, ag.Var]]:
             params = {k: kwargs[k] for k in param_keys}
@@ -4038,14 +5634,17 @@ class LoopedHNetSmolModel:
             rope_sin = kwargs["rope_sin"] if has_rope else None
             emb_off = kwargs["embed_offsets"] if use_embedding_segments else None
             emb_pos = kwargs["embed_pos"] if use_embedding_segments else None
+            depth_sel = kwargs.get("depth_select")
+            aux_depth_sel = kwargs.get("aux_depth_select")
+            bs_mask = kwargs.get("byte_skip_mask")
 
             if c.is_hierarchical:
                 d0 = int(c.stages[0].d_model)
                 emb = ag.embedding(params["byte_embed"], kwargs["input_ids"], offsets=emb_off, pos=emb_pos)
-                x0 = ag.reshape(emb, (b_dim, l_dim, d0))
+                x0 = emb if keep_2d else ag.reshape(emb, (b_dim, l_dim, d0))
                 ratio_losses: list[ag.Var] = []
                 mor_box: list[ag.Var] = []
-                h_out = self._forward_stage_var(
+                stage_out = self._forward_stage_var(
                     0,
                     x0,
                     kwargs["doc_id"],
@@ -4055,12 +5654,30 @@ class LoopedHNetSmolModel:
                     ratio_losses,
                     aux,
                     mor_box,
+                    depth_select=depth_sel,
+                    aux_depth_select=aux_depth_sel,
+                    byte_skip_mask=bs_mask,
+                    return_ouro_branches=is_ouro_ds,
                 )
-                h_final = ag.rms_norm(ag.reshape(h_out, (b_dim * l_dim, d0)), params["final_norm"], eps=c.rms_norm_eps)
                 lm_w = params["byte_embed"] if c.tie_word_embeddings else params["lm_head"]
-                lm_loss = ag.linear_cross_entropy(
-                    h_final, lm_w, kwargs["target_ids"], ignore_index=ign, z_loss=float(c.z_loss_coeff)
-                )
+                if is_ouro_ds:
+                    h_list, p_byte_list = stage_out
+                    lm_loss = _compute_ouro_ds_lm_loss(
+                        h_list,
+                        p_byte_list,
+                        d_out=d0,
+                        final_norm_w=params["final_norm"],
+                        lm_w=lm_w,
+                        target_ids=kwargs["target_ids"],
+                        aux_dict=aux,
+                    )
+                else:
+                    h_out = stage_out
+                    h_out_2d = h_out if h_out.ndim == 2 else ag.reshape(h_out, (b_dim * l_dim, d0))
+                    h_final = ag.rms_norm(h_out_2d, params["final_norm"], eps=c.rms_norm_eps)
+                    lm_loss = ag.linear_cross_entropy(
+                        h_final, lm_w, kwargs["target_ids"], ignore_index=ign, z_loss=float(c.z_loss_coeff)
+                    )
                 ratio_loss = ratio_losses[0]
                 for rl in ratio_losses[1:]:
                     ratio_loss = ag.add(ratio_loss, rl)
@@ -4071,13 +5688,13 @@ class LoopedHNetSmolModel:
             else:
                 d = int(c.hidden_size)
                 emb = ag.embedding(params["embed_weight"], kwargs["input_ids"], offsets=emb_off, pos=emb_pos)
-                x0 = ag.reshape(emb, (b_dim, l_dim, d))
+                x0 = emb if keep_2d else ag.reshape(emb, (b_dim, l_dim, d))
                 if has_rope and c.pos_mode == "byte_offset_3_1":
                     assert rope_cos is not None and rope_sin is not None
                     cos_c, sin_c = gather_rope_by_pos(rope_cos, rope_sin, kwargs["pos_ids"])
                 else:
                     cos_c, sin_c = rope_cos, rope_sin
-                h_core, mor_loss = self._run_main_core_var(
+                core_res = self._run_main_core_var(
                     x0,
                     params=params,
                     doc_id=kwargs.get("doc_id"),
@@ -4088,12 +5705,30 @@ class LoopedHNetSmolModel:
                     p_chunk=None,
                     target_ratio=1.0,
                     aux=aux,
+                    depth_select=depth_sel,
+                    aux_depth_select=aux_depth_sel,
+                    return_ouro_branches=is_ouro_ds,
+                    return_2d=keep_2d,
                 )
-                h_final = ag.rms_norm(ag.reshape(h_core, (b_dim * l_dim, d)), params["final_norm"], eps=c.rms_norm_eps)
                 lm_w = params["embed_weight"] if c.tie_word_embeddings else params["lm_head_weight"]
-                lm_loss = ag.linear_cross_entropy(
-                    h_final, lm_w, kwargs["target_ids"], ignore_index=ign, z_loss=float(c.z_loss_coeff)
-                )
+                if is_ouro_ds:
+                    h_list, p_list, mor_loss = core_res
+                    lm_loss = _compute_ouro_ds_lm_loss(
+                        h_list,
+                        p_list,
+                        d_out=d,
+                        final_norm_w=params["final_norm"],
+                        lm_w=lm_w,
+                        target_ids=kwargs["target_ids"],
+                        aux_dict=aux,
+                    )
+                else:
+                    h_core, mor_loss = core_res
+                    h_core_2d = h_core if h_core.ndim == 2 else ag.reshape(h_core, (b_dim * l_dim, d))
+                    h_final = ag.rms_norm(h_core_2d, params["final_norm"], eps=c.rms_norm_eps)
+                    lm_loss = ag.linear_cross_entropy(
+                        h_final, lm_w, kwargs["target_ids"], ignore_index=ign, z_loss=float(c.z_loss_coeff)
+                    )
                 ratio_loss = _zero_scalar(lm_loss, name="ratio_loss")
                 total_loss = (
                     ag.add(lm_loss, mor_loss)
@@ -4277,7 +5912,10 @@ class LoopedHNetSmolModel:
         chunk_ends: np.ndarray | None,
         p_chunk: np.ndarray | None,
         target_ratio: float,
-    ) -> tuple[np.ndarray, float, np.ndarray | None, np.ndarray | None]:
+        depth_select: np.ndarray | None = None,
+        aux_depth_select: np.ndarray | None = None,
+        return_ouro_branches: bool = False,
+    ) -> Any:
         c = self.cfg
         b_dim, s_dim, d_dim = x_3d.shape
         m_rows = b_dim * s_dim
@@ -4304,10 +5942,47 @@ class LoopedHNetSmolModel:
         h_pre = x_2d.copy()
         h_cur = x_2d.copy()
         accum_h = np.zeros_like(h_cur)
+        accum_aux_h = np.zeros_like(h_cur)
         survival = np.ones((m_rows, 1), dtype=np.float64)
 
+        ds_vec: np.ndarray | None = None
+        if c.depth_mode == "random_depth" and r >= 2:
+            if depth_select is not None:
+                ds_vec = np.asarray(depth_select, dtype=np.float64).reshape(r)
+            else:
+                ds_vec = np.zeros((r,), dtype=np.float64)
+                ds_vec[r - 1] = 1.0
+
+        ads_vec: np.ndarray | None = None
+        if c.depth_mode == "ouro_deep_sup" and c.ouro_deep_sup_mode == "two_step" and r >= 2:
+            if aux_depth_select is not None:
+                ads_vec = np.asarray(aux_depth_select, dtype=np.float64).reshape(r)
+            else:
+                ads_vec = np.zeros((r,), dtype=np.float64)
+                ads_vec[max(0, (r // 2) - 1)] = 1.0
+
         ent_w: np.ndarray | None = None
-        if c.depth_mode in ("entropy_coupled", "entropy_coupled_v2") and r >= 2:
+        if c.depth_mode == "causal_pchunk_depth" and r >= 2:
+            if chunk_starts is not None and doc_id is not None and p_chunk is not None:
+                ent_w = causal_pchunk_depth_weights_numpy(
+                    chunk_starts,
+                    doc_id,
+                    p_chunk,
+                    target_ratio=target_ratio,
+                    loop_depth=r,
+                    train_loop_depth=c.effective_train_loop_depth,
+                    temp=c.entropy_temp,
+                    p_weight=c.causal_depth_p_weight,
+                    len_weight=c.causal_depth_len_weight,
+                )
+            else:
+                r_tr_denom = float(max(1, int(c.effective_train_loop_depth) - 1))
+                u = np.arange(r, dtype=np.float64) / r_tr_denom
+                lg = -((u - 0.5) ** 2) / float(c.entropy_temp)
+                lg -= np.max(lg)
+                ex = np.exp(lg)
+                ent_w = np.broadcast_to((ex / np.sum(ex))[None, None, :], (b_dim, s_dim, r)).copy()
+        elif c.depth_mode in ("entropy_coupled", "entropy_coupled_v2") and r >= 2:
             if chunk_starts is not None and chunk_ends is not None and doc_id is not None and p_chunk is not None:
                 if c.depth_mode == "entropy_coupled_v2":
                     ent_w = entropy_coupled_v2_depth_weights_numpy(
@@ -4344,9 +6019,21 @@ class LoopedHNetSmolModel:
                 ex = np.exp(lg)
                 ent_w = np.broadcast_to((ex / np.sum(ex))[None, None, :], (b_dim, s_dim, r)).copy()
 
+        pf_np: np.ndarray | None = None
+        lf_np: np.ndarray | None = None
+        if (
+            r >= 2
+            and c.has_ouro_causal_router_feats
+            and chunk_starts is not None
+            and doc_id is not None
+            and p_chunk is not None
+        ):
+            pf_np, lf_np = _causal_router_feats_numpy(chunk_starts, doc_id, p_chunk, target_ratio=target_ratio)
+
         fp_w = c.fixed_prior_weights(r) if (c.depth_mode == "fixed_prior" and r >= 2) else ()
-        ouro_pi = c.ouro_prior_weights(r) if (c.depth_mode == "ouro" and r >= 2) else ()
+        ouro_pi = c.ouro_prior_weights(r) if (c.depth_mode in ("ouro", "ouro_deep_sup") and r >= 2) else ()
         ouro_probs: list[np.ndarray] = []
+        ouro_h_steps: list[np.ndarray] = []
         step_deltas: list[float] = []
         mor_loss = 0.0
         valid_flat = (
@@ -4390,33 +6077,47 @@ class LoopedHNetSmolModel:
                 norms = np.sqrt(np.sum((h_cur - h_prev) ** 2, axis=-1))
                 step_deltas.append(float(np.mean(norms[valid_flat])) if np.any(valid_flat) else 0.0)
 
-            if r >= 2 and c.depth_mode == "ouro":
+            if r >= 2 and c.depth_mode in ("ouro", "ouro_deep_sup"):
                 if step_idx < r - 1:
                     wg = np.asarray(params["core_exit_gate_w"], dtype=np.float64)
                     bg = float(np.asarray(params["core_exit_gate_b"], dtype=np.float64).reshape(-1)[0])
                     z_k = (h_cur @ wg + bg).reshape(m_rows, 1)
+                    if pf_np is not None and lf_np is not None:
+                        wp = float(np.asarray(params["core_exit_gate_wp"], dtype=np.float64).reshape(-1)[0])
+                        wl = float(np.asarray(params["core_exit_gate_wl"], dtype=np.float64).reshape(-1)[0])
+                        z_k = z_k + (wp * pf_np + wl * lf_np).reshape(m_rows, 1)
                     q_k = _sigmoid_f64(z_k)
                     p_k = survival * q_k
                     survival = survival * _sigmoid_f64(-z_k)
                 else:
                     p_k = survival.copy()
                 ouro_probs.append(p_k)
+                ouro_h_steps.append(h_cur.copy())
                 accum_h = accum_h + h_cur * p_k
+                if ads_vec is not None:
+                    accum_aux_h = accum_aux_h + h_cur * float(ads_vec[step_idx])
                 if c.mor_loss_weight > 0.0 and n_valid > 0.0:
                     pf = p_k.reshape(m_rows)
                     log_pi = math.log(max(ouro_pi[step_idx], 1e-12))
                     mor_loss += float(c.mor_loss_weight) * float(
                         np.sum(np.where(valid_flat, pf * (np.log(pf + 1e-6) - log_pi), 0.0)) / n_valid
                     )
+            elif r >= 2 and c.depth_mode == "random_depth":
+                assert ds_vec is not None
+                accum_h = accum_h + h_cur * float(ds_vec[step_idx])
             elif r >= 2 and c.depth_mode == "fixed_prior":
                 accum_h = accum_h + h_cur * float(fp_w[step_idx])
-            elif r >= 2 and c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
+            elif r >= 2 and c.depth_mode in ("causal_pchunk_depth", "entropy_coupled", "entropy_coupled_v2"):
                 assert ent_w is not None
                 accum_h = accum_h + h_cur * ent_w[:, :, step_idx].reshape(m_rows, 1)
 
         out_2d = (
             accum_h
-            if (r >= 2 and c.depth_mode in ("ouro", "fixed_prior", "entropy_coupled", "entropy_coupled_v2"))
+            if (
+                r >= 2
+                and c.depth_mode
+                in ("ouro", "ouro_deep_sup", "random_depth", "fixed_prior", "causal_pchunk_depth", "entropy_coupled", "entropy_coupled_v2")
+            )
             else h_cur
         )
 
@@ -4425,11 +6126,14 @@ class LoopedHNetSmolModel:
         if c.is_looped:
             if r == 1:
                 exit_probs_np = np.ones((b_dim, s_dim, 1), dtype=np.float64)
-            elif c.depth_mode == "ouro":
+            elif c.depth_mode in ("ouro", "ouro_deep_sup"):
                 exit_probs_np = np.concatenate(ouro_probs, axis=-1).reshape(b_dim, s_dim, r)
+            elif c.depth_mode == "random_depth":
+                assert ds_vec is not None
+                exit_probs_np = np.broadcast_to(ds_vec[None, None, :], (b_dim, s_dim, r)).copy()
             elif c.depth_mode == "fixed_prior":
                 exit_probs_np = np.broadcast_to(np.asarray(fp_w, dtype=np.float64)[None, None, :], (b_dim, s_dim, r)).copy()
-            elif c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
+            elif c.depth_mode in ("causal_pchunk_depth", "entropy_coupled", "entropy_coupled_v2"):
                 assert ent_w is not None
                 exit_probs_np = ent_w.copy()
             else:
@@ -4439,24 +6143,35 @@ class LoopedHNetSmolModel:
             deltas_np = np.asarray(step_deltas, dtype=np.float64)
 
         coda_sched = c.coda_rope_schedule()
-        for i in range(int(c.num_coda_layers)):
-            out_2d = _smol_block_f64(
-                out_2d,
-                cfg=c,
-                b_dim=b_dim,
-                s_dim=s_dim,
-                use_rope=coda_sched[i],
-                params=params,
-                layer_prefix=f"coda_l{i}_",
-                rope_cos=rope_cos,
-                rope_sin=rope_sin,
-                doc_id=doc_id,
-            )
 
-        if c.is_hierarchical and c.add_main_final_norm:
-            out_2d = _rms_norm_f64(out_2d, np.asarray(params["core_final_norm"], dtype=np.float64), eps)
+        def _apply_coda_norm_f64(h_in: np.ndarray) -> np.ndarray:
+            cur_o = h_in.copy()
+            for i in range(int(c.num_coda_layers)):
+                cur_o = _smol_block_f64(
+                    cur_o,
+                    cfg=c,
+                    b_dim=b_dim,
+                    s_dim=s_dim,
+                    use_rope=coda_sched[i],
+                    params=params,
+                    layer_prefix=f"coda_l{i}_",
+                    rope_cos=rope_cos,
+                    rope_sin=rope_sin,
+                    doc_id=doc_id,
+                )
+            if c.is_hierarchical and c.add_main_final_norm:
+                cur_o = _rms_norm_f64(cur_o, np.asarray(params["core_final_norm"], dtype=np.float64), eps)
+            return cur_o.reshape(b_dim, s_dim, d_dim)
 
-        return out_2d.reshape(b_dim, s_dim, d_dim), mor_loss, exit_probs_np, deltas_np
+        if return_ouro_branches and c.depth_mode == "ouro_deep_sup" and r >= 2:
+            if c.ouro_deep_sup_mode == "full":
+                br_h = [_apply_coda_norm_f64(hk) for hk in ouro_h_steps]
+                br_p = [pk.reshape(b_dim, s_dim, 1) for pk in ouro_probs]
+                return br_h, br_p, mor_loss, exit_probs_np, deltas_np
+            br_h = [_apply_coda_norm_f64(out_2d), _apply_coda_norm_f64(accum_aux_h)]
+            return br_h, [], mor_loss, exit_probs_np, deltas_np
+
+        return _apply_coda_norm_f64(out_2d), mor_loss, exit_probs_np, deltas_np
 
     def _forward_stage_f64(
         self,
@@ -4469,12 +6184,27 @@ class LoopedHNetSmolModel:
         stage_diags: list[dict[str, Any]],
         core_info: dict[str, Any],
         prev_byte_starts: np.ndarray | None = None,
-    ) -> np.ndarray:
+        *,
+        depth_select: np.ndarray | None = None,
+        aux_depth_select: np.ndarray | None = None,
+        byte_skip_mask: np.ndarray | None = None,
+        return_ouro_branches: bool = False,
+    ) -> Any:
+        c = self.cfg
         st_cfg = self._stage_cfgs[stage_idx]
         si = st_cfg.stage_idx
         h = np.asarray(x, dtype=np.float64)
         for li in range(st_cfg.num_encoder_layers):
-            h = mamba2_block_prefill_numpy(h, params, st_cfg.mamba2, prefix=f"s{si}_enc{li}_", doc_id=doc_id)
+            h = mamba2_block_prefill_numpy(
+                h,
+                params,
+                st_cfg.mamba2,
+                prefix=f"s{si}_enc{li}_",
+                doc_id=doc_id,
+                split_dt_proj=bool(c.split_dt_proj),
+                reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
+                use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+            )
             assert isinstance(h, np.ndarray)
 
         r_np = RoutingModule.route_forward_numpy(h, doc_id, params, st_cfg, prefix=f"s{si}_router_")
@@ -4506,8 +6236,42 @@ class LoopedHNetSmolModel:
             }
         )
 
+        h_skip = h
+        if stage_idx == 0 and byte_skip_mask is not None:
+            h_skip = h * np.asarray(byte_skip_mask, dtype=np.float64).reshape(h.shape[0], h.shape[1], 1)
+
+        res_scale = c.effective_residual_bypass_scale
+
+        def _decode_branch_f64(z_m: np.ndarray) -> np.ndarray:
+            hd = DeChunkLayer.forward_numpy(
+                z_m,
+                h_skip,
+                p_chunk,
+                r_np,
+                params,
+                st_cfg,
+                prefix=f"s{si}_dechunk_",
+                ste_mode=c.ste_mode,
+                residual_scale=res_scale,
+            )
+            for li in range(st_cfg.num_decoder_layers):
+                hd = mamba2_block_prefill_numpy(
+                    hd,
+                    params,
+                    st_cfg.mamba2,
+                    prefix=f"s{si}_dec{li}_",
+                    doc_id=doc_id,
+                    split_dt_proj=bool(c.split_dt_proj),
+                    reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
+                    use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+                )
+                assert isinstance(hd, np.ndarray)
+            return hd
+
+        is_ouro_multi = bool(return_ouro_branches and c.depth_mode == "ouro_deep_sup" and int(c.loop_depth) >= 2)
+
         if stage_idx + 1 < len(self._stage_cfgs):
-            z_main = self._forward_stage_f64(
+            inner_res = self._forward_stage_f64(
                 stage_idx + 1,
                 x_next,
                 chunk_doc_id,
@@ -4517,11 +6281,21 @@ class LoopedHNetSmolModel:
                 stage_diags,
                 core_info,
                 prev_byte_starts=byte_starts,
+                depth_select=depth_select,
+                aux_depth_select=aux_depth_select,
+                byte_skip_mask=None,
+                return_ouro_branches=is_ouro_multi,
             )
+            if is_ouro_multi:
+                z_list, p_list = inner_res
+                h_dec_list = [_decode_branch_f64(zm) for zm in z_list]
+                p_up_list = [segment_broadcast_numpy(pk, r_np["chunk_idx"]) for pk in p_list]
+                return h_dec_list, p_up_list
+            z_main = inner_res
         else:
-            if self.cfg.any_uses_rope():
+            if c.any_uses_rope():
                 assert rope_cos_in is not None and rope_sin_in is not None
-                if self.cfg.pos_mode == "byte_offset_3_1":
+                if c.pos_mode == "byte_offset_3_1":
                     idx = np.clip(byte_starts.reshape(-1), 0, rope_cos_in.shape[0] - 1)
                     cos_c = rope_cos_in[idx]
                     sin_c = rope_sin_in[idx]
@@ -4529,7 +6303,7 @@ class LoopedHNetSmolModel:
                     cos_c, sin_c = rope_cos_in, rope_sin_in
             else:
                 cos_c, sin_c = None, None
-            z_main, mor_l, ep_np, dl_np = self._run_main_core_f64(
+            core_res = self._run_main_core_f64(
                 x_next,
                 params=params,
                 doc_id=chunk_doc_id,
@@ -4539,26 +6313,24 @@ class LoopedHNetSmolModel:
                 chunk_ends=r_np["chunk_ends"],
                 p_chunk=p_chunk,
                 target_ratio=float(st_cfg.target_ratio),
+                depth_select=depth_select,
+                aux_depth_select=aux_depth_select,
+                return_ouro_branches=is_ouro_multi,
             )
+            if is_ouro_multi:
+                z_list, p_list, mor_l, ep_np, dl_np = core_res
+                core_info["mor_loss"] = mor_l
+                core_info["exit_probs"] = ep_np
+                core_info["step_deltas"] = dl_np
+                h_dec_list = [_decode_branch_f64(zm) for zm in z_list]
+                p_up_list = [segment_broadcast_numpy(pk, r_np["chunk_idx"]) for pk in p_list]
+                return h_dec_list, p_up_list
+            z_main, mor_l, ep_np, dl_np = core_res
             core_info["mor_loss"] = mor_l
             core_info["exit_probs"] = ep_np
             core_info["step_deltas"] = dl_np
 
-        h_dec = DeChunkLayer.forward_numpy(
-            z_main,
-            h,
-            p_chunk,
-            r_np,
-            params,
-            st_cfg,
-            prefix=f"s{si}_dechunk_",
-            ste_mode=self.cfg.ste_mode,
-            residual_scale=float(self.cfg.residual_bypass_scale),
-        )
-        for li in range(st_cfg.num_decoder_layers):
-            h_dec = mamba2_block_prefill_numpy(h_dec, params, st_cfg.mamba2, prefix=f"s{si}_dec{li}_", doc_id=doc_id)
-            assert isinstance(h_dec, np.ndarray)
-        return h_dec
+        return _decode_branch_f64(z_main)
 
     def forward_ref_f64(
         self,
@@ -4571,8 +6343,11 @@ class LoopedHNetSmolModel:
         rope_sin: np.ndarray | None = None,
         target_ids: np.ndarray | None = None,
         ignore_index: int = -100,
+        depth_select: np.ndarray | None = None,
+        aux_depth_select: np.ndarray | None = None,
+        byte_skip_mask: np.ndarray | None = None,
     ) -> dict[str, Any]:
-        """Exact pure-NumPy ``float64`` oracle matching all 6 variants, 4 RQ2 & 6 RQ3 modes."""
+        """Exact pure-NumPy ``float64`` oracle matching all 6 variants, RQ2/RQ3 & R109-v3 modes."""
         c = self.cfg
         inp = np.asarray(input_ids, dtype=np.int64)
         l_dim = int(c.seq_len)
@@ -4601,23 +6376,33 @@ class LoopedHNetSmolModel:
 
         stage_diags: list[dict[str, Any]] = []
         core_info: dict[str, Any] = {"mor_loss": 0.0, "exit_probs": None, "step_deltas": None}
+        is_ouro_ds = bool(c.depth_mode == "ouro_deep_sup" and int(c.loop_depth) >= 2)
+        fn_w = np.asarray(params["final_norm"], dtype=np.float64)
 
         if c.is_hierarchical:
-            d0 = int(c.stages[0].d_model)
+            d_out = int(c.stages[0].d_model)
             emb_w = np.asarray(params["byte_embed"], dtype=np.float64)
-            x0 = emb_w[inp_2d.reshape(b_dim * l_dim)].reshape(b_dim, l_dim, d0)
-            h_out = self._forward_stage_f64(0, x0, doc, params, cos64, sin64, stage_diags, core_info)
-            h_final = _rms_norm_f64(
-                h_out.reshape(b_dim * l_dim, d0),
-                np.asarray(params["final_norm"], dtype=np.float64),
-                float(c.rms_norm_eps),
+            x0 = emb_w[inp_2d.reshape(b_dim * l_dim)].reshape(b_dim, l_dim, d_out)
+            stage_res = self._forward_stage_f64(
+                0,
+                x0,
+                doc,
+                params,
+                cos64,
+                sin64,
+                stage_diags,
+                core_info,
+                depth_select=depth_select,
+                aux_depth_select=aux_depth_select,
+                byte_skip_mask=byte_skip_mask,
+                return_ouro_branches=is_ouro_ds,
             )
             lm_w = emb_w if c.tie_word_embeddings else np.asarray(params["lm_head"], dtype=np.float64)
             ratio_loss = sum(float(sd["ratio_loss"]) for sd in stage_diags)
         else:
-            d = int(c.hidden_size)
+            d_out = int(c.hidden_size)
             emb_w = np.asarray(params["embed_weight"], dtype=np.float64)
-            x0 = emb_w[inp_2d.reshape(b_dim * l_dim)].reshape(b_dim, l_dim, d)
+            x0 = emb_w[inp_2d.reshape(b_dim * l_dim)].reshape(b_dim, l_dim, d_out)
             if c.any_uses_rope() and c.pos_mode == "byte_offset_3_1":
                 assert cos64 is not None and sin64 is not None
                 p2 = (
@@ -4629,7 +6414,7 @@ class LoopedHNetSmolModel:
                 cos_eff, sin_eff = cos64[idx], sin64[idx]
             else:
                 cos_eff, sin_eff = cos64, sin64
-            h_core, mor_l, ep_np, dl_np = self._run_main_core_f64(
+            core_res = self._run_main_core_f64(
                 x0,
                 params=params,
                 doc_id=(doc if c.use_dynamic_doc_mask else None),
@@ -4639,23 +6424,124 @@ class LoopedHNetSmolModel:
                 chunk_ends=None,
                 p_chunk=None,
                 target_ratio=1.0,
+                depth_select=depth_select,
+                aux_depth_select=aux_depth_select,
+                return_ouro_branches=is_ouro_ds,
             )
+            if is_ouro_ds:
+                h_list_c, p_list_c, mor_l, ep_np, dl_np = core_res
+                stage_res = (h_list_c, p_list_c)
+            else:
+                h_core, mor_l, ep_np, dl_np = core_res
+                stage_res = h_core
             core_info["mor_loss"] = mor_l
             core_info["exit_probs"] = ep_np
             core_info["step_deltas"] = dl_np
-            h_final = _rms_norm_f64(
-                h_core.reshape(b_dim * l_dim, d),
-                np.asarray(params["final_norm"], dtype=np.float64),
-                float(c.rms_norm_eps),
-            )
             lm_w = emb_w if c.tie_word_embeddings else np.asarray(params["lm_head_weight"], dtype=np.float64)
             ratio_loss = 0.0
 
-        logits_2d = h_final @ lm_w.T
-        logits = logits_2d.reshape(b_dim, l_dim, int(c.vocab_size))
         mor_loss = float(core_info["mor_loss"])
 
-        out: dict[str, Any] = {
+        if is_ouro_ds:
+            h_list, p_byte_list = stage_res
+            step_logits = [
+                (_rms_norm_f64(hk.reshape(b_dim * l_dim, d_out), fn_w, float(c.rms_norm_eps)) @ lm_w.T).reshape(
+                    b_dim, l_dim, int(c.vocab_size)
+                )
+                for hk in h_list
+            ]
+            if c.ouro_deep_sup_mode == "full":
+                p_bytes_2d = [pk.reshape(b_dim, l_dim) for pk in p_byte_list]
+                logits = np.zeros_like(step_logits[0])
+                for lg_k, pb_k in zip(step_logits, p_bytes_2d, strict=True):
+                    logits = logits + pb_k[:, :, None] * lg_k
+                out: dict[str, Any] = {
+                    "logits": logits,
+                    "step_logits": step_logits,
+                    "p_k_byte": p_bytes_2d,
+                    "stages": stage_diags,
+                    "ratio_loss": ratio_loss,
+                    "mor_loss": mor_loss,
+                    "exit_probs": core_info["exit_probs"],
+                    "step_deltas": core_info["step_deltas"],
+                }
+                if target_ids is not None:
+                    tgt = np.asarray(target_ids, dtype=np.int64).reshape(b_dim * l_dim)
+                    valid = tgt != int(ignore_index)
+                    step_ces: list[float] = []
+                    ce_total = 0.0
+                    if np.any(valid):
+                        tg_v = tgt[valid]
+                        ar = np.arange(tg_v.size)
+                        for lg_k, pb_k in zip(step_logits, p_bytes_2d, strict=True):
+                            lg_v = lg_k.reshape(b_dim * l_dim, int(c.vocab_size))[valid]
+                            mx = np.max(lg_v, axis=-1, keepdims=True)
+                            lse = mx[:, 0] + np.log(np.sum(np.exp(lg_v - mx), axis=-1))
+                            nll_k = lse - lg_v[ar, tg_v]
+                            step_ces.append(float(np.mean(nll_k)))
+                            pb_v = pb_k.reshape(b_dim * l_dim)[valid]
+                            ce_total += float(np.mean(pb_v * nll_k))
+                    else:
+                        step_ces = [0.0] * len(step_logits)
+                    out["step_ce"] = step_ces
+                    out["ce_loss"] = ce_total
+                    out["z_loss"] = 0.0
+                    out["lm_loss"] = ce_total
+                    out["loss"] = ce_total + ratio_loss + (mor_loss if c.mor_loss_weight > 0.0 else 0.0)
+                    if c.is_byte_level:
+                        out["bpb"] = ce_total / math.log(2.0)
+                return out
+
+            # two_step mode
+            logits = step_logits[0]
+            out = {
+                "logits": logits,
+                "aux_logits": step_logits[1],
+                "stages": stage_diags,
+                "ratio_loss": ratio_loss,
+                "mor_loss": mor_loss,
+                "exit_probs": core_info["exit_probs"],
+                "step_deltas": core_info["step_deltas"],
+            }
+            if target_ids is not None:
+                tgt = np.asarray(target_ids, dtype=np.int64).reshape(b_dim * l_dim)
+                valid = tgt != int(ignore_index)
+                if np.any(valid):
+                    tg_v = tgt[valid]
+                    ar = np.arange(tg_v.size)
+                    lg0 = step_logits[0].reshape(b_dim * l_dim, int(c.vocab_size))[valid]
+                    mx0 = np.max(lg0, axis=-1, keepdims=True)
+                    lse0 = mx0[:, 0] + np.log(np.sum(np.exp(lg0 - mx0), axis=-1))
+                    ce0 = float(np.mean(lse0 - lg0[ar, tg_v]))
+                    zl0 = float(c.z_loss_coeff) * float(np.mean(lse0 * lse0))
+                    lg1 = step_logits[1].reshape(b_dim * l_dim, int(c.vocab_size))[valid]
+                    mx1 = np.max(lg1, axis=-1, keepdims=True)
+                    lse1 = mx1[:, 0] + np.log(np.sum(np.exp(lg1 - mx1), axis=-1))
+                    ce1 = float(np.mean(lse1 - lg1[ar, tg_v]))
+                else:
+                    ce0, zl0, ce1 = 0.0, 0.0, 0.0
+                lm_main = ce0 + zl0
+                lm_loss = lm_main + float(c.ouro_deep_sup_aux_weight) * ce1
+                out["ce_loss"] = ce0
+                out["z_loss"] = zl0
+                out["lm_loss_main"] = lm_main
+                out["lm_loss_aux"] = ce1
+                out["lm_loss"] = lm_loss
+                out["loss"] = lm_loss + ratio_loss + (mor_loss if c.mor_loss_weight > 0.0 else 0.0)
+                if c.is_byte_level:
+                    out["bpb"] = ce0 / math.log(2.0)
+            return out
+
+        h_out_single = stage_res
+        h_final = _rms_norm_f64(
+            h_out_single.reshape(b_dim * l_dim, d_out),
+            fn_w,
+            float(c.rms_norm_eps),
+        )
+        logits_2d = h_final @ lm_w.T
+        logits = logits_2d.reshape(b_dim, l_dim, int(c.vocab_size))
+
+        out = {
             "logits": logits,
             "stages": stage_diags,
             "ratio_loss": ratio_loss,
@@ -4676,7 +6562,7 @@ class LoopedHNetSmolModel:
             else:
                 ce, zl = 0.0, 0.0
             lm_loss = ce + zl
-            total_loss = lm_loss + ratio_loss + (mor_loss if (c.has_ouro_gate and c.loop_depth >= 2) else 0.0)
+            total_loss = lm_loss + ratio_loss + (mor_loss if (c.has_ouro_gate and c.loop_depth >= 2 and c.mor_loss_weight > 0.0) else 0.0)
             out["ce_loss"] = ce
             out["z_loss"] = zl
             out["lm_loss"] = lm_loss

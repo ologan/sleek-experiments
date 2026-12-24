@@ -36,7 +36,9 @@ from typing import Any
 import numpy as np
 
 __all__ = [
+    "DEFAULT_CORPORA_300M_DIR",
     "DEFAULT_CORPORA_DIR",
+    "DEFAULT_MAX_EVAL_BYTES_BY_CORPUS",
     "IGNORE_INDEX",
     "LN2",
     "PERTURBATION_REGIMES",
@@ -51,6 +53,7 @@ __all__ = [
     "compute_bpb",
     "compute_bpe_bpb",
     "compute_byte_bpb",
+    "default_max_eval_bytes",
     "extract_enwik8_multilingual_docs",
     "load_bpe_tokenizer",
     "load_corpus_split",
@@ -62,8 +65,24 @@ __all__ = [
 ]
 
 DEFAULT_CORPORA_DIR: Path = Path("/data/agent/sleek/dl/r104_corpora")
+DEFAULT_CORPORA_300M_DIR: Path = Path("/data/agent/sleek/dl/r109_corpora_300m")
+DEFAULT_MAX_EVAL_BYTES_BY_CORPUS: dict[str, int | None] = {
+    "enwik8": 5_000_000,
+    "mixed": 1_048_576,
+    "fineweb": 1_048_576,
+    "code": 1_048_576,
+    "nemotron_code": 1_048_576,
+    "tiny_ci": None,
+}
 IGNORE_INDEX: int = -100
 LN2: float = math.log(2.0)
+
+
+def default_max_eval_bytes(corpus: str, split: str = "val") -> int | None:
+    """Return recommended evaluation byte budget for ``corpus`` (full 5 MB for ``enwik8``,
+    1 MiB for mixed/domain corpora, full split ``None`` for ``tiny_ci``)."""
+    _ = split
+    return DEFAULT_MAX_EVAL_BYTES_BY_CORPUS.get(str(corpus).strip().lower(), 1_048_576)
 
 PERTURBATION_REGIMES: tuple[str, ...] = (
     "clean",
@@ -92,6 +111,8 @@ DEFAULT_PRETOK_PATTERN: bytes = (
 _TOKENIZER_ALIASES: dict[str, str] = {
     "mixed_v4096": "bpe_mixed_v4096.json",
     "mixed_v8192": "bpe_mixed_v8192.json",
+    "mixed_v16384": "bpe_v16384.json",
+    "v16384": "bpe_v16384.json",
     "enwik8_v4096": "bpe_enwik8_v4096.json",
 }
 
@@ -521,13 +542,18 @@ def load_bpe_tokenizer(
     *,
     corpora_dir: str | Path = DEFAULT_CORPORA_DIR,
 ) -> ByteLevelBPE:
-    """Load a pre-fitted Round 104 ``ByteLevelBPE`` JSON tokenizer in ``< 0.1 s``."""
+    """Load a pre-fitted ``ByteLevelBPE`` JSON tokenizer (``V=4096``, ``8192``, or ``16384``)."""
     raw_name = str(name_or_path)
+    cdir = Path(corpora_dir)
     if raw_name in _TOKENIZER_ALIASES:
-        path = Path(corpora_dir) / _TOKENIZER_ALIASES[raw_name]
+        path = cdir / _TOKENIZER_ALIASES[raw_name]
+        if not path.exists() and raw_name in ("v16384", "mixed_v16384"):
+            alt = cdir / "bpe_mixed_v16384.json"
+            if alt.exists():
+                path = alt
     else:
         p = Path(name_or_path)
-        path = p if p.exists() else (Path(corpora_dir) / p)
+        path = p if p.exists() else (cdir / p)
     if not path.exists():
         raise FileNotFoundError(
             f"BPE tokenizer not found at {path}. Run prepare_corpora.py first."
@@ -636,6 +662,7 @@ def load_corpus_split(
     valid_disk = {
         "enwik8": ("train", "val", "test"),
         "fineweb": ("train", "val"),
+        "code": ("train", "val"),
         "nemotron_code": ("train", "val"),
         "mixed": ("train", "val"),
     }
@@ -650,9 +677,17 @@ def load_corpus_split(
         )
 
     cdir = Path(corpora_dir)
-    bin_path = cdir / f"{corpus_key}_{split_key}.bin"
-    docs_path = cdir / f"{corpus_key}_{split_key}_docs.npy"
-    domains_path = cdir / f"{corpus_key}_{split_key}_domains.npy"
+    disk_prefix = f"{corpus_key}_{split_key}"
+    bin_path = cdir / f"{disk_prefix}.bin"
+    if not bin_path.exists() and corpus_key in ("code", "nemotron_code"):
+        alt_key = "nemotron_code" if corpus_key == "code" else "code"
+        alt_prefix = f"{alt_key}_{split_key}"
+        alt_bin = cdir / f"{alt_prefix}.bin"
+        if alt_bin.exists():
+            disk_prefix = alt_prefix
+            bin_path = alt_bin
+    docs_path = cdir / f"{disk_prefix}_docs.npy"
+    domains_path = cdir / f"{disk_prefix}_domains.npy"
 
     if not bin_path.exists():
         raise FileNotFoundError(
@@ -1168,13 +1203,20 @@ def build_corpus_eval_batches(
     batch_size: int,
     seq_len_byte: int,
     seq_len_bpe: int | None = None,
-    max_eval_bytes: int = 131_072,
+    max_eval_bytes: int | None = None,
     ignore_index: int = IGNORE_INDEX,
 ) -> dict[str, Any]:
-    """Extract deterministic leading held-out spans from ``corpus`` and build paired eval batches."""
+    """Extract deterministic leading held-out spans from ``corpus`` and build paired eval batches.
+
+    When ``max_eval_bytes`` is ``None`` (default), evaluates the FULL split (e.g., all
+    ``5,000,000`` bytes of canonical ``enwik8_val``/``enwik8_test``, or the complete
+    ``tiny_ci`` split for unit tests). Pass an explicit integer (or
+    :func:`default_max_eval_bytes`) to cap evaluation bytes.
+    """
     docs: list[bytes] = []
     masks: list[np.ndarray] | None = [] if corpus.answer_mask is not None else None
     acc = 0
+    cap = None if max_eval_bytes is None else int(max_eval_bytes)
     for idx in range(corpus.num_docs):
         d = corpus.get_doc_bytes(idx)
         if len(d) < 2:
@@ -1185,7 +1227,7 @@ def build_corpus_eval_batches(
             assert m is not None
             masks.append(m)
         acc += len(d)
-        if acc >= int(max_eval_bytes):
+        if cap is not None and acc >= cap:
             break
     return build_paired_eval_batches(
         docs,
@@ -1193,7 +1235,7 @@ def build_corpus_eval_batches(
         batch_size=batch_size,
         seq_len_byte=seq_len_byte,
         seq_len_bpe=seq_len_bpe,
-        max_eval_bytes=max_eval_bytes,
+        max_eval_bytes=cap,
         doc_answer_masks=masks,
         ignore_index=ignore_index,
     )

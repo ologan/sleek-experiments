@@ -27,6 +27,7 @@ private ``sleek._*`` imports):
 """
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -258,6 +259,13 @@ def dynamic_doc_attention_bwd_f64(
     return dq, dk, dv
 
 
+def _custom_vjp_bf16_kw() -> dict[str, Any]:
+    """Safely enable ``supports_bf16_act_grads=True`` when supported by ``ag.custom_vjp``."""
+    if "supports_bf16_act_grads" in inspect.signature(ag.custom_vjp).parameters:
+        return {"supports_bf16_act_grads": True}
+    return {}
+
+
 # ---------------------------------------------------------------------------
 # Traced sleak.autograd Primitives (CPU Float64 + Zero-Sync Pure-PTX GPU)
 # ---------------------------------------------------------------------------
@@ -349,6 +357,7 @@ def router_prob_from_cos(cos_sim: ag.Var, is_first_mask: ag.Var, valid_mask: ag.
         bwd_gpu=_bwd_gpu,
         saved_input_indices=(1, 2),
         deterministic=True,
+        **_custom_vjp_bf16_kw(),
     )
     return p_eff
 
@@ -576,6 +585,7 @@ def ste_modulate(z_up: ag.Var, c_t: ag.Var, *, mode: str = "straight_through") -
         bwd_gpu=_bwd_gpu,
         saved_input_indices=saved_in,
         deterministic=True,
+        **_custom_vjp_bf16_kw(),
     )
     return y
 
@@ -799,24 +809,50 @@ def dynamic_doc_attention(
 
         st = _ensure_gpu(ctx, ctx[ins[0]], ctx[ins[3]])
         if "bwd_scratch" not in st:
-            lse_log2 = sleek.zeros(b_dim, hq_dim, t_dim, dtype=sleek.float32, device="cuda")
-            delta = sleek.zeros(b_dim, hq_dim, t_dim, dtype=sleek.float32, device="cuda")
-            dq_accum = sleek.zeros(b_dim, hq_dim, t_dim, d_dim, dtype=sleek.float32, device="cuda")
-            qb = (t_dim + 127) // 128
-            dq_sem = sleek.zeros(b_dim, hq_dim, qb, 2, dtype=sleek.int32, device="cuda")
+            is_sm12 = str(getattr(st["attn"], "target", "")).startswith("sm_12")
+            q_blk = 64 if (is_sm12 or d_dim == 256) else 128
+            qb = (t_dim + q_blk - 1) // q_blk
+            t_pad = ((t_dim + 127) // 128) * 128
+            lse_log2 = sleek.zeros(b_dim, hq_dim, t_pad, dtype=sleek.float32, device="cuda")
+            delta = sleek.zeros(b_dim, hq_dim, t_pad, dtype=sleek.float32, device="cuda")
+            dq_accum = sleek.zeros(b_dim, hq_dim, t_pad, d_dim, dtype=sleek.float32, device="cuda")
+            dq_sem = (
+                sleek.zeros(b_dim, hq_dim, qb, dtype=sleek.int32, device="cuda")
+                if is_sm12
+                else sleek.zeros(b_dim, hq_dim, qb, 2, dtype=sleek.int32, device="cuda")
+            )
             st["bwd_scratch"] = (lse_log2, delta, dq_accum, dq_sem)
-            st["do16"] = sleek.zeros(b_dim, hq_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
-            st["dq16"] = sleek.zeros(b_dim, hq_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
-            st["dk16"] = sleek.zeros(b_dim, hkv_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
-            st["dv16"] = sleek.zeros(b_dim, hkv_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
 
         do_t = ctx[douts[0]]
-        do_bf16 = do_t if str(do_t.dtype.name) == "bfloat16" else st["do16"]
-        if do_bf16 is not do_t:
+        if str(do_t.dtype.name) == "bfloat16":
+            do_bf16 = do_t
+        else:
+            if "do16" not in st:
+                st["do16"] = sleek.zeros(b_dim, hq_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
+            do_bf16 = st["do16"]
             cast_tensor_gpu(do_t, do_bf16)
-        dq_dst = ctx[dins[0]] if (dins[0] is not None and str(ctx[dins[0]].dtype.name) == "bfloat16") else st["dq16"]
-        dk_dst = ctx[dins[1]] if (dins[1] is not None and str(ctx[dins[1]].dtype.name) == "bfloat16") else st["dk16"]
-        dv_dst = ctx[dins[2]] if (dins[2] is not None and str(ctx[dins[2]].dtype.name) == "bfloat16") else st["dv16"]
+
+        if dins[0] is not None and str(ctx[dins[0]].dtype.name) == "bfloat16":
+            dq_dst = ctx[dins[0]]
+        else:
+            if "dq16" not in st:
+                st["dq16"] = sleek.zeros(b_dim, hq_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
+            dq_dst = st["dq16"]
+
+        if dins[1] is not None and str(ctx[dins[1]].dtype.name) == "bfloat16":
+            dk_dst = ctx[dins[1]]
+        else:
+            if "dk16" not in st:
+                st["dk16"] = sleek.zeros(b_dim, hkv_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
+            dk_dst = st["dk16"]
+
+        if dins[2] is not None and str(ctx[dins[2]].dtype.name) == "bfloat16":
+            dv_dst = ctx[dins[2]]
+        else:
+            if "dv16" not in st:
+                st["dv16"] = sleek.zeros(b_dim, hkv_dim, t_dim, d_dim, dtype=sleek.bfloat16, device="cuda")
+            dv_dst = st["dv16"]
+
         st["attn"].backward(
             ctx[ins[0]],
             ctx[ins[1]],
@@ -848,6 +884,7 @@ def dynamic_doc_attention(
         saved_input_indices=(0, 1, 2, 3),
         saved_output_indices=(0,),
         deterministic=True,
+        **_custom_vjp_bf16_kw(),
     )
     return out
 

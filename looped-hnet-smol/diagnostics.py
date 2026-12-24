@@ -15,26 +15,32 @@ Provides:
      core-LR diagnostics.
   3. ``summarize_trajectory_contraction`` — quantifies fixed-point contraction ratios across
      recurrent steps ``||h_k - h_{k-1}||_2``.
-  4. ``router_health_report`` — monitors compression ratio error, static-capacity ``M_cap``
-     overflow rate, router probability variance, and depth-gate collapse flags.
+  4. ``router_health_report`` & ``RouterHealthAccumulator`` — all-batch masked monitoring of
+     boundary rate ``F``, compression ratio error, static-capacity ``M_cap`` overflow rate
+     (both non-empty rows and full-length rows), router probability sample std, and depth-gate
+     entropy, strictly masking ``doc_id == -1`` padding.
+  5. ``sample_std`` — unbiased ``ddof=1`` sample standard deviation helper.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 __all__ = [
     "COMPONENT_KEYS",
+    "RouterHealthAccumulator",
     "compute_stage_grad_norms",
     "extract_2d_compute_map",
     "format_2d_compute_table",
     "grad_norm_ratios",
     "pearson_corr",
     "router_health_report",
+    "sample_std",
     "spearman_corr",
     "summarize_trajectory_contraction",
 ]
@@ -57,6 +63,37 @@ COMPONENT_KEYS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Pure-NumPy Exact Correlation Statistics (Pearson & Tie-Aware Spearman)
 # ---------------------------------------------------------------------------
+
+
+def sample_std(vals: Sequence[float] | np.ndarray) -> float:
+    """Unbiased float64 sample standard deviation (``ddof=1`` when ``len >= 2``, else ``0.0``)."""
+    arr = np.asarray(vals, dtype=np.float64).reshape(-1)
+    if arr.size < 2:
+        return 0.0
+    return float(np.std(arr, ddof=1))
+
+
+def _chan_merge(
+    n_a: int,
+    mean_a: float,
+    m2_a: float,
+    vals_b: np.ndarray,
+) -> tuple[int, float, float]:
+    """Exact numerically stable parallel Chan/Welford merge for online mean & M2."""
+    arr = np.asarray(vals_b, dtype=np.float64).reshape(-1)
+    n_b = int(arr.size)
+    if n_b == 0:
+        return n_a, mean_a, m2_a
+    mean_b = float(np.mean(arr))
+    diff_b = arr - mean_b
+    m2_b = float(np.dot(diff_b, diff_b))
+    if n_a == 0:
+        return n_b, mean_b, m2_b
+    n_tot = n_a + n_b
+    delta = mean_b - mean_a
+    mean_new = mean_a + delta * (float(n_b) / float(n_tot))
+    m2_new = m2_a + m2_b + delta * delta * (float(n_a) * float(n_b) / float(n_tot))
+    return n_tot, mean_new, m2_new
 
 
 def _average_ranks(x: np.ndarray) -> np.ndarray:
@@ -211,7 +248,11 @@ def extract_2d_compute_map(
             raw_sums = np.asarray(aux_dict["s0_raw_b_sum"], dtype=np.float64).reshape(-1)
         else:
             raw_sums = np.sum(b_mask, axis=-1, dtype=np.float64)
-        overflow_rate = float(np.mean(raw_sums > float(m_cap)))
+        non_empty = c_counts.reshape(-1) > 0
+        if raw_sums.size == non_empty.size and np.any(non_empty):
+            overflow_rate = float(np.mean(raw_sums[non_empty] > float(m_cap)))
+        else:
+            overflow_rate = float(np.mean(raw_sums > float(m_cap))) if raw_sums.size else 0.0
 
         exp_depth, ep_aligned = _resolve_stage0_expected_depth(aux_dict, b_idx=b_idx, m0=m_cap)
         n_chunks = int(c_counts.reshape(-1)[b_idx])
@@ -309,7 +350,7 @@ def extract_2d_compute_map(
         "mean_chunk_len": mean_len,
         "empirical_compression": total_covered_bytes / float(max(1, len(chunks))),
         "mean_expected_depth": float(np.mean(depths)) if depths.size else 0.0,
-        "depth_std": float(np.std(depths)) if depths.size else 0.0,
+        "depth_std": sample_std(depths),
         "pearson_len_depth": pearson_corr(lens, depths),
         "spearman_len_depth": spearman_corr(lens, depths),
         "pearson_prob_depth": pearson_corr(probs, depths),
@@ -436,89 +477,408 @@ def summarize_trajectory_contraction(step_deltas: Sequence[float] | np.ndarray) 
     }
 
 
+@dataclass
+class _StageHealthState:
+    m_cap: int = 0
+    seq_len: int = 0
+    n_valid_pos: int = 0
+    sum_b: float = 0.0
+    p_n: int = 0
+    p_mean: float = 0.0
+    p_m2: float = 0.0
+    n_rows_total: int = 0
+    n_nonempty_rows: int = 0
+    n_full_rows: int = 0
+    sum_row_valid_len: float = 0.0
+    sum_row_chunks: float = 0.0
+    sum_full_row_valid_len: float = 0.0
+    sum_full_row_chunks: float = 0.0
+    n_overflow_nonempty: int = 0
+    n_overflow_full: int = 0
+    max_raw_b_sum: float = 0.0
+
+
+@dataclass
+class _DepthHealthState:
+    r_dim: int = 0
+    n_items: int = 0
+    sum_probs: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float64))
+    sum_entropy: float = 0.0
+    d_n: int = 0
+    d_mean: float = 0.0
+    d_m2: float = 0.0
+
+
+def _resolve_stage_valid_mask(
+    si: int,
+    aux_dict: Mapping[str, np.ndarray],
+    shape_2d: tuple[int, int],
+    *,
+    valid_mask: np.ndarray | None,
+    doc_id: np.ndarray | None,
+) -> tuple[np.ndarray, bool]:
+    """Return boolean ``[B, S]`` active-position mask and whether an explicit mask was available."""
+    b_dim, seq_l = shape_2d
+    n_elems = b_dim * seq_l
+    if si == 0:
+        mask: np.ndarray | None = None
+        if valid_mask is not None:
+            vm = np.asarray(valid_mask, dtype=np.bool_)
+            if vm.size != n_elems:
+                raise ValueError(
+                    f"valid_mask size {vm.size} does not match s0 shape {shape_2d}"
+                )
+            mask = vm.reshape(b_dim, seq_l)
+        if doc_id is not None:
+            dm = np.asarray(doc_id)
+            if dm.size != n_elems:
+                raise ValueError(f"doc_id size {dm.size} does not match s0 shape {shape_2d}")
+            doc_valid = dm.reshape(b_dim, seq_l) >= 0
+            mask = doc_valid if mask is None else (mask & doc_valid)
+        if mask is None and "doc_id" in aux_dict:
+            aux_doc = np.asarray(aux_dict["doc_id"])
+            if aux_doc.size == n_elems:
+                mask = aux_doc.reshape(b_dim, seq_l) >= 0
+        if mask is not None:
+            return mask, True
+        return np.ones((b_dim, seq_l), dtype=np.bool_), False
+
+    prev_doc_key = f"s{si - 1}_chunk_doc_id"
+    if prev_doc_key in aux_dict:
+        prev_doc = np.asarray(aux_dict[prev_doc_key])
+        if prev_doc.size == n_elems:
+            return prev_doc.reshape(b_dim, seq_l) >= 0, True
+    return np.ones((b_dim, seq_l), dtype=np.bool_), False
+
+
+class RouterHealthAccumulator:
+    """Exact all-batch masked accumulator for H-Net router health, overflow, and depth telemetry.
+
+    Eliminates padded-tail batch skew by:
+      1. Strictly masking ``s0_b_mask`` / ``s0_p_eff`` by ``valid_mask = (doc_id >= 0)`` (and
+         masking ``s1_*`` by ``s0_chunk_doc_id >= 0``).
+      2. Ignoring 100%-padded rows (``row_valid_len == 0``) when computing ``mean_chunk_count``,
+         ``empirical_compression = sum(row_valid_len) / sum(row_chunks)``, and overflow rates.
+      3. Reporting BOTH ``overflow_frac_nonempty`` (fraction of non-empty rows with
+         ``raw_b_sum > m_cap``) and ``overflow_frac_full_rows`` (fraction of full-length rows
+         with ``raw_b_sum > m_cap``).
+      4. Aggregating exact global sums and Chan/Welford unbiased sample standard deviations
+         (``ddof=1``) across every evaluated batch.
+    """
+
+    def __init__(self, *, target_ratios: Sequence[float] | None = None) -> None:
+        self.target_ratios: tuple[float, ...] | None = (
+            tuple(float(r) for r in target_ratios) if target_ratios is not None else None
+        )
+        self._num_batches: int = 0
+        self._stages: dict[int, _StageHealthState] = {}
+        self._depth: _DepthHealthState = _DepthHealthState()
+        self._loss_sums: dict[str, float] = {}
+        self._loss_weights: dict[str, float] = {}
+        self._step_delta_sum: np.ndarray | None = None
+        self._step_delta_weight: float = 0.0
+
+    def update(
+        self,
+        aux_dict: Mapping[str, np.ndarray],
+        *,
+        valid_mask: np.ndarray | None = None,
+        doc_id: np.ndarray | None = None,
+        weight: float | None = None,
+    ) -> None:
+        """Ingest one evaluation batch's ``aux_dict`` and optional ``doc_id`` / ``valid_mask``."""
+        self._num_batches += 1
+        batch_weight: float | None = float(weight) if weight is not None else None
+        s0_full_rows: np.ndarray | None = None
+        s0_b_dim: int | None = None
+
+        for si in (0, 1):
+            p_key = f"s{si}_p_eff"
+            b_key = f"s{si}_b_mask"
+            cnt_key = f"s{si}_chunk_counts"
+            st_key = f"s{si}_chunk_starts"
+            if p_key not in aux_dict or b_key not in aux_dict or cnt_key not in aux_dict:
+                continue
+
+            p_arr = np.asarray(aux_dict[p_key], dtype=np.float64)
+            b_arr = np.asarray(aux_dict[b_key], dtype=np.float64)
+            if p_arr.ndim == 1:
+                p_arr = p_arr[None, :]
+            if b_arr.ndim == 1:
+                b_arr = b_arr[None, :]
+            if p_arr.shape != b_arr.shape:
+                p_arr = p_arr.reshape(b_arr.shape)
+            b_dim, seq_l = int(b_arr.shape[0]), int(b_arr.shape[1])
+
+            cnts = np.asarray(aux_dict[cnt_key], dtype=np.float64).reshape(-1)
+            if cnts.size != b_dim:
+                raise ValueError(
+                    f"s{si}_chunk_counts size {cnts.size} != batch size {b_dim}"
+                )
+            m_cap = (
+                int(np.asarray(aux_dict[st_key]).shape[1])
+                if st_key in aux_dict
+                else int(np.max(cnts)) if cnts.size else 0
+            )
+
+            mask_2d, has_explicit_mask = _resolve_stage_valid_mask(
+                si,
+                aux_dict,
+                (b_dim, seq_l),
+                valid_mask=valid_mask,
+                doc_id=doc_id,
+            )
+            row_valid_len = np.sum(mask_2d, axis=1, dtype=np.int64)
+            non_empty = row_valid_len > 0
+
+            if si == 0:
+                full_rows = (row_valid_len == seq_l) & non_empty
+                s0_full_rows = full_rows
+                s0_b_dim = b_dim
+                if batch_weight is None and has_explicit_mask:
+                    batch_weight = float(np.sum(row_valid_len, dtype=np.int64))
+            elif s0_full_rows is not None and s0_b_dim == b_dim:
+                full_rows = s0_full_rows & non_empty
+            else:
+                full_rows = (row_valid_len == seq_l) & non_empty
+
+            raw_sum_key = f"s{si}_raw_b_sum"
+            if raw_sum_key in aux_dict:
+                raw_sums = np.asarray(aux_dict[raw_sum_key], dtype=np.float64).reshape(-1)
+            else:
+                raw_sums = np.sum(np.where(mask_2d, b_arr, 0.0), axis=-1, dtype=np.float64)
+
+            st = self._stages.get(si)
+            if st is None:
+                st = _StageHealthState(m_cap=m_cap, seq_len=seq_l)
+                self._stages[si] = st
+            else:
+                st.m_cap = max(st.m_cap, m_cap)
+                st.seq_len = max(st.seq_len, seq_l)
+
+            valid_b = b_arr[mask_2d]
+            valid_p = p_arr[mask_2d]
+            n_val = int(valid_b.size)
+            if n_val > 0:
+                st.n_valid_pos += n_val
+                st.sum_b += float(np.sum(valid_b, dtype=np.float64))
+                st.p_n, st.p_mean, st.p_m2 = _chan_merge(st.p_n, st.p_mean, st.p_m2, valid_p)
+
+            st.n_rows_total += b_dim
+            n_ne = int(np.sum(non_empty))
+            if n_ne > 0:
+                st.n_nonempty_rows += n_ne
+                st.sum_row_valid_len += float(np.sum(row_valid_len[non_empty], dtype=np.float64))
+                st.sum_row_chunks += float(np.sum(cnts[non_empty], dtype=np.float64))
+                ovf_mask = raw_sums > float(m_cap)
+                st.n_overflow_nonempty += int(np.sum(ovf_mask & non_empty))
+                st.max_raw_b_sum = max(st.max_raw_b_sum, float(np.max(raw_sums[non_empty])))
+
+                n_full = int(np.sum(full_rows))
+                if n_full > 0:
+                    st.n_full_rows += n_full
+                    st.sum_full_row_valid_len += float(
+                        np.sum(row_valid_len[full_rows], dtype=np.float64)
+                    )
+                    st.sum_full_row_chunks += float(np.sum(cnts[full_rows], dtype=np.float64))
+                    st.n_overflow_full += int(np.sum(ovf_mask & full_rows))
+
+        if "exit_probs" in aux_dict:
+            ep = np.asarray(aux_dict["exit_probs"], dtype=np.float64)
+            r_dim = int(ep.shape[-1])
+            flat = ep.reshape(-1, r_dim)
+            ep_valid: np.ndarray | None = None
+            for cand in ("s1_chunk_doc_id", "s0_chunk_doc_id"):
+                if cand in aux_dict and np.asarray(aux_dict[cand]).size == flat.shape[0]:
+                    ep_valid = np.asarray(aux_dict[cand]).reshape(-1) >= 0
+                    break
+            if ep_valid is None:
+                if valid_mask is not None and np.asarray(valid_mask).size == flat.shape[0]:
+                    ep_valid = np.asarray(valid_mask, dtype=np.bool_).reshape(-1)
+                if doc_id is not None and np.asarray(doc_id).size == flat.shape[0]:
+                    dm_v = np.asarray(doc_id).reshape(-1) >= 0
+                    ep_valid = dm_v if ep_valid is None else (ep_valid & dm_v)
+                elif ep_valid is None and "doc_id" in aux_dict:
+                    aux_doc = np.asarray(aux_dict["doc_id"])
+                    if aux_doc.size == flat.shape[0]:
+                        ep_valid = aux_doc.reshape(-1) >= 0
+
+            if ep_valid is not None:
+                if batch_weight is None:
+                    batch_weight = float(np.sum(ep_valid))
+                flat = flat[ep_valid]
+
+            if self._depth.r_dim == 0:
+                self._depth.r_dim = r_dim
+                self._depth.sum_probs = np.zeros((r_dim,), dtype=np.float64)
+
+            n_ep = int(flat.shape[0])
+            if n_ep > 0:
+                steps = np.arange(1, r_dim + 1, dtype=np.float64)
+                exp_depths = flat @ steps
+                p_safe = np.clip(flat, 1e-12, 1.0)
+                ent_sum = float(np.sum(-np.sum(p_safe * np.log(p_safe), axis=-1)))
+                self._depth.n_items += n_ep
+                self._depth.sum_probs = self._depth.sum_probs + np.sum(flat, axis=0)
+                self._depth.sum_entropy += ent_sum
+                self._depth.d_n, self._depth.d_mean, self._depth.d_m2 = _chan_merge(
+                    self._depth.d_n,
+                    self._depth.d_mean,
+                    self._depth.d_m2,
+                    exp_depths,
+                )
+
+        if batch_weight is None:
+            if valid_mask is not None:
+                batch_weight = float(np.sum(np.asarray(valid_mask, dtype=np.bool_)))
+            elif doc_id is not None:
+                batch_weight = float(np.sum(np.asarray(doc_id) >= 0))
+            else:
+                batch_weight = 1.0
+
+        if batch_weight > 0.0:
+            for lk in ("lm_loss", "ratio_loss", "mor_loss"):
+                if lk in aux_dict:
+                    lv = float(np.asarray(aux_dict[lk], dtype=np.float64).reshape(-1)[0])
+                    if math.isfinite(lv):
+                        self._loss_sums[lk] = self._loss_sums.get(lk, 0.0) + lv * batch_weight
+                        self._loss_weights[lk] = self._loss_weights.get(lk, 0.0) + batch_weight
+            if "step_deltas" in aux_dict:
+                sd = np.asarray(aux_dict["step_deltas"], dtype=np.float64)
+                if sd.ndim == 2:
+                    sd = np.mean(sd, axis=0)
+                sd = sd.reshape(-1)
+                if sd.size > 0 and bool(np.all(np.isfinite(sd))):
+                    if self._step_delta_sum is None:
+                        self._step_delta_sum = sd * batch_weight
+                    else:
+                        self._step_delta_sum = self._step_delta_sum + sd * batch_weight
+                    self._step_delta_weight += batch_weight
+
+    def finalize(self) -> dict[str, Any]:
+        """Compute exact globally aggregated router health, overflow, and depth telemetry."""
+        stages_report: dict[str, dict[str, Any]] = {}
+        for si in sorted(self._stages):
+            st = self._stages[si]
+            f_rate = (st.sum_b / float(st.n_valid_pos)) if st.n_valid_pos > 0 else 0.0
+            mean_p = st.p_mean if st.p_n > 0 else 0.0
+            p_std = math.sqrt(max(0.0, st.p_m2) / float(st.p_n - 1)) if st.p_n >= 2 else 0.0
+            emp_comp = (
+                st.sum_row_valid_len / max(1e-6, st.sum_row_chunks)
+                if st.n_nonempty_rows > 0
+                else 0.0
+            )
+            mean_cnt = (
+                st.sum_row_chunks / float(st.n_nonempty_rows) if st.n_nonempty_rows > 0 else 0.0
+            )
+            mean_full_cnt = (
+                st.sum_full_row_chunks / float(st.n_full_rows) if st.n_full_rows > 0 else 0.0
+            )
+            ovf_nonempty = (
+                float(st.n_overflow_nonempty) / float(st.n_nonempty_rows)
+                if st.n_nonempty_rows > 0
+                else 0.0
+            )
+            ovf_full: float | None = (
+                float(st.n_overflow_full) / float(st.n_full_rows) if st.n_full_rows > 0 else None
+            )
+            tgt = (
+                float(self.target_ratios[si])
+                if (self.target_ratios is not None and si < len(self.target_ratios))
+                else None
+            )
+            stages_report[f"s{si}"] = {
+                "mean_p_eff": float(mean_p),
+                "p_eff_std": float(p_std),
+                "boundary_rate_F": float(f_rate),
+                "empirical_compression": float(emp_comp),
+                "target_ratio": tgt,
+                "ratio_error": (None if tgt is None else abs(emp_comp - tgt)),
+                "mean_chunk_count": float(mean_cnt),
+                "mean_full_row_chunk_count": float(mean_full_cnt),
+                "m_cap": int(st.m_cap),
+                "capacity_utilization": float(mean_cnt) / float(max(1, st.m_cap)),
+                "full_row_capacity_utilization": (
+                    float(mean_full_cnt) / float(max(1, st.m_cap)) if st.n_full_rows > 0 else None
+                ),
+                "overflow_rate": float(ovf_nonempty),
+                "overflow_frac": float(ovf_nonempty),
+                "overflow_frac_nonempty": float(ovf_nonempty),
+                "overflow_frac_full_rows": ovf_full,
+                "max_raw_b_sum": float(st.max_raw_b_sum),
+                "n_valid_positions": int(st.n_valid_pos),
+                "n_rows_total": int(st.n_rows_total),
+                "n_nonempty_rows": int(st.n_nonempty_rows),
+                "n_full_rows": int(st.n_full_rows),
+                "n_overflow_nonempty": int(st.n_overflow_nonempty),
+                "n_overflow_full": int(st.n_overflow_full),
+                "collapsed": bool(
+                    st.n_valid_pos > 0 and (f_rate < 0.02 or f_rate > 0.90 or p_std < 1e-4)
+                ),
+            }
+
+        depth_report: dict[str, Any] = {}
+        if self._depth.r_dim > 0:
+            r_dim = int(self._depth.r_dim)
+            n_it = int(self._depth.n_items)
+            mean_probs = (
+                (self._depth.sum_probs / float(n_it))
+                if n_it > 0
+                else np.zeros((r_dim,), dtype=np.float64)
+            )
+            mean_ent = (self._depth.sum_entropy / float(n_it)) if n_it > 0 else 0.0
+            max_ent = math.log(float(max(1, r_dim)))
+            d_std = (
+                math.sqrt(max(0.0, self._depth.d_m2) / float(self._depth.d_n - 1))
+                if self._depth.d_n >= 2
+                else 0.0
+            )
+            depth_report = {
+                "loop_depth": r_dim,
+                "n_valid_items": n_it,
+                "mean_expected_depth": float(self._depth.d_mean) if self._depth.d_n > 0 else 0.0,
+                "depth_std": float(d_std),
+                "mean_exit_probs": [float(v) for v in mean_probs],
+                "mean_entropy_nats": float(mean_ent),
+                "normalized_entropy": (mean_ent / max_ent) if max_ent > 0.0 else 0.0,
+                "exit_collapsed": bool(
+                    n_it > 0 and r_dim >= 2 and float(np.max(mean_probs)) > 0.98
+                ),
+            }
+
+        def _weighted_loss(key: str) -> float | None:
+            w = self._loss_weights.get(key, 0.0)
+            return (self._loss_sums[key] / w) if w > 0.0 else None
+
+        contraction = (
+            summarize_trajectory_contraction(self._step_delta_sum / self._step_delta_weight)
+            if (self._step_delta_sum is not None and self._step_delta_weight > 0.0)
+            else None
+        )
+
+        return {
+            "num_batches": int(self._num_batches),
+            "lm_loss": _weighted_loss("lm_loss"),
+            "ratio_loss": _weighted_loss("ratio_loss"),
+            "mor_loss": _weighted_loss("mor_loss"),
+            "stages": stages_report,
+            "depth": depth_report,
+            "contraction": contraction,
+        }
+
+
 def router_health_report(
     aux_dict: Mapping[str, np.ndarray],
     *,
     target_ratios: Sequence[float] | None = None,
+    valid_mask: np.ndarray | None = None,
+    doc_id: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Summarize H-Net boundary router health, ``M_cap`` overflow, and depth-gate entropy."""
-    stages_report: dict[str, dict[str, Any]] = {}
-    for si in (0, 1):
-        p_key = f"s{si}_p_eff"
-        b_key = f"s{si}_b_mask"
-        cnt_key = f"s{si}_chunk_counts"
-        st_key = f"s{si}_chunk_starts"
-        if p_key not in aux_dict or b_key not in aux_dict or cnt_key not in aux_dict:
-            continue
-        p_arr = np.asarray(aux_dict[p_key], dtype=np.float64)
-        b_arr = np.asarray(aux_dict[b_key], dtype=np.float64)
-        cnts = np.asarray(aux_dict[cnt_key], dtype=np.float64).reshape(-1)
-        m_cap = int(np.asarray(aux_dict[st_key]).shape[1]) if st_key in aux_dict else int(np.max(cnts))
-        seq_l = int(b_arr.shape[-1])
-        raw_sum_key = f"s{si}_raw_b_sum"
-        if raw_sum_key in aux_dict:
-            raw_sums = np.asarray(aux_dict[raw_sum_key], dtype=np.float64).reshape(-1)
-        else:
-            raw_sums = np.sum(b_arr, axis=-1)
+    """Summarize H-Net boundary router health, ``M_cap`` overflow, and depth-gate entropy.
 
-        f_rate = float(np.mean(b_arr))
-        emp_comp = float(seq_l) / max(1e-6, float(np.mean(cnts)))
-        p_std = float(np.std(p_arr))
-        ovf_rate = float(np.mean(raw_sums > float(m_cap)))
-        tgt = float(target_ratios[si]) if (target_ratios is not None and si < len(target_ratios)) else None
-        stages_report[f"s{si}"] = {
-            "mean_p_eff": float(np.mean(p_arr)),
-            "p_eff_std": p_std,
-            "boundary_rate_F": f_rate,
-            "empirical_compression": emp_comp,
-            "target_ratio": tgt,
-            "ratio_error": (None if tgt is None else abs(emp_comp - tgt)),
-            "mean_chunk_count": float(np.mean(cnts)),
-            "m_cap": m_cap,
-            "capacity_utilization": float(np.mean(cnts)) / float(max(1, m_cap)),
-            "overflow_rate": ovf_rate,
-            "max_raw_b_sum": float(np.max(raw_sums)) if raw_sums.size else 0.0,
-            "collapsed": bool(f_rate < 0.02 or f_rate > 0.90 or p_std < 1e-4),
-        }
-
-    depth_report: dict[str, Any] = {}
-    if "exit_probs" in aux_dict:
-        ep = np.asarray(aux_dict["exit_probs"], dtype=np.float64)
-        r_dim = int(ep.shape[-1])
-        flat = ep.reshape(-1, r_dim)
-        # Filter to active chunks if s1 or s0 chunk_doc_id matches M_core
-        doc_key = None
-        for cand in ("s1_chunk_doc_id", "s0_chunk_doc_id"):
-            if cand in aux_dict and np.asarray(aux_dict[cand]).size == flat.shape[0]:
-                doc_key = cand
-                break
-        if doc_key is not None:
-            valid = np.asarray(aux_dict[doc_key]).reshape(-1) >= 0
-            if np.any(valid):
-                flat = flat[valid]
-        steps = np.arange(1, r_dim + 1, dtype=np.float64)
-        exp_depths = flat @ steps
-        mean_probs = np.mean(flat, axis=0) if flat.shape[0] else np.zeros((r_dim,), dtype=np.float64)
-        p_safe = np.clip(flat, 1e-12, 1.0)
-        mean_ent = float(np.mean(-np.sum(p_safe * np.log(p_safe), axis=-1))) if flat.shape[0] else 0.0
-        max_ent = math.log(float(max(1, r_dim)))
-        depth_report = {
-            "loop_depth": r_dim,
-            "mean_expected_depth": float(np.mean(exp_depths)) if exp_depths.size else 0.0,
-            "depth_std": float(np.std(exp_depths)) if exp_depths.size else 0.0,
-            "mean_exit_probs": [float(v) for v in mean_probs],
-            "mean_entropy_nats": mean_ent,
-            "normalized_entropy": (mean_ent / max_ent) if max_ent > 0.0 else 0.0,
-            "exit_collapsed": bool(r_dim >= 2 and float(np.max(mean_probs)) > 0.98),
-        }
-
-    return {
-        "lm_loss": float(np.asarray(aux_dict["lm_loss"]).reshape(-1)[0]) if "lm_loss" in aux_dict else None,
-        "ratio_loss": float(np.asarray(aux_dict["ratio_loss"]).reshape(-1)[0]) if "ratio_loss" in aux_dict else None,
-        "mor_loss": float(np.asarray(aux_dict["mor_loss"]).reshape(-1)[0]) if "mor_loss" in aux_dict else None,
-        "stages": stages_report,
-        "depth": depth_report,
-        "contraction": (
-            summarize_trajectory_contraction(aux_dict["step_deltas"]) if "step_deltas" in aux_dict else None
-        ),
-    }
+    When ``valid_mask`` or ``doc_id`` is provided, strictly masks out ``doc_id == -1`` padding
+    and 100%-padded rows (delegating to :class:`RouterHealthAccumulator`).
+    """
+    acc = RouterHealthAccumulator(target_ratios=target_ratios)
+    acc.update(aux_dict, valid_mask=valid_mask, doc_id=doc_id)
+    return acc.finalize()

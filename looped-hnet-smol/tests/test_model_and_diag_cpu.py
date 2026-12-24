@@ -142,6 +142,7 @@ def _compact_lhnet1_cfg(
         ste_mode=ste_mode,
         loop_depth=loop_depth,
         depth_mode=depth_mode,
+        allow_noncausal_legacy=(depth_mode in ("entropy_coupled", "entropy_coupled_v2")),
         injection_mode=injection_mode,
         pos_mode=pos_mode,
         bptt_steps=bptt_steps,
@@ -222,6 +223,7 @@ def _compact_lhnet2_cfg(
         ste_mode=ste_mode,
         loop_depth=loop_depth,
         depth_mode=depth_mode,
+        allow_noncausal_legacy=(depth_mode in ("entropy_coupled", "entropy_coupled_v2")),
         injection_mode="huginn",
         pos_mode=pos_mode,
         stages=(st0, st1),
@@ -262,6 +264,7 @@ def _compact_lbpe_cfg(
         init_std=0.05,
         loop_depth=loop_depth,
         depth_mode=depth_mode,
+        allow_noncausal_legacy=(depth_mode in ("entropy_coupled", "entropy_coupled_v2")),
         injection_mode=injection_mode,
         pos_mode=pos_mode,
         seq_len=12,
@@ -873,7 +876,12 @@ def test_gpu_blackwell_smoke_ouro_byte_offset_and_r_extrapolation() -> None:
         trainer.close()
 
     # 5. Also smoke-test zero-param entropy_coupled PTX kernel on GPU!
-    cfg_ec = cfg.with_overrides(name="gpu_smoke_lhnet1_entropy_coupled", depth_mode="entropy_coupled", injection_mode="huginn")
+    cfg_ec = cfg.with_overrides(
+        name="gpu_smoke_lhnet1_entropy_coupled",
+        depth_mode="entropy_coupled",
+        allow_noncausal_legacy=True,
+        injection_mode="huginn",
+    )
     model_ec = LoopedHNetSmolModel(cfg_ec)
     tr_ec = model_ec.make_trainer(batch_size=2, device="cuda", dtype="bfloat16", seed=105)
     try:

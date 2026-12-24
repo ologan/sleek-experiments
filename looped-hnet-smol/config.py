@@ -23,14 +23,17 @@ TBPTT ``detach_prelude``, ``injection_mode``, ``core_lr_scale``, ``pos_mode``, `
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 __all__ = [
     "BPE_BYTES_PER_TOKEN_BY_VOCAB",
     "BUDGETS",
+    "CAUSAL_V3_DEPTH_MODES",
     "DEPTH_MODES",
     "INJECTION_MODES",
+    "NONCAUSAL_LEGACY_DEPTH_MODES",
     "POS_MODES",
     "PRESETS",
     "SCALES",
@@ -53,11 +56,23 @@ VARIANTS: tuple[str, ...] = (
 SCALES: tuple[str, ...] = ("tiny_ci", "rtx_20m", "b200_60m", "smollm3_3b_plan")
 BUDGETS: tuple[str, ...] = ("iso_param", "iso_flop")
 
-DEPTH_MODES: tuple[str, ...] = ("fixed", "ouro", "fixed_prior", "entropy_coupled", "entropy_coupled_v2")
+NONCAUSAL_LEGACY_DEPTH_MODES: tuple[str, ...] = ("entropy_coupled", "entropy_coupled_v2")
+CAUSAL_V3_DEPTH_MODES: tuple[str, ...] = ("fixed", "random_depth", "ouro_deep_sup", "causal_pchunk_depth")
+DEPTH_MODES: tuple[str, ...] = (
+    "fixed",
+    "ouro",
+    "fixed_prior",
+    "entropy_coupled",
+    "entropy_coupled_v2",
+    "random_depth",
+    "ouro_deep_sup",
+    "causal_pchunk_depth",
+)
 INJECTION_MODES: tuple[str, ...] = ("none", "huginn", "loopformer")
 POS_MODES: tuple[str, ...] = ("chunk_index_3_1", "byte_offset_3_1", "pure_nope", "all_rope")
 
 _VALID_PRIOR_STYLES: tuple[str, ...] = ("uniform", "geometric")
+_VALID_OURO_DEEP_SUP_MODES: tuple[str, ...] = ("full", "two_step")
 _VALID_STE_MODES: tuple[str, ...] = ("straight_through", "exact_c", "no_ste")
 _VALID_RESIDUAL_INITS: tuple[str, ...] = ("small", "identity", "zero")
 _VALID_LR_SCHEDULES: tuple[str, ...] = ("wsd", "cosine")
@@ -164,6 +179,10 @@ class StageSpec:
         return self.d_inner + 2 * int(self.ngroups) * int(self.d_state)
 
     @property
+    def d_in_proj_zxbc(self) -> int:
+        return self.d_inner + self.d_conv_ch
+
+    @property
     def d_in_proj(self) -> int:
         return self.d_inner + self.d_conv_ch + self.nheads
 
@@ -204,12 +223,23 @@ class StageSpec:
         ssd = 2.0 * d_inner * (2.0 * n_st + c_blk) + 2.0 * gn * c_blk
         return lin + conv + ssd
 
+    def stage_encoder_train_flops_per_in_token(self) -> float:
+        """Analytical fwd+bwd training FLOPs per incoming token for encoder Mamba-2 + router."""
+        d = float(self.d_model)
+        enc_fwd = float(self.num_encoder_layers) * self.mamba2_fwd_flops_per_token()
+        router_fwd = 2.0 * (2.0 * d * d)  # W_q, W_k
+        return 3.0 * (enc_fwd + router_fwd)
+
+    def stage_decoder_train_flops_per_in_token(self) -> float:
+        """Analytical fwd+bwd training FLOPs per incoming token for DeChunk + decoder Mamba-2."""
+        d = float(self.d_model)
+        dec_fwd = float(self.num_decoder_layers) * self.mamba2_fwd_flops_per_token()
+        dechunk_fwd = 2.0 * d * d  # residual_proj
+        return 3.0 * (dec_fwd + dechunk_fwd)
+
     def stage_train_flops_per_in_token(self) -> float:
         """Analytical forward + backward training FLOPs per incoming token for this stage."""
-        d = float(self.d_model)
-        m2_fwd = float(self.num_encoder_layers + self.num_decoder_layers) * self.mamba2_fwd_flops_per_token()
-        router_dechunk_fwd = 2.0 * (2.0 * d * d) + 2.0 * d * d  # W_q, W_k, residual_proj
-        return 3.0 * (m2_fwd + router_dechunk_fwd)
+        return self.stage_encoder_train_flops_per_in_token() + self.stage_decoder_train_flops_per_in_token()
 
 
 @dataclass(frozen=True)
@@ -240,18 +270,29 @@ class LoopedHNetConfig:
     add_main_final_norm: bool = True
     ste_mode: str = "straight_through"
 
-    # Loop & RQ2 / RQ3 switches
+    # Loop & RQ2 / RQ3 / R109-v3 switches
     loop_depth: int = 1
     train_loop_depth: int | None = None  # preserves trained param shapes when overriding r_test!
     depth_mode: str = "fixed"
+    allow_noncausal_legacy: bool = False  # explicit quarantine guard for entropy_coupled(_v2)
     fixed_prior_style: str = "uniform"
     fixed_prior_lambda: float = 0.35
     ouro_prior_style: str = "uniform"
     ouro_prior_lambda: float = 0.35
     ouro_gate_bias_init: float = -1.0
+    ouro_deep_sup_mode: str = "full"  # "full" (all r branches) or "two_step" (blended + sampled aux)
+    ouro_deep_sup_aux_weight: float = 0.35
+    ouro_gate_use_causal_router_feats: bool = True
+    random_depth_min: int = 1
+    random_depth_max: int | None = None
+    causal_depth_p_weight: float = 0.65
+    causal_depth_len_weight: float = 0.35
     entropy_temp: float = 0.15
     entropy_z_scale: float = 1.0
     residual_bypass_scale: float = 1.0
+    byte_skip_scale: float | None = None  # v3 alias overriding residual_bypass_scale when set
+    byte_skip_dropout_prob: float = 0.0
+    byte_skip_dropout_seed: int = 0
     residual_proj_lr_scale: float = 1.0
     rope_pos_jitter: int = 0
     injection_mode: str = "huginn"
@@ -264,6 +305,10 @@ class LoopedHNetConfig:
     main_lr_multiplier: float = 1.0
     checkpoint_core: bool = False
     use_dynamic_doc_mask: bool = True
+    split_dt_proj: bool = False
+    reset_ssd_on_doc: bool = False
+    keep_residual_2d: bool = True
+    use_mxfp8_byte_proj: bool = False
     stages: tuple[StageSpec, ...] = ()
     m_cap_ratio: float = 1.5
 
@@ -341,18 +386,54 @@ class LoopedHNetConfig:
             raise ValueError(f"train_loop_depth must be >= 1 when set, got {self.train_loop_depth}")
         if self.depth_mode not in DEPTH_MODES:
             raise ValueError(f"depth_mode must be in {DEPTH_MODES}, got {self.depth_mode!r}")
+        if self.depth_mode in NONCAUSAL_LEGACY_DEPTH_MODES and not self.allow_noncausal_legacy:
+            raise ValueError(
+                "entropy_coupled(_v2) leaks future chunk_ends and is quarantined as non-causal legacy; "
+                "pass allow_noncausal_legacy=True only for audit regression tests."
+            )
         if self.fixed_prior_style not in _VALID_PRIOR_STYLES:
             raise ValueError(f"fixed_prior_style must be in {_VALID_PRIOR_STYLES}, got {self.fixed_prior_style!r}")
         if self.ouro_prior_style not in _VALID_PRIOR_STYLES:
             raise ValueError(f"ouro_prior_style must be in {_VALID_PRIOR_STYLES}, got {self.ouro_prior_style!r}")
+        if self.ouro_deep_sup_mode not in _VALID_OURO_DEEP_SUP_MODES:
+            raise ValueError(
+                f"ouro_deep_sup_mode must be in {_VALID_OURO_DEEP_SUP_MODES}, got {self.ouro_deep_sup_mode!r}"
+            )
+        if self.ouro_deep_sup_aux_weight < 0.0:
+            raise ValueError(f"ouro_deep_sup_aux_weight must be >= 0, got {self.ouro_deep_sup_aux_weight}")
+        if self.random_depth_min < 1:
+            raise ValueError(f"random_depth_min must be >= 1, got {self.random_depth_min}")
+        if self.random_depth_max is not None:
+            if self.random_depth_max < self.random_depth_min:
+                raise ValueError(
+                    f"random_depth_max ({self.random_depth_max}) must be >= random_depth_min ({self.random_depth_min})"
+                )
+            if self.train_loop_depth is None and self.random_depth_max > self.loop_depth:
+                raise ValueError(
+                    f"random_depth_max ({self.random_depth_max}) must be <= loop_depth ({self.loop_depth})"
+                )
+        if self.depth_mode == "random_depth" and self.train_loop_depth is None and self.random_depth_min > self.loop_depth:
+            raise ValueError(
+                f"random_depth_min ({self.random_depth_min}) must be <= loop_depth ({self.loop_depth})"
+            )
+        if self.causal_depth_p_weight < 0.0 or self.causal_depth_len_weight < 0.0:
+            raise ValueError("causal_depth_p_weight and causal_depth_len_weight must be >= 0")
+        if (self.causal_depth_p_weight + self.causal_depth_len_weight) <= 0.0:
+            raise ValueError("causal_depth_p_weight + causal_depth_len_weight must be > 0")
         if self.entropy_temp <= 0.0:
             raise ValueError(f"entropy_temp must be > 0, got {self.entropy_temp}")
         if self.entropy_z_scale <= 0.0:
             raise ValueError(f"entropy_z_scale must be > 0, got {self.entropy_z_scale}")
         if self.residual_bypass_scale < 0.0:
             raise ValueError(f"residual_bypass_scale must be >= 0, got {self.residual_bypass_scale}")
+        if self.byte_skip_scale is not None and self.byte_skip_scale < 0.0:
+            raise ValueError(f"byte_skip_scale must be >= 0 when set, got {self.byte_skip_scale}")
+        if not (0.0 <= self.byte_skip_dropout_prob < 1.0):
+            raise ValueError(f"byte_skip_dropout_prob must be in [0, 1), got {self.byte_skip_dropout_prob}")
         if self.residual_proj_lr_scale < 0.0:
             raise ValueError(f"residual_proj_lr_scale must be >= 0, got {self.residual_proj_lr_scale}")
+        if self.use_mxfp8_byte_proj and not self.split_dt_proj:
+            raise ValueError("use_mxfp8_byte_proj=True requires split_dt_proj=True")
         if self.rope_pos_jitter < 0:
             raise ValueError(f"rope_pos_jitter must be >= 0, got {self.rope_pos_jitter}")
         if self.injection_mode not in INJECTION_MODES:
@@ -453,7 +534,35 @@ class LoopedHNetConfig:
 
     @property
     def has_ouro_gate(self) -> bool:
-        return self.effective_train_loop_depth > 1 and self.depth_mode == "ouro"
+        return self.effective_train_loop_depth > 1 and self.depth_mode in ("ouro", "ouro_deep_sup")
+
+    @property
+    def has_ouro_causal_router_feats(self) -> bool:
+        return (
+            self.has_ouro_gate
+            and self.depth_mode == "ouro_deep_sup"
+            and self.is_hierarchical
+            and bool(self.ouro_gate_use_causal_router_feats)
+        )
+
+    @property
+    def effective_random_depth_min(self) -> int:
+        return min(int(self.random_depth_min), int(self.loop_depth))
+
+    @property
+    def effective_random_depth_max(self) -> int:
+        hi = int(self.loop_depth) if self.random_depth_max is None else min(int(self.random_depth_max), int(self.loop_depth))
+        return max(self.effective_random_depth_min, hi)
+
+    @property
+    def effective_residual_bypass_scale(self) -> float:
+        if self.byte_skip_scale is not None:
+            return float(self.byte_skip_scale)
+        return float(self.residual_bypass_scale)
+
+    @property
+    def stage_ratio_loss_weights(self) -> tuple[float, ...]:
+        return tuple(float(st.ratio_loss_weight) for st in self.stages)
 
     @property
     def main_seq_len(self) -> int:
@@ -558,6 +667,17 @@ class LoopedHNetConfig:
                 issues.append(f"stage {st.stage_idx} nheads ({st.nheads}) not divisible by 8")
             if (st.d_in_proj % 8) != 0:
                 issues.append(f"stage {st.stage_idx} d_in_proj ({st.d_in_proj}) not divisible by 8")
+            if self.split_dt_proj and (st.d_in_proj_zxbc % 8) != 0:
+                issues.append(f"stage {st.stage_idx} d_in_proj_zxbc ({st.d_in_proj_zxbc}) not divisible by 8")
+            if self.use_mxfp8_byte_proj:
+                if (st.d_model % 32) != 0:
+                    issues.append(f"stage {st.stage_idx} d_model ({st.d_model}) not divisible by 32 for MXFP8")
+                if (st.d_inner % 32) != 0:
+                    issues.append(f"stage {st.stage_idx} d_inner ({st.d_inner}) not divisible by 32 for MXFP8")
+                if (st.d_in_proj_zxbc % 32) != 0:
+                    issues.append(
+                        f"stage {st.stage_idx} d_in_proj_zxbc ({st.d_in_proj_zxbc}) not divisible by 32 for MXFP8"
+                    )
         return (len(issues) == 0), issues
 
     # ------------------------------------------------------------------
@@ -595,7 +715,12 @@ class LoopedHNetConfig:
         main_final_norm = d if (self.is_hierarchical and self.add_main_final_norm) else 0
         core = core_blocks + adapt_norm + loopformer_scalars + main_final_norm
 
-        exit_gate = (d + 1) if self.has_ouro_gate else 0
+        if self.has_ouro_causal_router_feats:
+            exit_gate = d + 3  # w_gate[d] + b_gate[1] + w_p[1] + w_l[1]
+        elif self.has_ouro_gate:
+            exit_gate = d + 1
+        else:
+            exit_gate = 0
         total = embedding + byte_stages + prelude + core + coda + exit_gate
         return {
             "embedding": embedding,
@@ -614,6 +739,14 @@ class LoopedHNetConfig:
     # Exact Forward + Backward Training FLOPs per Raw UTF-8 Byte
     # ------------------------------------------------------------------
 
+    def _effective_decode_branches(self) -> int:
+        """Number of Coda + Stage-Decoder + LM-head branches evaluated per forward pass."""
+        if self.depth_mode == "ouro_deep_sup" and int(self.loop_depth) >= 2:
+            if self.ouro_deep_sup_mode == "two_step":
+                return 2
+            return int(self.loop_depth)
+        return 1
+
     def flops_per_byte(
         self,
         *,
@@ -621,7 +754,7 @@ class LoopedHNetConfig:
         include_attention: bool = True,
         account_for_tbptt: bool = False,
     ) -> dict[str, float]:
-        """Exact analytical forward + backward training FLOPs per raw UTF-8 byte.
+        """Exact analytical forward + backward training FLOPs per raw UTF-8 byte (theoretical).
 
         Accounts for:
           - BPE compression (``bpe_bytes_per_token``: e.g. 2.8411 for ``mixed_v4096``,
@@ -629,7 +762,8 @@ class LoopedHNetConfig:
           - H-Net expected compression ``N_total`` (6.0 for 1-stage, 9.0 for 2-stage)
           - Mamba-2 SSD linear + conv1d + chunk scan FLOPs per byte at each stage
           - Coarse Transformer linear (``6 * N_active``) + causal self-attention
-            (``6 * Hq * Dh * M`` fwd+bwd per chunk) across ``Prelude + r * Core + Coda``
+            (``6 * Hq * Dh * M`` fwd+bwd per chunk) across ``Prelude + r * Core + branches * Coda``
+          - Multi-branch per-step supervision overhead for ``depth_mode="ouro_deep_sup"``
           - Optional TBPTT backward reduction (forward executes ``r`` loops, backward executes ``k``)
         """
         d = float(self.hidden_size)
@@ -638,10 +772,17 @@ class LoopedHNetConfig:
         inter = float(self.intermediate_size)
         per_layer_lin = d * (2.0 * hq_d + 2.0 * hkv_d) + 3.0 * d * inter
 
-        fwd_layers = float(self.effective_transformer_depth)
+        dec_branches = float(self._effective_decode_branches())
+        fwd_layers = float(
+            int(self.num_prelude_layers)
+            + int(self.loop_depth) * int(self.num_core_layers)
+            + dec_branches * float(self.num_coda_layers)
+        )
         if account_for_tbptt and self.is_truncated_bptt:
             bwd_pre = 0.0 if (self.detach_prelude or not self.has_input_injection) else float(self.num_prelude_layers)
-            bwd_layers = bwd_pre + float(self.effective_bptt_steps * self.num_core_layers + self.num_coda_layers)
+            bwd_layers = bwd_pre + float(self.effective_bptt_steps * self.num_core_layers) + dec_branches * float(
+                self.num_coda_layers
+            )
         else:
             bwd_layers = fwd_layers
 
@@ -653,7 +794,7 @@ class LoopedHNetConfig:
             seq_m = float(self.seq_len)
             core_lin = (lin_mult * per_layer_lin) / bpt
             core_attn = (attn_mult * hq_d * seq_m) / bpt
-            lm_head = (6.0 * float(self.vocab_size) * d) / bpt
+            lm_head = (dec_branches * 6.0 * float(self.vocab_size) * d) / bpt
             exit_gate_f = (6.0 * float(self.loop_depth - 1) * d / bpt) if self.has_ouro_gate else 0.0
             total = core_lin + core_attn + lm_head + exit_gate_f
             return {
@@ -669,11 +810,13 @@ class LoopedHNetConfig:
             }
 
         d0 = float(self.stages[0].d_model)
-        lm_head = 6.0 * float(self.vocab_size) * d0
+        lm_head = dec_branches * 6.0 * float(self.vocab_size) * d0
         stage_flops = 0.0
         comp = 1.0
         for st in self.stages:
-            stage_flops += st.stage_train_flops_per_in_token() / comp
+            enc_f = st.stage_encoder_train_flops_per_in_token()
+            dec_f = dec_branches * st.stage_decoder_train_flops_per_in_token()
+            stage_flops += (enc_f + dec_f) / comp
             comp *= float(st.target_ratio)
 
         expected_main_len = float(self.seq_len) / comp
@@ -693,13 +836,134 @@ class LoopedHNetConfig:
             "expected_main_len": expected_main_len,
         }
 
+    def actual_gpu_flops_per_byte(
+        self,
+        *,
+        bpe_bytes_per_token: float | None = None,
+        include_attention: bool = True,
+        account_for_tbptt: bool = False,
+    ) -> dict[str, float]:
+        """Exact actual executed GPU fwd+bwd training FLOPs per raw byte including static ``M_cap`` padding.
+
+        Unlike ``flops_per_byte()`` (which divides coarse core GEMMs & attention by theoretical
+        ``target_ratio``), this counts the full padded static ``[B, M_cap, D]`` tensors actually
+        executed inside Sleek's captured ``CUDAGraph`` (including stage-1 ``stages[0].max_chunks``
+        padding on 2-stage H-Nets and multi-branch decoding in ``ouro_deep_sup``).
+        """
+        theo = self.flops_per_byte(
+            bpe_bytes_per_token=bpe_bytes_per_token,
+            include_attention=include_attention,
+            account_for_tbptt=account_for_tbptt,
+        )
+        if not self.is_hierarchical:
+            out = dict(theo)
+            out["executed_main_len"] = float(self.seq_len)
+            out["actual_bytes_per_main_unit"] = float(theo["bytes_per_main_unit"])
+            out["padding_overhead_ratio"] = 1.0
+            return out
+
+        d = float(self.hidden_size)
+        hq_d = float(self.num_attention_heads * self.head_dim)
+        hkv_d = float(self.num_key_value_heads * self.head_dim)
+        inter = float(self.intermediate_size)
+        per_layer_lin = d * (2.0 * hq_d + 2.0 * hkv_d) + 3.0 * d * inter
+
+        dec_branches = float(self._effective_decode_branches())
+        fwd_layers = float(
+            int(self.num_prelude_layers)
+            + int(self.loop_depth) * int(self.num_core_layers)
+            + dec_branches * float(self.num_coda_layers)
+        )
+        if account_for_tbptt and self.is_truncated_bptt:
+            bwd_pre = 0.0 if (self.detach_prelude or not self.has_input_injection) else float(self.num_prelude_layers)
+            bwd_layers = bwd_pre + float(self.effective_bptt_steps * self.num_core_layers) + dec_branches * float(
+                self.num_coda_layers
+            )
+        else:
+            bwd_layers = fwd_layers
+
+        lin_mult = 2.0 * fwd_layers + 4.0 * bwd_layers
+        attn_mult = (2.0 * fwd_layers + 4.0 * bwd_layers) if include_attention else 0.0
+
+        seq_f = float(self.seq_len)
+        d0 = float(self.stages[0].d_model)
+        lm_head = dec_branches * 6.0 * float(self.vocab_size) * d0
+
+        stage_flops = 0.0
+        in_len = seq_f
+        for st in self.stages:
+            scale_in = in_len / seq_f  # exact executed tokens per raw byte entering this stage
+            enc_f = st.stage_encoder_train_flops_per_in_token()
+            dec_f = dec_branches * st.stage_decoder_train_flops_per_in_token()
+            stage_flops += (enc_f + dec_f) * scale_in
+            in_len = float(st.max_chunks)
+
+        m_cap = float(self.main_seq_len)
+        core_scale = m_cap / seq_f  # actual executed padded core tokens per raw byte
+        actual_comp = seq_f / m_cap
+        core_lin = (lin_mult * per_layer_lin) * core_scale
+        core_attn = (attn_mult * hq_d * m_cap) * core_scale
+        exit_gate_f = (6.0 * float(self.loop_depth - 1) * d * core_scale) if self.has_ouro_gate else 0.0
+        total = stage_flops + core_lin + core_attn + lm_head + exit_gate_f
+        theo_total = max(float(theo["total"]), 1e-12)
+        return {
+            "byte_stages": stage_flops,
+            "core_linear": core_lin,
+            "core_attention": core_attn,
+            "lm_head": lm_head,
+            "exit_gate": exit_gate_f,
+            "total": total,
+            "mflops_per_byte": total / 1e6,
+            "bytes_per_main_unit": actual_comp,
+            "actual_bytes_per_main_unit": actual_comp,
+            "expected_main_len": float(theo["expected_main_len"]),
+            "executed_main_len": m_cap,
+            "padding_overhead_ratio": total / theo_total,
+        }
+
     # ------------------------------------------------------------------
     # Controlled Overrides & RQ3 Helpers
     # ------------------------------------------------------------------
 
+    def with_stage_ratio_loss_weights(self, weights: float | Sequence[float]) -> LoopedHNetConfig:
+        """Apply ``ratio_loss_weight`` across ALL H-Net stages (scalar broadcast or per-stage sequence)."""
+        if not self.stages:
+            if not isinstance(weights, (int, float)) and len(weights) > 0:
+                raise ValueError(
+                    f"variant {self.variant!r} has 0 stages, cannot apply per-stage weights {list(weights)!r}"
+                )
+            return self
+        if isinstance(weights, (int, float)):
+            w_vals = [float(weights)] * len(self.stages)
+        else:
+            w_vals = [float(v) for v in weights]
+            if len(w_vals) != len(self.stages):
+                raise ValueError(
+                    f"stage_ratio_loss_weight sequence length ({len(w_vals)}) != num_stages ({len(self.stages)})"
+                )
+        new_stages = tuple(replace(st, ratio_loss_weight=w) for st, w in zip(self.stages, w_vals, strict=True))
+        return replace(self, stages=new_stages)
+
     def with_overrides(self, **kwargs: Any) -> LoopedHNetConfig:
-        """Return a copy with controlled overrides (1-variable-at-a-time ablation discipline)."""
-        return replace(self, **kwargs)
+        """Return a copy with controlled overrides (1-variable-at-a-time ablation discipline).
+
+        Supports ``stage_ratio_loss_weight`` (scalar applied to ALL stages, or sequence matching
+        ``len(stages)``) and ``stage_ratio_loss_weights`` cleanly alongside dataclass fields.
+        """
+        kw = dict(kwargs)
+        has_single = "stage_ratio_loss_weight" in kw
+        has_plural = "stage_ratio_loss_weights" in kw
+        if has_single and has_plural:
+            raise ValueError("Specify only one of stage_ratio_loss_weight or stage_ratio_loss_weights")
+        stage_rlw = kw.pop("stage_ratio_loss_weight", None)
+        if has_plural:
+            stage_rlw = kw.pop("stage_ratio_loss_weights")
+        cfg = replace(self, **kw) if kw else self
+        if has_single or has_plural:
+            if stage_rlw is None:
+                raise ValueError("stage_ratio_loss_weight(s) cannot be None")
+            cfg = cfg.with_stage_ratio_loss_weights(stage_rlw)
+        return cfg
 
     def with_m_cap_ratio(self, m_cap_ratio: float, *, align: int = 16) -> LoopedHNetConfig:
         """Recompute per-stage ``max_chunks`` for RQ3f capacity-pressure ablations."""
@@ -743,6 +1007,7 @@ class LoopedHNetConfig:
         out["effective_transformer_depth"] = self.effective_transformer_depth
         out["param_breakdown"] = self.param_count_breakdown()
         out["flops_per_byte"] = self.flops_per_byte()
+        out["actual_gpu_flops_per_byte"] = self.actual_gpu_flops_per_byte()
         ok, issues = self.check_blackwell_alignment()
         out["blackwell_aligned"] = ok
         out["blackwell_alignment_issues"] = issues
@@ -1528,10 +1793,12 @@ def build_iso_budget_table(scale: str, *, budget: str = "iso_param") -> list[dic
     base = cfgs["bpe_smol"]
     base_params = float(base.parameter_count())
     base_flops = float(base.flops_per_byte()["total"])
+    base_actual_flops = float(base.actual_gpu_flops_per_byte()["total"])
     rows: list[dict[str, Any]] = []
     for variant, cfg in cfgs.items():
         pb = cfg.param_count_breakdown()
         fb = cfg.flops_per_byte()
+        afb = cfg.actual_gpu_flops_per_byte()
         ok_align, issues = cfg.check_blackwell_alignment()
         rows.append(
             {
@@ -1551,6 +1818,9 @@ def build_iso_budget_table(scale: str, *, budget: str = "iso_param") -> list[dic
                 "main_seq_len": cfg.main_seq_len,
                 "mflops_per_byte": round(fb["mflops_per_byte"], 3),
                 "flops_delta_pct": round(100.0 * (fb["total"] - base_flops) / base_flops, 2),
+                "actual_mflops_per_byte": round(afb["mflops_per_byte"], 3),
+                "actual_flops_delta_pct": round(100.0 * (afb["total"] - base_actual_flops) / base_actual_flops, 2),
+                "padding_overhead_ratio": round(afb["padding_overhead_ratio"], 3),
                 "blackwell_aligned": ok_align,
                 "alignment_issues": issues,
             }

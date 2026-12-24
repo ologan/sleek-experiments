@@ -1,204 +1,182 @@
-# ZipSR-AdamW × Looped H-Net Smol: 4-Bit Optimisers on Hierarchical Byte-Level & Weight-Tied Architectures
+# ZipSR-AdamW × Looped H-Net Smol (v2): 4-Bit Optimisers on Strictly Causal Hierarchical Byte & Weight-Tied Architectures
 
 **Zero-PyTorch Clean-Room Empirical Study on `ologan-sleek` (`RTX 5070 Ti` `sm_120a` & `NVIDIA B200` `sm_100a`/`sm_100f`)**
 
-> **Executive Summary (Round 108):** Combining 4-bit **ZipSR-AdamW** with **Looped H-Net Smol** (Round 107 v2) cuts optimizer state **`5.5×–10.2×`** (`12.00 B/p → 1.18 B/p` SR or `2.20 B/p` INT8 Kahan), collapses `115` per-tensor AdamW launches into **2 fused Blackwell PDL multi-tensor kernels** (`677.9–739.3 µs` cold-L2 on RTX 5070 Ti = **`1.68×–1.83×` faster**, `89.42%` DRAM SOL under `ncu`; `802.9–833.6 µs` cold-L2 on Modal B200 = **`-143` to `-174 µs` faster** than FP32 AdamW), and empirically validates **both** architectural hypotheses proposed by the `a2o-labs/zipsr-adamw` maintainers:
-> 1. **H1 (H-Net Router Protection Is Essential — Especially Under Cautious Masking + Looping):** Putting H-Net's cosine-similarity router (`s0_router_W_q/W_k`, `1.16%` of params) under BF16 stochastic rounding (`adamw_bf16_sr`) spikes boundary-flip jitter (`0.1325`, `21.2%` overflow). Applying Cautious masking to the router (`zipsr_cautious_router_on`) **breaks H-Net's minimax ratio restoring force**, driving `F = 0.216`, **`26.9%` `M_cap` overflow**, and `5.8×` higher flip rate (`0.1079` vs. `0.0186`). Keeping the router in FP32 and **exempt from Cautious masking** (`zipsr_cautious_router_exempt`, `1.18 B/p`) restores exact `F = 0.172` with **`0.0%` overflow**, cuts flip jitter `5.8×`, and beats FP32-master AdamW by **`-0.2664 BPB`** at 3,000 steps (`1.7184` vs. `1.9848`) and **`-0.0961 BPB`** at 400 steps on 60M-scale Modal B200 (`2.5616` vs. `2.6578`, `$0.1576` air-gapped).
-> 2. **H2 (Shared-Weight Diffusion Floor Exists on Looped Cores — and `bf16_int8_kahan` Crushes It):** Over 5,000 steps with a 20% WSD `1-sqrt` decay (`4,000 → 5,000`), weight-tied `looped_bpe_smol` (`r = 4`) exhibits a **`5.0×` larger BF16-SR gap** vs. FP32 master (`+0.0293 BPB`) than non-looped `hnet1_smol` (`+0.0059 BPB`), and clean-room `zipsr_bf16_int8_kahan` (`+1.03125 B/p`) closes **`47.1%`** of that floor across every domain. On `looped_hnet1_smol_v2` at 5,000 steps, `zipsr_bf16_sr_noeco` stalls during late decay (`4750 → 5000 = -0.0067`), and **`zipsr_cautious_router_exempt` (Cautious + BF16-SR) actually regresses during the 3k–4k constant-LR plateau** (`1.961 → 2.014`, finishing at `1.8222`) because Cautious's `~2×` active-coordinate step rescaling amplifies BF16-SR variance on the shared core! Swapping to deterministic **`int8` Kahan** rescues Cautious by **`-0.1319 BPB`** (`1.6903`, exact `F = 0.1660`, `0.0%` overflow, `0` spikes), while non-cautious **`zipsr_bf16_int8_kahan`** hits **`1.6254 BPB`** (`-0.0807` vs. SR, **`-0.0989`** vs. FP32-master AdamW, `0.0%` overflow, `2.20 B/p`).
-> 3. **Emb32 × Byte-Level Synergy (`SmolLM3-3B`):** Removing the 128K BPE embedding table collapses ZipSR's 3B optimizer overhead from `2.00 B/p` (`6.14 GB`, OOM on RTX 5090 at `39.35 GB`) to **`1.07 B/p`** (`3.08 GB`, **fitting a dense 2.87B H-Net on a single 32 GiB RTX 5090** at `32.96 GB`) and **`6.33 GB` / `6.71 GB`** total training VRAM for 3B-equivalent `looped_hnet1_smol` (`11.1× / 10.5×` below dense BPE + FP32 AdamW's `70.11 GB`).
-
----
-
-## 1. Research Questions & Experimental Scope
-
-Following our [Round 105 B200 head-to-head](../zipsr-adamw/README.md) and [Round 107 Looped H-Net Smol v2](../looped-hnet-smol/REPORT.md), the `a2o-labs/zipsr-adamw` maintainers posed two concrete architectural hypotheses for running 4-bit ZipSR-AdamW on hierarchical byte-level and weight-tied looped transformers:
-
-1. **H1 (H-Net Boundary Router Sensitivity):** Keep H-Net's chunking/boundary router (`s0_router_W_q`, `s0_router_W_k`) in **FP32** and **exempt from Cautious masking** (via `ArchProfile(modality_fp32_tokens=..., cautious_exempt_tokens=...)`) so BF16 stochastic rounding and cautious sign-gating do not destabilise boundary probabilities `p_t`.
-2. **H2 (Looped Shared-Weight Late-Stage Diffusion Floor):** Because a weight-tied core receives `r×` correlated updates per step, late-stage WSD decay under BF16 stochastic rounding (`bf16_sr_noeco`) may hit a small diffusion floor; compare against deterministic **`bf16_int8_kahan`** (`+1.03125 B/p` blockwise signed `int8` residual).
-
-All Round 108 code lives strictly outside core `sleek` (`dev`) inside `zipsr-adamw/` and `zipsr-looped-hnet/`, with **zero top-level `torch` imports** (`SLEEK_DSL_BLOCK=torch` enforced across every training run, test, and Modal container) and **zero private `sleek._*` imports**.
-
----
-
-## 2. Clean-Room Extended Blackwell PTX Kernels & Hardware Profile (`Exp 0`)
-
-### 2.1 Kernel Architecture (`zipsr-adamw/zipsr_v4_ext_ptx.py`)
-
-To run `ZipSRAdamW` inside `LoopedHNetSmol`'s single captured `CUDAGraph` without falling back to per-tensor launches, we authored three clean-room PTX 8.8 multi-tensor kernels (`0 B` spills, `fence_lint=PASS`, `pdl_lint=PASS` across `sm_120a`, `sm_100f`, `sm_100a`, and `sm_103a`):
-
-1. **`generate_zipsr_v4_ext_ptx` (96-byte 16-byte-aligned descriptor `<8Q4I2f2I`):**
-   - Extends Round 105's `v4` (`.f32x2` vector SIMD, `redux.sync.max.u32`, `O(1)` shared-memory NF4/`sqrt(v)` LUT, PDL `griddepcontrol.wait` / `launch_dependents`) with:
-     - **Per-tensor `lr_scale` and `wd_scale`** (required by Round 107's `core_lr_scale = 2.0`, `residual_proj_lr_scale = 0.25`, and zero-WD norms/biases).
-     - **Native `bf16` AND `fp32` gradient loads** (descriptor bit 1 → `ld.global.v4.f32`, eliminating the `54`-launch `v1` fallback when `sleek.autograd` emits FP32 gradients for BF16 parameters).
-     - **Blockwise Cautious masking** (descriptor bit 0, `cautious_mode=1`): computes `align = (u · g > 0)` across all 128 elements of a warp block via a **single Blackwell `redux.sync.add.u32`** instruction (`+6.1 µs` = `<0.9%` overhead!) and rescales aligned updates by `128 / max(1, count)` per Zhang et al. (2024).
-     - **Clean-room blockwise `int8` Kahan residual (`kahan_mode=1`):** stores `int8[N]` + `fp32[N/128]` block scales (`+1.03125 B/p`), reads residual `c_i`, computes `y_i = w_i + c_i + Δ_i`, writes deterministic **RN** BF16 `w_new = cvt.rn.bf16.f32(y_i)`, and quantises `rem_i = y_i - bf16(w_new)` back to symmetric `int8` via `redux.sync.max.u32` (zero stochastic rounding noise!).
-   - Register budgets: `48–64` regs/thread, **`0 B` stack spills**, native `cvt.rs.bf16x2.f32` emitted automatically on `sm_100a`/`sm_103a` when `kahan=False`.
-2. **`generate_fp32_master_adamw_mt_ptx` (64-byte descriptor `<5Q4I2f`):**
-   - Fused multi-tensor FP32-master AdamW PDL kernel (`46–48` regs, `0 B` spills) handling all protected FP32 parameters (H-Net routers, Mamba-2 `A_log`/`D`/`dt_bias`, RMSNorms, byte embeddings, biases) in **one single kernel launch**, with optional per-tensor Cautious masking and deterministic RN BF16 writeback (zero SR jitter on routers).
-3. **`generate_cast_bf16_to_f32_ptx` (10 regs, `0 B` spills):** GPU-side master re-initialisation for zero-host-sync `ZipSRAdamW.reset_state()`.
-
-Every 115-parameter `LoopedHNetSmol` step collapses from **`115` individual AdamW launches** down to **exactly `2` fused PDL launches** (`1` ZipSR MT covering `53` 2-D matrices + `1` FP32-master MT covering `62` protected tensors), verified by `test_study.py` (`len(opt._bound_updates) == 2`).
-
-### 2.2 Exclusive-GPU Hardware & `nsys` / `ncu` Profile (`exp0_hw_profile.json`)
-
-Measured solo on RTX 5070 Ti (`--class perf`, `19.90M` `looped_hnet1_smol_v2`, `BS=8`, `L=1024`, `r=4`, `64 MiB` L2 flush for cold-L2 optimizer-only `CUDAGraph`):
-
-| Optimizer Arm (`19.90M` `looped_hnet1_smol_v2`) | State (`B/p`) | Opt State (MiB) | Total Static VRAM (MiB) | Opt Launches (PDL) | Opt-Only Cold L2 (`µs`) | `nsys` ZipSR + FP32-MT (`µs`) | Full Step (`ms`) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `adamw_fp32_master` | `12.001` | `227.79` | `788.59` | `115 (0)` | `1,243.1` | `—` | `49.34` |
-| `adamw_bf16_sr` | `8.001` | `151.86` | `712.67` | `115 (0)` | `1,112.1` | `—` | `49.36` |
-| **`zipsr_fp32_router`** (`bf16_sr_noeco`) | **`1.178`** | **`22.36`** (`10.2×` smaller) | **`583.16`** | **`2 (2)`** | **`677.9`** (`1.83×`) | `214.7 + 16.0` | **`48.91`** |
-| **`zipsr_cautious_router_exempt`** | **`1.178`** | **`22.36`** (`10.2×` smaller) | **`583.16`** | **`2 (2)`** | **`684.0`** (`1.82×`) | `~221 + 16.0` | `48.97` |
-| **`zipsr_bf16_int8_kahan`** | **`2.198`** | **`41.73`** (`5.5×` smaller) | **`602.53`** | **`2 (2)`** | **`739.3`** (`1.68×`) | `270.2 + 16.0` | `48.93` |
-
-- **`ncu` Hardware Roofline on Kahan + FP32-MT (`sm_120a`):**
-  - `sleek_zipsr_v4ext_k4_pdl1_kh1_ca0_srw0_hw0`: **`89.42%` DRAM / Memory SOL**, `27.88%` SM, `274.6 µs`, `56` regs/thread, **`0 B` spills**, `896 B` static SMEM, `9,617` blocks (`15.27` waves/SM) — cleanly memory-bandwidth-saturated on GDDR7!
-  - `sleek_fp32_master_adamw_mt_k4_pdl1_ca0`: `13.6 µs`, `50.58%` Memory SOL, `5.42%` SM, `47` regs/thread, `0 B` SMEM, `104` blocks.
-  - Enabling Blackwell `redux.sync.add.u32` Cautious masking costs only **`+6.1 µs` (`+0.9%`)** end-to-end.
-
----
-
-## 3. Experiment A (H1): H-Net Router Precision & Cautious Exemption (`3,000` Steps, RTX 5070 Ti)
-
-Six optimizer arms × two architectures (`looped_hnet1_smol_v2` `19.90M` `r=4` and non-looped `hnet1_smol` `19.78M` control) trained for `3,000` steps (`24.58M` raw bytes, WSD `1-sqrt` decay over final `20%`, identical seed/data; raw receipt [`results/exp_a_router_cautious.json`](results/exp_a_router_cautious.json)):
-
-### 3.1 `looped_hnet1_smol_v2` (`19.90M`, `r = 4`, `entropy_coupled_v2`, `residual_proj_lr_scale = 0.25`, `ratio_loss_weight = 0.50`)
-
-| Arm (`3,000` Steps) | Opt (`B/p`) | `mixed_val` BPB | FineWeb | Code | `enwik8` | `F_s0` | `M_cap` Ovf | `flip_2nd_half` | `Δp_eff_2nd_half` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `adamw_fp32_master` | `12.001` | `1.9848` | `2.2927` | `1.7473` | `2.1047` | `0.1579` | `1.9%` | `0.0853` | `0.0524` |
-| `adamw_bf16_sr` *(SR on router)* | `8.001` | `1.8146` | `2.1010` | `1.6582` | `1.9274` | `0.2152` | **`21.2%`** | **`0.1325`** | **`0.1343`** |
-| `zipsr_all_bf16_sr` *(4-bit/SR router)* | `1.106` | `1.8796` | `2.1651` | `1.6878` | `2.0121` | `0.1912` | `0.0%` | `0.0742` | `0.0610` |
-| `zipsr_fp32_router` *(FP32 router, no caut.)* | `1.178` | `2.0192` | `2.3183` | `1.7771` | `2.1481` | `0.1541` | `0.0%` | `0.0924` | `0.0503` |
-| `zipsr_cautious_router_on` *(Cautious ON router)* | `1.178` | `1.7828` | `2.0471` | `1.6301` | `1.9048` | `0.2156` | **`26.9%`** | **`0.1079`** | **`0.1091`** |
-| **`zipsr_cautious_router_exempt`** *(FP32 + exempt)* | **`1.178`** | **`1.7184`** | **`1.9531`** | **`1.5604`** | **`1.8152`** | **`0.1725`** | **`0.0%`** | **`0.0186`** | **`0.0284`** |
-
-### 3.2 Non-Looped `hnet1_smol` Control (`19.78M`, `8` Dense Layers)
-
-| Arm (`3,000` Steps) | Opt (`B/p`) | `mixed_val` BPB | FineWeb | Code | `enwik8` | `F_s0` | `M_cap` Ovf | `flip_2nd_half` | `Δp_eff_2nd_half` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `adamw_fp32_master` | `12.000` | `1.9932` | `2.3017` | `1.7498` | `2.1182` | `0.1520` | `0.0%` | `0.0914` | `0.0572` |
-| `adamw_bf16_sr` | `8.000` | `1.9897` | `2.2928` | `1.7569` | `2.1209` | `0.1565` | `1.0%` | `0.0838` | `0.0501` |
-| `zipsr_all_bf16_sr` | `1.108` | `1.9897` | `2.2990` | `1.7524` | `2.1101` | `0.1593` | `0.0%` | `0.0896` | `0.0501` |
-| `zipsr_fp32_router` | `1.181` | `1.9943` | `2.2809` | `1.7623` | `2.1158` | `0.1625` | `0.0%` | `0.0828` | `0.0524` |
-| `zipsr_cautious_router_on` | `1.181` | **`1.9550`** | **`2.2515`** | **`1.7144`** | `2.0788` | `0.1555` | `0.0%` | `0.0878` | `0.0452` |
-| **`zipsr_cautious_router_exempt`** | **`1.181`** | `1.9625` | `2.2575` | `1.7356` | **`2.0766`** | `0.1550` | **`0.0%`** | **`0.0574`** | `0.0468` |
-
-### 3.3 Mechanistic Explanation of H1
-
-Why does `zipsr_cautious_router_on` suffer **`26.9%` overflow and `5.8×` worse boundary-flip jitter** on `looped_hnet1_smol_v2` (costing `+0.0644 BPB`), while barely hurting non-looped `hnet1_smol` (`0.0%` overflow, though still `+53%` higher flip rate `0.0878` vs. `0.0574`)?
-
-H-Net's router solves a **minimax saddle** `L_LM + λ · L_ratio(F, 1/N)`: language-modelling gradients pull `F` upward (more chunks = more main-core compute), while `L_ratio` pulls `F` back down whenever `F > 1/N`. Every time `F` overshoots `1/N`, the restoring gradient **flips sign relative to the running momentum** (`m_t · g_t < 0`). Cautious masking zeroes out exactly those sign-reversing updates — disabling the ratio-loss thermostat! On a non-looped model, `L_LM` pulls less aggressively on the router, so `L_ratio` eventually recovers. On a **looped** core (`core_lr_scale = 2.0`, `r = 4`, `entropy_coupled_v2`), disabling the restoring force sends `F` straight to `0.216` (`26.9%` `M_cap` overflow). Exempting only `s0_router_W_q` and `s0_router_W_k` (`131K` params = `0.66%` at `19.9M`) restores the thermostat (`F = 0.1725`, `0.0%` overflow, `flip2h = 0.0186`) while keeping Cautious's full backbone convergence boost (`-0.2664 BPB` vs. FP32 AdamW at 3,000 steps!).
-
-*Honest nuance on `adamw_bf16_sr` vs. `zipsr_fp32_router` at 3,000 steps:* Notice `adamw_bf16_sr` (`1.8146`) scored lower BPB than `adamw_fp32_master` (`1.9848`) and `zipsr_fp32_router` (`2.0192`) at 3,000 steps *because* its router jittered upward to `F = 0.215` (`21.2%` overflow, `flip2h = 0.1325` — the highest jitter of all 6 arms), purchasing extra main-core chunks via drift! `zipsr_cautious_router_exempt` (`1.7184`) beats `adamw_bf16_sr` by `-0.0962 BPB` **without** router drift (`F = 0.1725`, `0.0%` overflow).
-
----
-
-## 4. Experiment B (H2): Shared-Weight Diffusion Floor & 5-Way Synthesis (`5,000` Steps, RTX 5070 Ti)
-
-To test H2 cleanly across a long late-stage decay horizon, we ran `5,000` steps (`40.96M` raw bytes, WSD `1-sqrt` decay across steps `4,000 → 5,000`) on three models: (i) non-looped `hnet1_smol` (`19.78M`, control), (ii) weight-tied `looped_bpe_smol` (`20.06M`, `r = 4`, **zero router confounder**), and (iii) `looped_hnet1_smol_v2` (`19.90M`, `r = 4`, **5-way comparison** including the Cautious + Kahan synthesis pair; raw receipt [`results/exp_b_diffusion_floor.json`](results/exp_b_diffusion_floor.json)):
-
-| Model (`5,000` Steps, WSD Decay `4k → 5k`) | Optimizer Arm | Opt (`B/p`) | `mixed_val` BPB | FineWeb | Code | `enwik8` | `F_s0` / Ovf | `flip2h` | Decay `4k → 5k` (`4750 → 5000`) | `Δ` vs. FP32 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
-| **`hnet1_smol`** *(non-looped control)* | `adamw_fp32_master` | `12.000` | **`1.8920`** | `2.2154` | **`1.6300`** | `2.0083` | `0.163 / 1.9%` | `0.0999` | `-0.1497 (-0.0161)` | `0.0000` |
-| | `zipsr_bf16_sr_noeco` | `1.181` | `1.8979` | `2.2234` | `1.6367` | `2.0158` | `0.160 / 0.0%` | `0.1048` | `-0.1505 (-0.0157)` | `+0.0059` |
-| | `zipsr_bf16_int8_kahan` | `2.201` | `1.8962` | **`2.2121`** | `1.6375` | **`2.0077`** | `0.156 / 1.0%` | `0.0944` | `-0.1512 (-0.0167)` | `+0.0041` |
-| **`looped_bpe_smol`** *(`r=4`, no router)* | `adamw_fp32_master` | `12.001` | **`1.7508`** | **`2.0515`** | **`1.3712`** | **`1.8606`** | `— / 0.0%` | `—` | `-0.1614 (-0.0111)` | `0.0000` |
-| | `zipsr_bf16_sr_noeco` | `2.210` | `1.7801` | `2.1006` | `1.4126` | `1.8975` | `— / 0.0%` | `—` | `-0.1808 (-0.0118)` | **`+0.0293`** *(5.0×!)* |
-| | **`zipsr_bf16_int8_kahan`** | `3.133` | `1.7663` | `2.0748` | `1.3941` | `1.8798` | `— / 0.0%` | `—` | `-0.1784 (-0.0119)` | **`+0.0155`** *(-47%)* |
-| **`looped_hnet1_smol_v2`** *(`r=4` + H-Net)* | `adamw_fp32_master` | `12.001` | `1.7243` | `1.9970` | `1.5301` | `1.8468` | `0.194 / 8.7%` | `0.0941` | `-0.2191 (-0.0184)` | `0.0000` |
-| | `zipsr_bf16_sr_noeco` | `1.178` | `1.7061` | `1.9658` | `1.5427` | `1.8218` | `0.177 / 1.0%` | `0.0713` | `-0.1542` (**`-0.0067`**) | `-0.0182` |
-| | **`zipsr_bf16_int8_kahan`** | **`2.198`** | **`1.6254`** | **`1.8742`** | **`1.4537`** | **`1.7389`** | `0.192 /` **`0.0%`** | `0.0881` | `-0.1636` (**`-0.0160`**) | **`-0.0989`** |
-| | `zipsr_cautious_router_exempt` *(SR)* | `1.178` | `1.8222` | `2.1171` | `1.5733` | `1.9377` | `0.159 / 0.0%` | **`0.1332`** | `-0.1915 (-0.0163)` | **`+0.0979`** *(regresses 3k–4k!)* |
-| | **`zipsr_cautious_kahan_router_exempt`** | **`2.198`** | **`1.6903`** | **`1.9308`** | **`1.5003`** | **`1.8065`** | **`0.166 / 0.0%`** | `0.0835` | `-0.1992 (-0.0149)` | **`-0.0340`** |
-
-### 4.1 Three Sharp Scientific Discoveries in Experiment B
-
-1. **Direct Unconfounded Confirmation of H2 (`looped_bpe_smol` vs. `hnet1_smol`):** On non-looped `hnet1_smol`, `bf16_sr_noeco` tracks FP32 master within `+0.0059 BPB` (`1.8979` vs. `1.8920`). On weight-tied `looped_bpe_smol` (`r = 4`, identical data, no router), `bf16_sr_noeco` opens a **`+0.0499 / +0.0487 BPB` gap at steps 3,500–4,000** and finishes **`+0.0293 BPB` behind FP32** (`5.0×` larger than non-looped!), while `zipsr_bf16_int8_kahan` closes **`47.1%`** of that floor (`+0.0155`, `-0.0138 BPB` better than SR across every domain).
-2. **Unexpected Cautious × BF16-SR Long-Horizon Interaction — Rescued by Kahan (`-0.1319 BPB`!):** On `looped_hnet1_smol_v2`, `zipsr_cautious_router_exempt` (with BF16-SR) rockets ahead through step `2,000` (`2.0226` vs. FP32 `2.1219`), which is why it won 400-step B200 and 3,000-step Exp A (decaying at step `2,400`). **However**, when held on a longer constant-LR plateau (`2,000 → 4,000` steps), Cautious's `~2×` active-coordinate rescaling (`1 / max(phi, 1/N)`) amplifies BF16-SR random-walk noise on the weight-tied core, causing validation BPB to **regress from `1.9609` (step 3,000) → `2.0137` (step 4,000)** (`flip2h = 0.1332`), finishing at `1.8222`. Changing **only** the weight accumulation from BF16-SR to deterministic `int8` Kahan (`zipsr_cautious_kahan_router_exempt`) keeps the fast early takeoff (`500: 2.4939`, `1000: 2.2294`), prevents plateau regression (`4000: 1.8895`), locks the router to **exact `F = 0.1660` (`1/6 = 0.1667`, `0.0%` overflow, `0` spikes)**, and finishes **`-0.1319 BPB` ahead of Cautious+SR** (`1.6903`, beating FP32 AdamW by `-0.0340 BPB` at `5.46×` smaller state!).
-3. **Why Non-Cautious `zipsr_bf16_int8_kahan` Reached `1.6254 BPB` (`-0.0989` vs. FP32, `-0.0807` vs. SR):** While `zipsr_bf16_sr_noeco` stalls during the tail of WSD decay (`4750 → 5000 = -0.0067`), `zipsr_bf16_int8_kahan` keeps dropping smoothly (`-0.0160`) with `0.0%` overflow (vs. `8.7%` for FP32 AdamW). *Honest note on chunk density:* `zipsr_bf16_int8_kahan` (`1.6254`) and `adamw_fp32_master` (`1.7243`) share virtually identical boundary rates (`F = 0.1924` vs. `0.1939`), so Kahan's `-0.0989 BPB` win over FP32 is at matched `F` (with zero overflow vs. FP32's `8.7%`), while `zipsr_cautious_kahan_router_exempt` (`1.6903`) is the cleanest choice when exact `F = 1/6` (`0.1660`) and fast early convergence are prioritised.
-
----
-
-## 5. Scaled-Up `b200_60m` Air-Gapped Modal B200 Verification (`$0.1576`)
-
-Running all four `b200_60m` `looped_hnet1_smol_v2` arms (`32.29M` unique params, `L = 2048`, `BS = 4`, `400` steps, `sm_100f` model cubins + **`sm_100a` ZipSR hardware `cvt.rs.bf16x2.f32`**) inside a single air-gapped B200 container (`59.2 s` worker wall, `$0.1576`, `torch_imported = False`, `ptxas_invocations = 0`, `162` cubins + `51` AOT `.so`, `0 B` spills; [`results/modal_b200_r108.json`](results/modal_b200_r108.json)):
-
-| Modal B200 `b200_60m` Arm (`32.29M`, `400` steps) | Opt (`B/p`) | Opt State (MiB) | Total VRAM (MiB) | Launches (PDL) | Opt Cold-L2 128MB (`µs`) | Step (`ms`) | `mixed_val` BPB | FineWeb | Code | `enwik8` | `F` / Ovf | Flip Rate |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `adamw_fp32_master` | `12.000` | `369.59` | `995.52` | `115 (0)` | `976.9` | `29.09` | `2.6578` | `2.8188` | `2.3886` | `2.8371` | `0.162 / 0.0%` | `0.2741` |
-| `zipsr_bf16_sr_noeco` *(HW `cvt.rs`)* | **`1.135`** | **`34.94`** | **`660.88`** (`-33.6%`) | **`2 (2)`** | `831.4` | `28.07` | `2.6667` | `2.8273` | `2.3869` | `2.8501` | `0.155 / 1.5%` | `0.2685` |
-| **`zipsr_cautious_router_exempt`** *(HW `cvt.rs`)* | **`1.135`** | **`34.94`** | **`660.88`** (`-33.6%`) | **`2 (2)`** | `833.6` | `28.26` | **`2.5616`** (`-0.096`) | **`2.7338`** | **`2.2858`** | **`2.7363`** | `0.159 /` **`0.0%`** | **`0.2381`** |
-| **`zipsr_bf16_int8_kahan`** *(det. RN)* | `2.159` | `66.50` | `692.43` (`-30.4%`) | **`2 (2)`** | **`802.9`** (`-174 µs`) | **`27.95`** (`-1.14 ms`) | `2.6594` (`+0.002`) | `2.8297` | `2.3906` | `2.8298` | `0.159 /` **`0.0%`** | `0.2524` |
-
-- **All three ZipSR arms beat FP32-master AdamW in BOTH optimizer-only latency (`-143` to `-174 µs`) AND end-to-end training step time (`-0.83` to `-1.14 ms/step`) on B200 HBM3e**, while cutting total static VRAM by `30.4%–33.6%`.
-- `zipsr_bf16_int8_kahan` is actually **the fastest arm on B200** (`802.9 µs` cold-L2, `27.95 ms/step`), closes `82%` of SR's early gap (`2.6594` vs. `2.6578`), and eliminates SR's `1.5%` overflow (`0.0%`).
-- `zipsr_cautious_router_exempt` crushes FP32 AdamW by **`-0.0961 BPB`** across all three domains at `400` steps with **`0.0%` overflow** and the lowest router flip rate (`0.2381`).
-
----
-
-## 6. Experiment C: `SmolLM3-3B` VRAM Synergy & Official `ArchProfile` Verification (`$0.00` CPU)
-
-### 6.1 Emb32 × Byte-Level Synergy (`SmolLM3-3B`, 36 Eff. Layers, `BS=1`, `L=4096` tok / `16384` bytes)
-
-Raw receipt: [`results/exp_c_vram_and_archprofile.json`](results/exp_c_vram_and_archprofile.json).
-
-| `SmolLM3-3B` Architecture | Unique Params | Optimizer | Opt (`B/p`) | Opt (GB) | Slab Peak (GB) | Total VRAM (GB) | Fits 32 GiB RTX 5090? |
-|---|---:|---|---:|---:|---:|---:|:---:|
-| `bpe_smol` *(128K BPE Emb32)* | `3.075B` | `adamw_fp32_master` | `12.00` | `36.90` | `14.75` | `70.11` | No |
-| | `3.075B` | `zipsr_bf16_sr_noeco` | `2.00` *(Emb32 tax)* | `6.14` | `14.75` | `39.35` | **No** *(OOM!)* |
-| | `3.075B` | `zipsr_bf16_int8_kahan` | `2.94` | `9.04` | `14.75` | `42.25` | No |
-| **`hnet1_smol`** *(256-byte Emb)* | `2.868B` | `adamw_fp32_master` | `12.00` | `34.41` | `12.68` | `64.30` | No |
-| | `2.868B` | **`zipsr_bf16_sr_noeco`** | **`1.07`** | **`3.08`** | `12.68` | **`32.96`** | **YES!** (`32 GiB = 34.36 GB`) |
-| | `2.868B` | `zipsr_bf16_int8_kahan` | `2.10` | `6.03` | `12.68` | `35.92` | No |
-| **`looped_hnet1_smol`** *(`r=9`)* | `0.368B` | `adamw_fp32_master` | `12.00` | `4.41` | `3.71` | `10.33` | **YES** *(fits 16 GB 5070 Ti)* |
-| | `0.368B` | **`zipsr_bf16_sr_noeco`** | **`1.13`** | **`0.42`** | `3.71` | **`6.33`** (`11.1×`↓) | **YES** *(fits 8 GB GPU!)* |
-| | `0.368B` | **`zipsr_bf16_int8_kahan`** | **`2.16`** | **`0.79`** | `3.71` | **`6.71`** (`10.5×`↓) | **YES** *(fits 8 GB GPU!)* |
-| `looped_hnet2_smol` *(`r=9`)* | `0.404B` | `zipsr_bf16_sr_noeco` / `kahan` | `1.26` / `2.27` | `0.51` / `0.92` | `4.19` | **`7.12` / `7.53`** | **YES** *(fits 8 GB GPU!)* |
-
-Standard 3B BPE models pay a **`+0.93 B/p` (`+3.07 GB`) Emb32 penalty** under ZipSR because the `262.7M`-param 128K vocabulary must stay in FP32, pushing `bpe_smol` to `39.35 GB` (OOM on a 32 GiB RTX 5090). Byte-level H-Net shrinks the embedding table `1,000×` (`256` bytes), dropping ZipSR to **`1.07 B/p`** so even **dense 2.87B `hnet1_smol` fits on a single RTX 5090** (`32.96 GB < 34.36 GB`), while `looped_hnet1_smol` drops to **`6.33–6.71 GB`**!
-
-### 6.2 Official PyTorch `zipsr_adamw` `ArchProfile` Check (`v0.2.7` / `main`)
-
-Testing `zipsr_adamw.ArchProfile` in an isolated subprocess (`sleek-ref` venv + `zipsr-main-overlay`) on a minimal PyTorch H-Net Smol proxy confirmed:
-- `ArchProfile(name="hnet_smol", modality_fp32_tokens=("router", "s0_router", "s1_router"), cautious_exempt_tokens=("embed", "lm_head", "router", "s0_router", "s1_router"))` passed into `split_zipsr_param_groups(model, lr=1e-3, profile=profile)` cleanly routes `s0_router.W_q.weight` / `s0_router.W_k.weight` into `fp32_state=True, cautious_exempt=True` while keeping `core_l0_wq`/`wup` and `s0_enc0_in_proj` in 4-bit Cautious (`router_fp32_protected=True`, `core_4bit_cautious=True`).
-- **One small API ergonomic note for the maintainers:** `build_zipsr_adamw(...)` currently does not forward a `profile=` keyword directly (`build_zipsr_adamw_accepts_profile_kwarg: false`); users pass `profile=` via `split_zipsr_param_groups(..., profile=profile)` and hand the groups to `ZipSRAdamW(...)`. Forwarding `profile=` in `build_zipsr_adamw` would make the 2-line H-Net setup literally a 1-call experience!
-
----
-
-## 7. Ready-to-Send Summary Note for the `a2o-labs/zipsr-adamw` Maintainers
-
-> Both of your overnight heads-ups landed **dead-on** in controlled experiments on our `Looped H-Net Smol v2` (`RTX 5070 Ti` `sm_120a` + air-gapped Modal `B200` `sm_100a`/`sm_100f`, zero PyTorch):
+> **Round 109 v2 Audit Erratum & Executive Summary:** Following our Round 109 three-way audit of Rounds 106–108, we rebuilt and re-ran the entire ZipSR × Looped H-Net campaign cleanly from scratch to fix every identified defect:
+> 1. **Strictly Causal Backbone:** Migrated `looped_hnet1_smol` off Round 107/108's non-causal `entropy_coupled_v2` (which leaked future `chunk_ends[j]` boundary distances) onto strictly causal **Looped H-Net Smol v3** (`depth_mode="random_depth"`, `split_dt_proj=True`, `reset_ssd_on_doc=True`, `act_grad_dtype="bfloat16"`, verified `max_prefix_diff == 0.000e+00`).
+> 2. **Algorithmic & Accounting Fixes:** Replaced blockwise `int8` Kahan (which stalled on outlier blocks) with **per-element ULP-relative `int8` Kahan** (`+1.00 B/p`, `0` block-scale bytes), replaced uncapped blockwise Cautious (`128 / max(1, count)` spikes) with **exact 2-pass PDL per-tensor Cautious `phi`** (plus clamped `[0.25, 1.0]` blockwise A/B, Liang et al. 2024), added **`adamw_fp32_2x_lr`** matched effective-LR controls across all sweeps, fixed `total_static_vram_mib` to sum actual `params + grads + opt + slab` bytes, collapsed `~285` un-fused grad-clip launches into **2 fused PDL MT launches**, passed **`verify_backend_conformance` 7/7** on `n_steps=4` & `20` ([`../zipsr-adamw/sleek_plugin.py`](../zipsr-adamw/sleek_plugin.py)), and expanded local sweeps to **3 seeds (`ddof=1`, 72 runs)** and Modal B200 to **`81.9M` bytes/arm (`2,500` steps, `BS=16`, `$1.2902`)**.
 >
-> 1. **H-Net router FP32 + Cautious exemption is *critical* once coupled to a looped core:** Applying Cautious masking to `s0_router_W_q/W_k` disables H-Net's ratio-loss restoring force (`m_t · g_t < 0` gets masked whenever `F` overshoots `1/N`), driving `26.9%` `M_cap` overflow and `5.8×` higher boundary-flip rate (`0.1079` vs. `0.0186`). Exempting just those 2 router matrices (`1.18 B/p` total optimizer state, `2` fused PDL launches) restored `F = 0.172, 0.0% overflow`, beat FP32-master AdamW by **`-0.266 BPB`** at 3,000 steps (`1.7184` vs. `1.9848`), and beat FP32 AdamW by **`-0.096 BPB`** at 400 steps on 60M-scale Modal B200 (`2.5616` vs. `2.6578`, `-33.6%` VRAM, `833.6 µs` vs. `976.9 µs` cold-L2).
-> 2. **The looped shared-weight diffusion floor is real — AND there's a super interesting Cautious × BF16-SR interaction on longer plateaus:**
->    - On router-free `looped_bpe_smol` (`r=4`, 5,000 steps, WSD decay `4k→5k`), `bf16_sr_noeco` opened a **`+0.0293 BPB`** floor vs. FP32 (`5.0×` larger than non-looped `hnet1_smol`'s `+0.0059`), and clean-room `bf16_int8_kahan` (`+1.03125 B/p`) closed **`47%`** of it across all domains.
->    - On `looped_hnet1_smol_v2` at 5,000 steps, **`zipsr_cautious_router_exempt` (with BF16-SR) actually regressed during the 3k–4k constant-LR plateau (`1.961 → 2.014`, finishing `1.8222`)** because Cautious's `~2×` active-coordinate rescaling amplified BF16-SR noise on the shared core — whereas swapping ONLY to **`bf16_int8_kahan`** (`zipsr_cautious_kahan_router_exempt`) rescued it by **`-0.1319 BPB`** (`1.6903`, exact `F = 0.1660`, `0.0%` overflow, `0` spikes), and non-cautious **`bf16_int8_kahan`** hit **`1.6254 BPB`** (`-0.0807` vs. SR, `-0.0989` vs. FP32, `0.0%` overflow, `89.4%` DRAM SOL under `ncu`, and fastest on B200 at `802.9 µs` cold-L2 / `27.95 ms/step`!).
-> 3. **Bonus 3B Emb32 synergy + tiny API note:** Dropping BPE's 128K Emb32 drops 3B ZipSR state from `2.00 B/p` (`39.35 GB`, OOM on 32 GiB 5090) to **`1.07 B/p`** (`32.96 GB`, fits dense 2.87B H-Net on a single 5090!) and `6.33–6.71 GB` looped. On the official PyTorch `ArchProfile` check, `split_zipsr_param_groups(..., profile=profile)` protected the H-Net router cleanly (`fp32_state=True, cautious_exempt=True`), and forwarding `profile=` directly on `build_zipsr_adamw()` would make it a 1-call helper.
+> **Headline Verified Results (All tables programmatically rendered from JSON receipts via [`render_tables.py`](render_tables.py) `--check`):**
+> - **Blackwell Kernel Speed & Memory:** Collapsing `123` AdamW + `~285` clip launches into **2 PDL clip (`108.5 µs` 5070 Ti / `63.5 µs` B200) + 2–3 PDL ZipSR launches** (`0 B` spills) runs **`2.42×` faster** than FP32-master AdamW on RTX 5070 Ti (`374.8` vs. `907.3 µs` cold-L2) and **`2.14×` faster** on Modal B200 (`197.7` vs. `424.0 µs`, `128 MiB` flush, interleaved palindromic order) at **`10.2×–10.6×` smaller optimizer state** (`1.135–1.178 B/p`). Per-element ULP Kahan (`2.128–2.167 B/p`, `5.5×–5.6×` smaller) runs **`2.12×` faster** on 5070 Ti (`428.0 µs`) and **`1.93×` faster** on B200 (`220.2 µs`).
+> - **Cautious ZipSR Beats Even `2×`-LR FP32-Master AdamW Across Every Scale:**
+>   - *Modal B200 `b200_60m` (`32.29M`, `81.9M` bytes, `BS=16`, `ptxas=0`, `torch=False`):* **`zipsr_cautious_kahan_pt_router_exempt`** (`2.13 B/p`, `276.5 µs` = `1.53×` faster) finishes at **`1.7838 BPB`** — beating **every** arm including **`adamw_fp32_2x_lr` (`1.7900`, `-0.0062 BPB`)** and **`adamw_fp32_master` (`1.8016`, `-0.0178 BPB`)**, leading clean code (`1.2930` vs. `1.3122` / `1.3261`) with `F = 0.1634`, `0.2%` overflow, `0` NaNs, and `0` spikes.
+>   - *3-Seed RTX 5070 Ti `exp_a_v2` (`3,000` steps):* **`zipsr_cautious_pt_router_exempt`** (`1.9427 ± 0.0093`) wins `looped_hnet1_smol_v3` ahead of `adamw_fp32_master` (`1.9612 ± 0.0037`, `-0.0185`), `adamw_fp32_2x_lr` (`1.9574 ± 0.0020`, `-0.0147`), clamped blockwise (`1.9468 ± 0.0100`), and `router_on` (`1.9474 ± 0.0067`). On dense `hnet1_smol`, Cautious ZipSR (`1.9368–1.9384`) beats `adamw_fp32_master` (`1.9640`) by `-0.026 BPB` and `adamw_fp32_2x_lr` (`1.9753`) by `-0.037 BPB`.
+>   - *3-Seed RTX 5070 Ti `exp_b_v2` (`5,000` steps, WSD `4k → 5k`):* On router-free `looped_bpe_smol` (`V=16,384`, `r=4`), **`zipsr_cautious_pt_router_exempt` (`1.6817 ± 0.0084`)** and **`zipsr_cautious_kahan_pt_router_exempt` (`1.6830 ± 0.0051`)** beat `adamw_fp32_master` (`1.7730 ± 0.0046`) by **`-0.091 BPB`** (`>10σ`) and `adamw_fp32_2x_lr` (`1.7691 ± 0.0278`) by **`-0.087 BPB`**; non-cautious per-element ULP Kahan (`1.7607 ± 0.0057`) beats both FP32 AdamW and BF16-SR (`1.7672 ± 0.0251`) while slashing cross-seed variance **`4.4×`**. On `looped_hnet1_smol_v3`, exact per-tensor Cautious completely eliminates Round 108's blockwise plateau regression, beating both FP32 AdamW controls (`1.8535 ± 0.0069` Kahan / `1.8538 ± 0.0076` SR vs. `1.8611` / `1.8597`).
+> - **Honest Scientific Revision on H1 & H2:** Removing Round 108's non-causal `chunk_ends` leak revealed that the dramatic `26.9%` router overflow explosion under `zipsr_cautious_router_on` was largely amplified by the non-causal upward pull on `F`: on strictly causal `random_depth`, `router_on` stays at `0.3%` final overflow (`rtx_20m`) and `0.2%` final / `1.9%` mid-run spike (`b200_60m`), though exempting the `0.66%`-share router (`s0_router_W_q/W_k`) still delivers the best `looped_hnet1_smol_v3` 3-seed BPB (`1.9427` vs. `1.9474`) and lower B200 flip jitter (`0.0901` vs. `0.0994`). Likewise, per-element ULP Kahan closes `49.0%` of BF16-SR's diffusion floor at `60M` B200 scale (`1.8069` vs. `1.8120`) and cuts cross-seed variance `2×–4.4×` locally.
 
 ---
 
-## 8. Reproducibility & Saved Receipts
+## 1. Kernel Upgrades & Exclusive RTX 5070 Ti Hardware Profile (`exp0_v2`)
 
-- **Extended Blackwell PTX & Optimiser:** [`../zipsr-adamw/zipsr_v4_ext_ptx.py`](../zipsr-adamw/zipsr_v4_ext_ptx.py), [`../zipsr-adamw/zipsr_adamw.py`](../zipsr-adamw/zipsr_adamw.py), [`../zipsr-adamw/test_zipsr_adamw.py`](../zipsr-adamw/test_zipsr_adamw.py).
-- **Study Harness, Tests & Modal Runner:** [`run_study.py`](run_study.py), [`test_study.py`](test_study.py), [`run_modal.py`](run_modal.py).
-- **Raw Verified JSON Receipts:**
-  - [`results/exp0_hw_profile.json`](results/exp0_hw_profile.json) (exclusive RTX 5070 Ti + `nsys` + `ncu`)
-  - [`results/exp_a_router_cautious.json`](results/exp_a_router_cautious.json) (12 runs × 3,000 steps)
-  - [`results/exp_b_diffusion_floor.json`](results/exp_b_diffusion_floor.json) (11 runs × 5,000 steps incl. Cautious + Kahan synthesis pair)
-  - [`results/exp_c_vram_and_archprofile.json`](results/exp_c_vram_and_archprofile.json) (3B VRAM matrix + official `ArchProfile` verification)
-  - [`results/modal_b200_r108.json`](results/modal_b200_r108.json) (air-gapped `b200_60m` 4-arm B200 run, `$0.1576`)
+All Round 109 v2 kernels live strictly in [`../zipsr-adamw/zipsr_v4_ext_ptx.py`](../zipsr-adamw/zipsr_v4_ext_ptx.py) and [`../zipsr-adamw/zipsr_adamw.py`](../zipsr-adamw/zipsr_adamw.py) (`0 B` spills, `fence_lint=PASS`, `pdl_lint=PASS` across `sm_120a`, `sm_100f`, `sm_100a`, `sm_103a`, zero top-level `torch` imports, zero private `sleek._*` imports):
+
+1. **Per-element ULP-relative `int8` Kahan (`+1.00 B/p`, 0 scale bytes):** Eliminates Round 108's shared-block scale outlier stall by quantizing each element's rounding remainder relative to its own BF16 `ulp(w_new) / 2` (`int8` step `ulp(w_new) / 254`), requiring zero per-block FP32 scales (`2.167 B/p` at `19.9M`, `2.128 B/p` at `32.3M`).
+2. **Exact 2-pass PDL per-tensor Cautious `phi` (Liang et al., 2024) + clamped blockwise A/B:** Pass 1 accumulates exact per-tensor alignment counts `phi_t = aligned_t / numel_t` across all CTAs via PDL-chained atomic reduction; Pass 2 applies exact global `1 / max(phi_t, 1/N)` scaling with zero block-level outliers (`3` PDL launches total including FP32-master MT). Clamped blockwise (`[0.25, 1.0]`, `2` launches) is kept as an explicit fast A/B arm.
+3. **2-launch fused PDL multi-tensor grad-clip:** Replaces `~285` individual norm/scale ops with 2 fused PDL kernels (`108.5 µs` on RTX 5070 Ti, `63.5 µs` on B200).
+4. **Official `zipsr_adamw` Plugin Conformance (`../zipsr-adamw/sleek_plugin.py`):** Verified **`7/7` PASS** on official `verify_backend_conformance` (`n_steps=4` and `n_steps=20`) in an isolated `sleek-ref` subprocess.
+
+### Table Z2-1: Exclusive RTX 5070 Ti Hardware Profile (`exp0_v2_hw_profile.json`, `depth_mode=random_depth`, `act_grad=bfloat16`, `flush_l2=64 MiB`)
+
+| Optimizer Arm (`19.90M` `looped_hnet1_smol_v3`) | Opt (`B/p`) | Opt (MiB) | Grads (MiB) | Slab (MiB) | Total VRAM (MiB) | Clip (`µs`, L) | Opt Cold-L2 (`µs`, L/PDL) | Speedup vs FP32 | Full Step (`ms`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `adamw_fp32_master` | `12.000` | `227.78` | `75.93` | `531.71` | `873.39` | `108.5` (`2`) | `907.3` (`123` / `125`) | `1.00×` | `36.50` |
+| `zipsr_bf16_sr_noeco` | `1.178` | `22.35` | `75.93` | `531.71` | `667.96` | `108.5` (`2`) | `374.8` (`2` / `4`) | `2.42×` | `35.86` |
+| `zipsr_bf16_int8_kahan` | `2.167` | `41.13` | `75.93` | `531.71` | `686.74` | `108.5` (`2`) | `428.0` (`2` / `4`) | `2.12×` | `36.08` |
+| `zipsr_cautious_pt_router_exempt` | `1.178` | `22.35` | `75.93` | `531.71` | `667.96` | `108.5` (`2`) | `485.4` (`3` / `4`) | `1.87×` | `35.92` |
+| `zipsr_cautious_bc_router_exempt` | `1.178` | `22.35` | `75.93` | `531.71` | `667.96` | `109.6` (`2`) | `372.7` (`2` / `4`) | `2.43×` | `35.75` |
+| `zipsr_cautious_kahan_pt_router_exempt` | `2.167` | `41.13` | `75.93` | `531.71` | `686.74` | `108.5` (`2`) | `536.6` (`3` / `4`) | `1.69×` | `36.20` |
+
+*Note on VRAM accounting fix:* `grads_mib = 75.93 MiB` reflects actual FP32 parameter gradients (`4 B/p`), fixing Round 108's undercount that assumed `grads_bytes == params_bytes`.
+
+---
+
+## 2. Experiment A v2 (H1): 3-Seed Router Precision & Cautious Exemption (`3,000` Steps, RTX 5070 Ti)
+
+Six optimizer arms × two strictly causal architectures (`19.90M` `looped_hnet1_smol_v3` `random_depth` and `19.78M` dense `hnet1_smol` control) × **3 seeds** (`36` runs × `3,000` steps = `24.58M` raw bytes/run, WSD `1-sqrt` final `20%`; [`results/exp_a_v2_router_cautious.json`](results/exp_a_v2_router_cautious.json)):
+
+### Table Z2-2: Experiment A v2 — 3-Seed Router Precision & Cautious Exemption (`exp_a_v2_router_cautious.json`, `3000` steps, `ddof=1`)
+
+| Model | Optimizer Arm (`n` seeds) | Opt (`B/p`) | `mixed_val` BPB (mean ± sd) | FineWeb | Code | `enwik8` | `F_s0` / Ovf (Full) | Peak Ovf | `flip2h` | `Δ` vs FP32 |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `looped_hnet1_smol_v3` | `adamw_fp32_master` (`n=3`) | `12.000` | `1.9612 ± 0.0037` | `2.2778` | `1.7097` | `2.0726` | `0.1651` / `0.0%` | `100.0%` | `0.0874` | `+0.0000` |
+|  | `adamw_fp32_2x_lr` (`n=3`) | `12.000` | `1.9574 ± 0.0020` | `2.2680` | `1.6893` | `2.0740` | `0.1663` / `0.0%` | `100.0%` | `0.0884` | `-0.0038` |
+|  | `zipsr_bf16_sr_noeco` (`n=3`) | `1.178` | `1.9686 ± 0.0040` | `2.2763` | `1.7158` | `2.0811` | `0.1680` / `0.5%` | `100.0%` | `0.0874` | `+0.0074` |
+|  | `zipsr_cautious_router_on` (`n=3`) | `1.178` | `1.9474 ± 0.0067` | `2.2578` | `1.6853` | `2.0595` | `0.1667` / `0.3%` | `100.0%` | `0.0871` | `-0.0138` |
+|  | `zipsr_cautious_pt_router_exempt` (`n=3`) | `1.178` | `1.9427 ± 0.0093` | `2.2525` | `1.6824` | `2.0559` | `0.1700` / `0.8%` | `100.0%` | `0.0881` | `-0.0185` |
+|  | `zipsr_cautious_bc_router_exempt` (`n=3`) | `1.178` | `1.9468 ± 0.0100` | `2.2605` | `1.6869` | `2.0563` | `0.1696` / `0.8%` | `100.0%` | `0.0894` | `-0.0144` |
+| `hnet1_smol` | `adamw_fp32_master` (`n=3`) | `12.000` | `1.9640 ± 0.0049` | `2.2762` | `1.7059` | `2.0760` | `0.1681` / `0.0%` | `100.0%` | `0.0864` | `+0.0000` |
+|  | `adamw_fp32_2x_lr` (`n=3`) | `12.000` | `1.9753 ± 0.0075` | `2.2767` | `1.7162` | `2.0886` | `0.1688` / `0.3%` | `100.0%` | `0.0734` | `+0.0113` |
+|  | `zipsr_bf16_sr_noeco` (`n=3`) | `1.181` | `1.9664 ± 0.0016` | `2.2807` | `1.7151` | `2.0747` | `0.1701` / `0.8%` | `100.0%` | `0.0887` | `+0.0024` |
+|  | `zipsr_cautious_router_on` (`n=3`) | `1.181` | `1.9368 ± 0.0031` | `2.2523` | `1.6764` | `2.0464` | `0.1704` / `0.3%` | `100.0%` | `0.0926` | `-0.0272` |
+|  | `zipsr_cautious_pt_router_exempt` (`n=3`) | `1.181` | `1.9384 ± 0.0064` | `2.2528` | `1.6767` | `2.0507` | `0.1703` / `1.0%` | `100.0%` | `0.0905` | `-0.0256` |
+|  | `zipsr_cautious_bc_router_exempt` (`n=3`) | `1.181` | `1.9379 ± 0.0004` | `2.2509` | `1.6749` | `2.0458` | `0.1686` / `0.5%` | `100.0%` | `0.0939` | `-0.0261` |
+
+*(Note: `Peak Ovf = 100.0%` occurs at step 0 random initialization before router warmup across all H-Net arms; steady-state full-row overflow settles cleanly to `0.0%–1.0%` by step 250.)*
+
+**Key Exp A v2 Takeaways:**
+1. **Cautious ZipSR beats FP32 AdamW even at matched `2×` LR:** On `looped_hnet1_smol_v3`, **`zipsr_cautious_pt_router_exempt`** (`1.9427 ± 0.0093`, `1.18 B/p`) wins every single arm — `-0.0185 BPB` ahead of `adamw_fp32_master` and `-0.0147 BPB` ahead of `adamw_fp32_2x_lr`. On dense `hnet1_smol`, naive `2×` LR degrades FP32 AdamW (`1.9640 → 1.9753`), whereas Cautious ZipSR improves it to `1.9368–1.9384` (`-0.026` to `-0.037 BPB`).
+2. **Exact per-tensor `phi` edges out clamped blockwise on looped H-Net:** `zipsr_cautious_pt_router_exempt` (`1.9427`) outperforms `zipsr_cautious_bc_router_exempt` (`1.9468`) across all three domains, whilst tying closely on dense `hnet1_smol` (`1.9384` vs. `1.9379`).
+3. **Honest revision of H1:** Once the non-causal `chunk_ends` leak is removed, `zipsr_cautious_router_on` stays well-behaved (`0.3%` final overflow, `F = 0.1667`), proving Round 108's `26.9%` overflow collapse required the non-causal upward pull on `F` to overwhelm `L_ratio`. Keeping `s0_router_W_q/W_k` (`131K` params = `0.66%` of `19.9M`) in FP32 and exempt from Cautious masking remains good defensive hygiene — winning `looped_hnet1_smol_v3` (`1.9427` vs. `1.9474`) and lowering B200 flip jitter (`0.0901` vs. `0.0994`) at zero overhead.
+
+---
+
+## 3. Experiment B v2 (H2): 3-Seed Shared-Weight Diffusion Floor (`5,000` Steps, RTX 5070 Ti)
+
+Six optimizer arms × two weight-tied `r = 4` architectures (`looped_bpe_smol` `V=16,384` with zero router confounder, and strictly causal `looped_hnet1_smol_v3`) × **3 seeds** (`36` runs × `5,000` steps = `40.96M` bytes/run, WSD `1-sqrt` decay `4,000 → 5,000`; [`results/exp_b_v2_diffusion_floor.json`](results/exp_b_v2_diffusion_floor.json)):
+
+### Table Z2-3: Experiment B v2 — 3-Seed Shared-Weight Diffusion Floor (`exp_b_v2_diffusion_floor.json`, `5000` steps, WSD `4k → 5k`, `ddof=1`)
+
+| Model | Optimizer Arm (`n` seeds) | Opt (`B/p`) | `mixed_val` BPB (mean ± sd) | FineWeb | Code | `enwik8` | `F_s0` / Ovf (Full) | `flip2h` | Decay `4k → 5k` (`4750 → 5000`) | `Δ` vs FP32 |
+|---|---|---:|---:|---:|---:|---:|---|---:|---|---:|
+| `looped_bpe_smol` | `adamw_fp32_master` (`n=3`) | `12.000` | `1.7730 ± 0.0046` | `2.1393` | `1.4232` | `1.9303` | — | — | `-0.1340` (`-0.0111`) | `+0.0000` |
+|  | `adamw_fp32_2x_lr` (`n=3`) | `12.000` | `1.7691 ± 0.0278` | `2.1308` | `1.4188` | `1.9181` | — | — | `-0.1610` (`-0.0142`) | `-0.0039` |
+|  | `zipsr_bf16_sr_noeco` (`n=3`) | `4.547` | `1.7672 ± 0.0251` | `2.1290` | `1.4164` | `1.9218` | — | — | `-0.1368` (`-0.0106`) | `-0.0058` |
+|  | `zipsr_bf16_int8_kahan` (`n=3`) | `5.228` | `1.7607 ± 0.0057` | `2.1219` | `1.4064` | `1.9166` | — | — | `-0.1335` (`-0.0111`) | `-0.0123` |
+|  | `zipsr_cautious_pt_router_exempt` (`n=3`) | `4.547` | `1.6817 ± 0.0084` | `2.0423` | `1.3059` | `1.8383` | — | — | `-0.1291` (`-0.0117`) | `-0.0913` |
+|  | `zipsr_cautious_kahan_pt_router_exempt` (`n=3`) | `5.228` | `1.6830 ± 0.0051` | `2.0449` | `1.3089` | `1.8386` | — | — | `-0.1287` (`-0.0112`) | `-0.0900` |
+| `looped_hnet1_smol_v3` | `adamw_fp32_master` (`n=3`) | `12.000` | `1.8611 ± 0.0058` | `2.1884` | `1.5787` | `1.9762` | `0.1694` / `0.8%` | `0.1064` | `-0.1489` (`-0.0137`) | `+0.0000` |
+|  | `adamw_fp32_2x_lr` (`n=3`) | `12.000` | `1.8597 ± 0.0043` | `2.1810` | `1.5719` | `1.9841` | `0.1680` / `0.0%` | `0.1012` | `-0.1751` (`-0.0171`) | `-0.0014` |
+|  | `zipsr_bf16_sr_noeco` (`n=3`) | `1.178` | `1.8717 ± 0.0118` | `2.1928` | `1.5903` | `1.9880` | `0.1712` / `0.0%` | `0.1055` | `-0.1514` (`-0.0142`) | `+0.0106` |
+|  | `zipsr_bf16_int8_kahan` (`n=3`) | `2.167` | `1.8727 ± 0.0057` | `2.1948` | `1.5906` | `1.9865` | `0.1713` / `0.8%` | `0.1052` | `-0.1484` (`-0.0137`) | `+0.0116` |
+|  | `zipsr_cautious_pt_router_exempt` (`n=3`) | `1.178` | `1.8538 ± 0.0076` | `2.1756` | `1.5720` | `1.9727` | `0.1695` / `0.0%` | `0.0945` | `-0.1538` (`-0.0149`) | `-0.0073` |
+|  | `zipsr_cautious_kahan_pt_router_exempt` (`n=3`) | `2.167` | `1.8535 ± 0.0069` | `2.1759` | `1.5715` | `1.9708` | `0.1707` / `0.3%` | `0.1070` | `-0.1489` (`-0.0161`) | `-0.0076` |
+
+**Key Exp B v2 Takeaways:**
+1. **Massive `-0.091 BPB` (`>10σ`) Cautious win on weight-tied `looped_bpe_smol` (`V=16,384`, `r=4`):** Exact per-tensor Cautious ZipSR hits **`1.6817 ± 0.0084` (SR)** and **`1.6830 ± 0.0051` (ULP Kahan)** — crushing both `adamw_fp32_master` (`1.7730 ± 0.0046`) and `adamw_fp32_2x_lr` (`1.7691 ± 0.0278`), with clean code dropping `-0.117 BPB` (`1.4232 → 1.3059`)! Notice also the Emb32 tax on `V=16,384` `looped_bpe_smol`: `4.547 B/p` vs. **`1.178 B/p`** on byte-level `looped_hnet1_smol_v3` (`3.86×` lower optimizer state per parameter!).
+2. **Exact per-tensor Cautious eliminates Round 108's `3k → 4k` plateau regression:** On `looped_hnet1_smol_v3`, both **`zipsr_cautious_kahan_pt_router_exempt` (`1.8535 ± 0.0069`)** and **`zipsr_cautious_pt_router_exempt` (`1.8538 ± 0.0076`)** beat BOTH `adamw_fp32_master` (`1.8611`) and `adamw_fp32_2x_lr` (`1.8597`) with zero plateau regression and `0.0%–0.3%` overflow.
+3. **Per-element ULP Kahan cuts cross-seed variance `2×–4.4×`:** On `looped_bpe_smol`, non-cautious ULP Kahan (`1.7607 ± 0.0057`) beats both FP32 AdamW (`1.7730`) and BF16-SR (`1.7672 ± 0.0251`, `4.4×` lower seed std); on `looped_hnet1_smol_v3`, ULP Kahan halves BF16-SR's seed std (`±0.0057` vs. `±0.0118`) and trims Cautious's seed std (`±0.0069` vs. `±0.0076`, and `±0.0051` vs. `±0.0084` on `looped_bpe_smol`).
+
+---
+
+## 4. Long-Horizon Modal B200 60M Verification (`81.9M` Bytes/Arm, `$1.2902`)
+
+Running all six `b200_60m` strictly causal `looped_hnet1_smol_v3` arms (`32.29M` unique params, `BS = 16`, `L = 2048`, `2,500` steps = `81.92M` bytes for the 5 full arms + `1,200`-step `39.3M`-byte `zipsr_cautious_router_on` negative control, `sm_100f` model cubins + **`sm_100a` ZipSR HW `cvt.rs.bf16x2.f32`**) inside a single air-gapped Modal B200 container (`597.4 s` worker wall, `614.4 s` client wall, `$1.2902`, `ptxas_invocations = 0`, `torch_imported = False`, `229` cubins + `34` AOT `.so`, `0 B` spills, `>= 1 MiB` masked per-domain eval; [`results/modal_b200_r109_zipsr_v2.json`](results/modal_b200_r109_zipsr_v2.json)):
+
+### Table Z2-5: Air-Gapped Modal B200 60M Long-Horizon ZipSR v2 × LHNS v3 (`modal_b200_r109_zipsr_v2.json`, `$1.2902`, `BS=16`, `steps=2500`, `ptxas=0`, `torch=False`)
+
+| B200 `b200_60m` Arm (`32.29M`, `BS=16`) | Steps (`MB`) | Opt (`B/p`) | VRAM (MiB) | Opt Cold-L2 (`µs`, L) | Step Graph (`ms`) | `mixed_val` BPB | FineWeb | Code | `enwik8` | `F_s0` / Ovf (Full) | `flip2h` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `adamw_fp32_master` | `2500` (`81.9M`) | `12.000` | `2744.7` | `424.0` (`123`) | `36.63` | `1.8016` | `2.0143` | `1.3261` | `1.9552` | `0.1701` / `0.6%` | `0.0842` |
+| `adamw_fp32_2x_lr` | `2500` (`81.9M`) | `12.000` | `2744.7` | `424.0` (`123`) | `35.63` | `1.7900` | `2.0009` | `1.3122` | `1.9423` | `0.1630` / `0.0%` | `0.0852` |
+| `zipsr_bf16_sr_noeco` | `2500` (`81.9M`) | `1.135` | `2410.0` | `197.7` (`2`) | `36.53` | `1.8120` | `2.0203` | `1.3356` | `1.9627` | `0.1649` / `0.0%` | `0.0923` |
+| `zipsr_bf16_int8_kahan` | `2500` (`81.9M`) | `2.128` | `2440.6` | `220.2` (`2`) | `36.42` | `1.8069` | `2.0179` | `1.3326` | `1.9587` | `0.1625` / `0.2%` | `0.0809` |
+| `zipsr_cautious_kahan_pt_router_exempt` | `2500` (`81.9M`) | `2.128` | `2440.6` | `276.5` (`3`) | `36.67` | `1.7838` | `2.0018` | `1.2930` | `1.9392` | `0.1634` / `0.2%` | `0.0901` |
+| `zipsr_cautious_router_on` | `1200` (`39.3M`) | `1.135` | `2410.0` | `244.8` (`3`) | `35.65` | `1.9646` | `2.1476` | `1.4881` | `2.1201` | `0.1693` / `0.2%` | `0.0994` |
+
+- **Interleaved palindromic cold-L2 B200 timing (`128 MiB` flush, `clip = 63.5 µs` across all arms):** `zipsr_bf16_sr_noeco` hits **`197.7 µs` (`2.14×` faster)**, `zipsr_bf16_int8_kahan` hits **`220.2 µs` (`1.93×` faster)**, and `zipsr_cautious_kahan_pt_router_exempt` hits **`276.5 µs` (`1.53×` faster)** vs. FP32 AdamW's `424.0 µs`, while saving `304–335 MiB` static VRAM.
+- **Quality winner at `81.9M` bytes:** **`zipsr_cautious_kahan_pt_router_exempt` (`1.7838 BPB`) beats every arm** — `-0.0062 BPB` ahead of `adamw_fp32_2x_lr` (`1.7900`) and `-0.0178 BPB` ahead of `adamw_fp32_master` (`1.8016`), winning clean code by `-0.0192` to `-0.0331 BPB` (`1.2930` vs. `1.3122` / `1.3261`) with `0` NaNs and `0` spikes.
+- **Direct 60M-scale confirmation of H2:** Without Cautious, `zipsr_bf16_sr_noeco` shows a `+0.0104 BPB` floor vs. FP32 (`1.8120` vs. `1.8016`), and per-element ULP Kahan closes **`49.0%`** of it (`1.8069`) across all three domains while achieving the lowest router flip rate of all 6 arms (`0.0809`).
+- **Matched-step H1 comparison on B200:** At matched constant-LR step `500`, `zipsr_cautious_kahan_pt_router_exempt` leads `zipsr_cautious_router_on` (`2.2964` vs. `2.3128`); at step `960` (`router_on` decay onset), `router_on` spikes to `F = 0.182` (`1.9%` overflow) and finishes with the highest `flip2h = 0.0994` of all 6 arms.
+
+---
+
+## 5. Experiment C v2: Dual-Grad `SmolLM3-3B` VRAM Matrix & Official BF16 `ArchProfile` Check (`$0.00` CPU)
+
+Raw receipt: [`results/exp_c_v2_vram_and_archprofile.json`](results/exp_c_v2_vram_and_archprofile.json) (`act_grad_dtype="bfloat16"`, reporting BOTH FP32-grad and BF16-grad columns transparently):
+
+### Table Z2-4: Experiment C v2 — Dual-Grad `SmolLM3-3B` Training VRAM Matrix (`exp_c_v2_vram_and_archprofile.json`, `act_grad=bfloat16`)
+
+| `SmolLM3-3B` Variant | Optimizer | Unique Params | Opt (`B/p`) | Opt (GB) | Slab (GB) | Total FP32-Grads (GB) | Fits 5090 (FP32g)? | Total BF16-Grads (GB) | Fits 5090 (BF16g)? |
+|---|---|---:|---:|---:|---:|---:|:---:|---:|:---:|
+| `bpe_smol` | `adamw_fp32_master` | `3.075B` | `12.00` | `36.90` | `14.47` | `69.82` | No | `63.67` | No |
+| `bpe_smol` | `adamw_bf16_sr` | `3.075B` | `8.00` | `24.60` | `14.47` | `57.52` | No | `51.37` | No |
+| `bpe_smol` | `zipsr_bf16_int8_kahan` | `3.075B` | `2.91` | `8.95` | `14.47` | `41.87` | No | `35.72` | No |
+| `bpe_smol` | `zipsr_bf16_sr_noeco` | `3.075B` | `2.00` | `6.14` | `14.47` | `39.06` | No | `32.91` | **YES** |
+| `hnet1_smol` | `adamw_fp32_master` | `2.868B` | `12.00` | `34.41` | `12.45` | `64.06` | No | `58.33` | No |
+| `hnet1_smol` | `adamw_bf16_sr` | `2.868B` | `8.00` | `22.94` | `12.45` | `52.59` | No | `46.86` | No |
+| `hnet1_smol` | `zipsr_bf16_int8_kahan` | `2.868B` | `2.07` | `5.94` | `12.45` | `35.59` | No | `29.86` | **YES** |
+| `hnet1_smol` | `zipsr_bf16_sr_noeco` | `2.868B` | `1.07` | `3.08` | `12.45` | `32.73` | **YES** | `26.99` | **YES** |
+| `looped_hnet1_smol` | `adamw_fp32_master` | `0.368B` | `12.00` | `4.41` | `3.56` | `10.18` | **YES** | `9.44` | **YES** |
+| `looped_hnet1_smol` | `adamw_bf16_sr` | `0.368B` | `8.00` | `2.94` | `3.56` | `8.71` | **YES** | `7.97` | **YES** |
+| `looped_hnet1_smol` | `zipsr_bf16_int8_kahan` | `0.368B` | `2.13` | `0.78` | `3.56` | `6.55` | **YES** | `5.82` | **YES** |
+| `looped_hnet1_smol` | `zipsr_bf16_sr_noeco` | `0.368B` | `1.13` | `0.42` | `3.56` | `6.18` | **YES** | `5.45` | **YES** |
+| `looped_hnet2_smol` | `adamw_fp32_master` | `0.404B` | `12.00` | `4.84` | `4.02` | `11.29` | **YES** | `10.48` | **YES** |
+| `looped_hnet2_smol` | `adamw_bf16_sr` | `0.404B` | `8.00` | `3.23` | `4.02` | `9.68` | **YES** | `8.87` | **YES** |
+| `looped_hnet2_smol` | `zipsr_bf16_int8_kahan` | `0.404B` | `2.24` | `0.90` | `4.02` | `7.35` | **YES** | `6.54` | **YES** |
+| `looped_hnet2_smol` | `zipsr_bf16_sr_noeco` | `0.404B` | `1.26` | `0.51` | `4.02` | `6.95` | **YES** | `6.15` | **YES** |
+
+**Official BF16 `zipsr_adamw==0.2.7` `ArchProfile` Verification:** `weights_bfloat16=True`, `emb_state_fp32=True`, `router_fp32_protected=True`, `embed_fp32_and_cautious_exempt=True`, `core_4bit_cautious=True`, `build_zipsr_adamw_accepts_profile_kwarg=False`.
+
+---
+
+## 6. Updated Ready-to-Send Note for the `a2o-labs/zipsr-adamw` Maintainers
+
+> Following a full causal + statistical audit (v2), we migrated off our non-causal `entropy_coupled_v2` depth mode onto strictly causal `Looped H-Net Smol v3` (`random_depth`), added `adamw_fp32_2x_lr` controls, upgraded Kahan to **per-element ULP-relative `int8`** (`+1.00 B/p`, 0 scale bytes) and Cautious to **exact 2-pass per-tensor `phi`** (Liang et al. 2024), passed **`verify_backend_conformance` 7/7** (`n_steps=4` & `20`) on `sleek_plugin.py`, and ran **3-seed local sweeps (72 runs)** plus an **`81.9M`-byte (`2,500`-step, `BS=16`) Modal B200** study:
+>
+> 1. **Cautious + ULP Kahan + Router Exemption wins 60M B200 outright (`81.9M` bytes):** `zipsr_cautious_kahan_pt_router_exempt` (`2.13 B/p`, `276.5 µs` cold-L2 = `1.53×` faster than FP32 AdamW's `424.0 µs`, `3` PDL launches) finished at **`1.7838 BPB`** — beating BOTH **`adamw_fp32_2x_lr` (`1.7900`)** and **`adamw_fp32_master` (`1.8016`)** with `0` NaNs/spikes (`code = 1.2930` vs. `1.3122` / `1.3261`). On 3-seed router-free `looped_bpe_smol` (`V=16,384`, `5,000` steps), exact per-tensor Cautious ZipSR beat BOTH FP32 controls by **`-0.091 BPB` (`>10σ`, `1.6817` / `1.6830` vs. `1.7730` / `1.7691`)**, and exact per-tensor `phi` completely eliminated our earlier blockwise Cautious plateau regression.
+> 2. **Per-element ULP Kahan (`+1.00 B/p`, 0 scale bytes):** Runs at **`220.2 µs`** cold-L2 on B200 (`1.93×` faster vs. `424.0 µs`; `197.7 µs` / `2.14×` for SR HW `cvt.rs`), closes **`49.0%`** of BF16-SR's diffusion floor at `60M` B200 scale (`1.8069` vs. `1.8120`), and cuts cross-seed variance **`2×–4.4×`** across local sweeps.
+> 3. **Honest update on H1 (Router Cautious Exemption):** Removing our non-causal `chunk_ends` leak eliminated the earlier `26.9%` overflow explosion under `router_on` (`0.3%` final ovf on 5070 Ti, `0.2%` final / `1.9%` mid-run spike on B200). Exempting the `0.66%`-share router (`s0_router_W_q/W_k`) still delivers the best 3-seed looped H-Net BPB (`1.9427` vs. `1.9474`) and lower B200 flip jitter (`0.0901` vs. `0.0994`) at zero overhead.
+> 4. **Dual-grad 3B VRAM & `ArchProfile` check:** With FP32 grads, dense `2.87B hnet1_smol + ZipSR` (`1.07 B/p`) fits on a 32 GiB RTX 5090 at `32.73 GB` where `bpe_smol` OOMs (`39.06 GB`); with BF16 grads, both fit (`26.99 GB` vs. `32.91 GB`) and looped `hnet1_smol` drops to `5.45–5.82 GB`. Forwarding `profile=` directly on `build_zipsr_adamw()` remains a nice small ergonomics win.
+
+---
+
+## 7. Reproducibility & Saved Receipts
 
 ```bash
-# 1. Pure-CPU 0 B-spill + parity + ArchProfile/VRAM tests ($0.00, zero PyTorch):
-SLEEK_DSL_BLOCK=torch pytest -q ../zipsr-adamw/test_zipsr_adamw.py test_study.py -m "not gpu"
+# 1. Verify all Round 109 v2 tables programmatically from JSON receipts:
+python render_tables.py --check
 
-# 2. Local RTX 5070 Ti hardware profile + Exp A + Exp B + Exp C:
-SLEEK_DSL_BLOCK=torch python run_study.py --exp prof --device cuda
-SLEEK_DSL_BLOCK=torch python run_study.py --exp a,b --device cuda --workers 2 --resume
-SLEEK_DSL_BLOCK=torch python run_study.py --exp c --device cpu
+# 2. Pure-CPU + GPU tests (zero PyTorch):
+SLEEK_DSL_BLOCK=torch pytest -q ../zipsr-adamw/test_zipsr_adamw.py test_study.py
 
-# 3. Air-gapped Modal B200 60M 4-arm verification (~$0.16):
-SLEEK_DSL_BLOCK=torch python run_modal.py --precompile-only --steps 400 --batch-size 4
-SLEEK_DSL_BLOCK=torch python run_modal.py --run --steps 400 --batch-size 4 --max-usd 0.60
+# 3. Local RTX 5070 Ti exclusive profile + 3-seed Exp A v2 & Exp B v2 + Exp C v2:
+SLEEK_DSL_BLOCK=torch python run_study.py --exp exp0_v2 --device cuda --depth-mode random_depth
+SLEEK_DSL_BLOCK=torch python run_study.py --exp exp_a_v2,exp_b_v2 --device cuda --workers 2 --seeds 0,1,2 --depth-mode random_depth --bpe-vocab 16384 --resume
+SLEEK_DSL_BLOCK=torch python run_study.py --exp exp_c_v2 --device cpu
+
+# 4. Air-gapped Modal B200 60M 6-arm 81.9M-byte run ($1.29):
+SLEEK_DSL_BLOCK=torch python run_modal.py --precompile-only --depth-mode random_depth --batch-size 16 --steps 2500 --neg-ctrl-steps 1200 --act-grad-dtype bfloat16
+SLEEK_DSL_BLOCK=torch python run_modal.py --run --depth-mode random_depth --batch-size 16 --steps 2500 --neg-ctrl-steps 1200 --act-grad-dtype bfloat16 --max-usd 1.80
 ```
+
+Saved v2 receipts: [`results/exp0_v2_hw_profile.json`](results/exp0_v2_hw_profile.json), [`results/exp_a_v2_router_cautious.json`](results/exp_a_v2_router_cautious.json), [`results/exp_b_v2_diffusion_floor.json`](results/exp_b_v2_diffusion_floor.json), [`results/exp_c_v2_vram_and_archprofile.json`](results/exp_c_v2_vram_and_archprofile.json), [`results/modal_b200_r109_zipsr_v2.json`](results/modal_b200_r109_zipsr_v2.json).

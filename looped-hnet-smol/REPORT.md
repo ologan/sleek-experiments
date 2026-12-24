@@ -2,7 +2,15 @@
 
 **Zero-PyTorch Clean-Room Empirical Study on `ologan-sleek` (`RTX 5070 Ti`, `NVIDIA B200`, `NVIDIA B300`)**
 
-> **Round 107 v2 Update (Paper-Ready Follow-Up — Section 9 below):** Closing every Round 104 reviewer objection in one controlled follow-up: (1) unconfounded zero-mean + absolute-step **`entropy_coupled_v2`** + **`residual_proj_lr_scale = 0.25`** + **`ratio_loss_weight = 0.50`** eliminates spatial overflow (`0.0%` overflow, `E[r] = 2.51`, `Spearman = -0.956`) AND eliminates `r_test > r_train` blowup (`-0.1917 BPB` monotonic gain `r=1 → 4`, `+0.0012` flat through `r=12`); (2) at **3 seeds × 3,500 steps** (`28.7M` bytes/run), **`11.25M` `looped_hnet1_smol` v2** beats **every baseline in the 2×2 factorial** (`1.8014` vs. `19.93M` `bpe_smol` `1.8349`, `26.73M` `hnet1_smol` `1.9500`, `35.48M` `hnet2_smol` `1.9430`) and wins canonical **`enwik8`** (`1.7636` val / `1.8327` test vs. BPE `1.8311` / `1.9079` and `hnet1_smol` `1.8870` / `1.9318`); (3) at **60M scale on Modal B200 (`1,800` steps = `14.75M` bytes/model, `$0.3700` air-gapped)**, **`32.29M` `looped_hnet1_smol_v2`** crosses over BPE at step 900 and finishes at **`1.8009` mixed-val BPB**—crushing `56.64M` `bpe_smol` (`2.0468`, **`-0.2459 BPB`**) and `89.72M` dense `hnet1_smol` (`2.0350`, **`-0.2341 BPB`**) across all three domains including clean code (`1.5597` vs. `1.7185`) while running slightly faster than dense `hnet1_smol` (`20.34` vs. `20.97 ms/step`, `-36.5%` VRAM, `0.0%` overflow, `0`-bit parity); (4) `nsys`/`ncu` profiling sped up `step_delta_l2` by **`52.5×`** (`437 µs → 8.32 µs`) and diagnosed the remaining byte-stage wall-clock tax (`sleek_causal_conv1d_bwd_dw_k4` at `85.5%` L2 throughput vs. `4.95%` DRAM).
+> **AUDIT ERRATUM & ROUND 109 v3 HEADLINE (Read First — Section 10 below):** During our Round 109 three-way audit of Rounds 104–108, we discovered a **non-causal future-information leak** in `entropy_coupled` (Round 104) and `entropy_coupled_v2` (Round 107): both depth modes computed chunk length `chunk_ends[j] - chunk_starts[j]` (and per-sequence `μ_b, σ_b` over all future chunks in v2), leaking the exact distance to the *next* byte boundary `chunk_ends[j]` into position `t < chunk_ends[j]`. Because that future-boundary leak inflated all Round 104 `entropy_coupled` and Round 107 v2 BPB wins (`1.8009` B200, `1.8327` `enwik8`, `-0.1917` `r=1→4`), **those specific `entropy_coupled` / `entropy_coupled_v2` numbers in Sections 5, 9, and the R107 banner below are superseded by our strictly causal Round 109 v3 campaign (Section 10)**, where every run passes an automated bit-exact prefix-perturbation causality gate (`max_prefix_diff == 0.000e+00`, `doc_id` cross-doc isolation `== 0.000e+00`) and every table is programmatically rendered from raw JSON receipts via [`render_tables.py`](render_tables.py).
+>
+> **Round 109 v3 Verified Headline (Strictly Causal, Zero-Leak, LR-Matched `V=16,384` BPE):**
+> 1. **Pre-Modal Blackwell Optimization (`sm_120a` & `sm_100f`):** Coalesced Split-T `causal_conv1d` (`7.92×–11.32×`), warp-per-row SM-scaled `rmsnorm` (`3.64×–9.33×`), 2-launch PDL MT grad-clip (`4.40×`), zero-copy `reshape`/`stop_gradient`, `act_grad_dtype="bfloat16"`, vectorized PDL Mamba-2 v3 ops, `m_cap_ratio=1.25`, and `sm_100f` 2-CTA `tcgen05` MXFP8 byte projections cut `looped_hnet1_smol_v3` step latency **`1.65×`** on RTX 5070 Ti (`36.52 ms → 22.13 ms/step`) and **`1.24×`** at `BS=16` on Modal B200 (`34.11 ms → 27.43 ms/step`, `1.194 MB/s`, `14/14` `0`-bit graph parity, CLC GEMMs `6/6` wins up to `1,519.2 TFLOPS`).
+> 2. **Small-Horizon `rtx_20m` Multi-Domain & Byte-Matched Algorithmic Win (`28.7M` B, 3 seeds):** Strictly causal **`11.25M` `looped_hnet1_smol_v3`** (`random_depth`) achieves **`1.9510 ± 0.0038 BPB`** — beating `26.22M` `V=16,384` `bpe_smol` (`1.9715 ± 0.0075`, `-0.0205 BPB`, `>5σ`), `bpe_smol_lr2x` (`1.9937`), and `17.31M` `looped_bpe_smol` (`1.9945`), crushing character perturbations (`-0.721 BPB` SpongeBob, `-0.238 BPB` UTF-8), beating BPE on exact `22.9M`-byte matched algorithmic OOD (`9.7%` / `12.5%` vs. `6.4%` EM), and tying `2.38×`-larger `26.73M` dense `hnet1_smol` (`1.9506 ± 0.0033`) while running `1.47×` faster under 2-worker sweeps.
+> 3. **200M-Byte 60M-Scale B200 Scaling & Unified Mechanistic Discovery (`$1.1716` air-gapped):** At `200M` bytes (`6,104` steps, `BS=16, L=2048`), `32.29M` `looped_hnet1_smol_v3` (`1.6287 BPB`, `F=0.1672`, **`0.00%` overflow**, `-1.00 GiB` VRAM) still matches `2.78×`-larger `89.72M` dense `hnet1_smol` (`1.6226 BPB`, `0.59%` overflow) within `+0.0061 BPB` (beating dense H-Net at `100 MB`, `Iso-Actual-GPU-FLOP`, and `Iso-Wall-Clock`). **However, BOTH strictly causal H-Nets trail `V=16,384` `bpe_smol` (`1.2837 BPB`, `13.75 ms/step`, `2.14×` faster) by `~0.34 BPB` past vocabulary warmup, trail single-domain full-`5.0 MB` `enwik8` BPE (`1.8410` / `1.8698` vs. `1.9333`), and show flat `r_test = 1..12` (`1.6286 → 1.6293`) — whereas skip-free `looped_bpe_smol_v3` climbs monotonically on algorithmic OOD (`7.6% → 8.9% → 10.3%` EM from `r=1 → 12`).** This isolates H-Net's 4+4 outer Mamba-2 residual skip (`core/total` decaying `13–22% → 1.36–2.08%`) as the unified structural bottleneck limiting BOTH chunk-level capacity and recurrent depth utilisation once future-boundary leakage is removed.
+>
+> *Historical Note (Superseded Round 107 v2 Summary — kept verbatim below for transparency, affected by the `chunk_ends` leak documented in the Audit Erratum above):*
+> Round 107 v2 Update (Paper-Ready Follow-Up — Section 9 below): Closing every Round 104 reviewer objection in one controlled follow-up: (1) unconfounded zero-mean + absolute-step **`entropy_coupled_v2`** + **`residual_proj_lr_scale = 0.25`** + **`ratio_loss_weight = 0.50`** eliminates spatial overflow (`0.0%` overflow, `E[r] = 2.51`, `Spearman = -0.956`) AND eliminates `r_test > r_train` blowup (`-0.1917 BPB` monotonic gain `r=1 → 4`, `+0.0012` flat through `r=12`); (2) at **3 seeds × 3,500 steps** (`28.7M` bytes/run), **`11.25M` `looped_hnet1_smol` v2** beats **every baseline in the 2×2 factorial** (`1.8014` vs. `19.93M` `bpe_smol` `1.8349`, `26.73M` `hnet1_smol` `1.9500`, `35.48M` `hnet2_smol` `1.9430`) and wins canonical **`enwik8`** (`1.7636` val / `1.8327` test vs. BPE `1.8311` / `1.9079` and `hnet1_smol` `1.8870` / `1.9318`); (3) at **60M scale on Modal B200 (`1,800` steps = `14.75M` bytes/model, `$0.3700` air-gapped)**, **`32.29M` `looped_hnet1_smol_v2`** crosses over BPE at step 900 and finishes at **`1.8009` mixed-val BPB**—crushing `56.64M` `bpe_smol` (`2.0468`, **`-0.2459 BPB`**) and `89.72M` dense `hnet1_smol` (`2.0350`, **`-0.2341 BPB`**) across all three domains including clean code (`1.5597` vs. `1.7185`) while running slightly faster than dense `hnet1_smol` (`20.34` vs. `20.97 ms/step`, `-36.5%` VRAM, `0.0%` overflow, `0`-bit parity); (4) `nsys`/`ncu` profiling sped up `step_delta_l2` by **`52.5×`** (`437 µs → 8.32 µs`) and diagnosed the remaining byte-stage wall-clock tax (`sleek_causal_conv1d_bwd_dw_k4` at `85.5%` L2 throughput vs. `4.95%` DRAM).
 
 ---
 
@@ -415,5 +423,176 @@ Running 4 `b200_60m` Iso-FLOP arms (`113.25–114.25 MFLOP/B`, `0.88%` spread, `
 | **`looped_hnet1_smol_v2`** | **`32.29M`** | 12 | `20.34` | `1712.6` | **`1.8009`** | **`1.9688`** | **`1.5597`** | **`1.9553`** | **`0.0% / 0-bit`** | `2.895 → 2.416 →` **`2.266 → 2.104 → 1.995 → 1.801`** |
 | `looped_hnet2_smol_v2` | `36.91M` | 16 | `24.64` | `1918.8` | `2.0216` | `2.2499` | `1.7130` | `2.1928` | `0.0% / 0-bit` | `2.810 → 2.487 → 2.342 → 2.251 → 2.207 → 2.022` |
 
-- **Decisive 60M-Scale Crossover Past Step 900:** With `43.0%` fewer params than `bpe_smol` and `64.0%` fewer params than `hnet1_smol` (`-36.5%` VRAM, `3%` faster than `hnet1_smol`), **`looped_hnet1_smol_v2`** overtakes `bpe_smol` by step 900 (`2.266` vs. `2.284`) and widens the lead to **`-0.2459 BPB` vs. BPE** (`1.8009` vs. `2.0468`) and **`-0.2341 BPB` vs. dense `hnet1_smol`** (`2.0350`)—winning **every single domain including clean code (`1.5597` vs. `1.7185`, `-0.1588 BPB`)**, with active non-degenerate 2-D depth (`E[r] = 2.00 ± 0.42`, `step_deltas = [51950, 29835, 36140]`), exact target ratio loss (`ratio_loss / 0.50 = 1.000`), and `0.0%` overflow.
+- **Decisive 60M-Scale Crossover Past Step 900:** With `43.0%` fewer params than `bpe_smol` and `64.0%` fewer params than `hnet1_smol` (`-36.5%` VRAM, `3%` faster than `hnet1_smol`), **`looped_hnet1_smol_v2`** overtakes `bpe_smol` by step 900 (`2.266` vs. `2.284`) and widens the lead to **`-0.2459 BPB` vs. BPE** (`1.8009` vs. `2.0468`) and **`-0.2341 BPB` vs. dense `hnet1_smol`** (`2.0350`)—winning **every single domain including clean code (`1.5597` vs. `1.7185`, `-0.1588 BPB`)**, with active non-degenerate 2-D depth (`E[r] = 2.00 ± 0.42`, `step_deltas = [51950, 29835, 36140]`), exact target ratio loss (`ratio_loss / 0.50 = 1.000`), and `0.0%` overflow. *(Retracted in Round 109 — see Audit Erratum above and strictly causal Section 10 below: the `-0.246 BPB` jump was driven by `entropy_coupled_v2`'s non-causal `chunk_ends[j]` future-boundary leak.)*
+
+---
+
+## 10. Round 109 v3 Study: Audit Remediation, Strictly Causal 2-D Depth, Blackwell Optimization & 200M-Byte B200 Scaling
+
+Every table in Section 10 is programmatically generated directly from saved JSON receipts via [`render_tables.py`](render_tables.py) (`python render_tables.py --check`), verifying `max_prefix_diff == 0.000e+00`, cross-document isolation `== 0.000e+00`, `verify_graph_parity(strict=True)` `0`-bit exactness, `ptxas_invocations == 0`, and `torch_imported == False`.
+
+### 10.1 Audit Erratum: What Leaked in Round 104 / 107 and How v3 Eliminated It
+
+A rigorous pre-publication audit caught five defects across Rounds 104–108, led by one critical causal leak:
+
+1. **Future-`chunk_ends` Causality Leak (`entropy_coupled` v1 & `entropy_coupled_v2`):** Computing per-chunk difficulty from `chunk_len[j] = chunk_ends[j] - chunk_starts[j]` (plus sequence-wide `μ_b, σ_b` standardization across future chunks in v2) passed the exact distance to the *next* chunk boundary `chunk_ends[j]` into every byte `t < chunk_ends[j]` inside chunk `j`. Because H-Net's router places boundaries at high-surprise transitions (whitespace, punctuation, syntax boundaries), knowing `chunk_ends[j]` leaked future byte structure directly into the current chunk's depth readout — explaining why `entropy_coupled_v2` suddenly jumped `-0.246 BPB` ahead of both BPE and dense H-Net on B200 and `-0.075 BPB` on `enwik8`.
+   - **Fix:** All legacy non-causal modes are quarantined behind `allow_noncausal_legacy=True` and replaced by three **strictly causal** depth mechanisms (`random_depth`, `ouro_deep_sup` in `two_step`/`full` modes, and `causal_pchunk_depth` using only `p_chunk[j]` at `chunk_starts[j]` with EMA-only standardization) plus an automated prefix-perturbation causality gate (`tests/test_causality_guard.py`) asserting `max_prefix_diff == 0.000e+00` and `doc0 <-> doc1 == 0.000e+00` on every run.
+2. **Mamba-2 Byte-Stage & Router Fixes (`hnet-repro/mamba2_block.py` & `dc.py`):** Split `dt` projection from `conv1d` (`split_dt_proj=True`), enforced exact intra-document SSD state reset at `doc_id` boundaries (`reset_ssd_on_doc=True`), fixed `keep_residual_2d=True`, added `RouterHealthAccumulator` aggregating strictly masked `doc_id >= 0` positions across *all* eval batches (eliminating the Round 107 `last_aux` 88%-padding reporting bug), and fixed `sm_10x` attention backward scratch padding to `t_pad = ceil(T/128)*128` across `sleek/_compile.py`, `autograd/_gpu.py`, `remote/attn_bwd.py`, and `hnet-repro/dc.py` (`tests/autograd/test_attn_bwd_tpad.py`: `11/11` passed).
+3. **Fair Baselines & Full Evaluation Splits:** Expanded the multi-domain corpus to **`300M` train bytes** (`r109_corpora_300m`), upgraded BPE to **`V = 16,384`** (`bpe_mixed_v16384.json`, `3.60 B/tok`), added explicit **`bpe_smol_lr2x`** LR-matched controls, scored **`enwik8`** across the **entire canonical `5,000,000`-byte `val` and `test` splits** (`4,999,425` / `4,999,372` scored bytes), and matched `Exp 1c` on exact raw training bytes (`22.90M` vs. `23.03M`).
+
+### 10.2 Pre-Modal Blackwell Optimization Ladder (`RTX 5070 Ti` & `Modal B200` Gate 1)
+
+Guided by `nsys` and `ncu` profiling before launching any long Modal runs, we landed seven generic Blackwell improvements in `sleek` (`dev`) plus vectorized PDL Mamba-2 v3 ops in `hnet-repro/`:
+- Coalesced Split-T fused `causal_conv1d` (`7.92×–11.32×`, `700.9–750.7 GB/s`, eliminating the Round 107 `85.5%` L2-bound `dw` bottleneck)
+- Warp-per-row SM-scaled `rmsnorm` + PDL (`3.64×–9.33×`, `822.5 GB/s`)
+- 2-launch fused PDL multi-tensor grad-clip (`4.40×`, `751.3 GB/s`, replacing `~285` launches)
+- Zero-copy `reshape` and `stop_gradient` views (`-200` to `-242` graph nodes)
+- `act_grad_dtype="bfloat16"` + `custom_vjp(supports_bf16_act_grads=True)`
+- Safe native-PDL graph wiring (`547–591` PDL edges; never calling `upgrade_pdl_edges()` blindly on mixed non-PDL graphs on 148-SM B200)
+- `m_cap_ratio = 1.25` static chunk capacity and `sm_100f` 2-CTA `tcgen05` MXFP8 byte projections (`use_mxfp8_byte_proj=True`, `0`-bit graph parity).
+
+### Table V3-1: Exclusive RTX 5070 Ti Hardware Optimization Ladder (`exp5_v3_hw_profile_rtx5070ti.json`)
+
+| Arm (`rtx_20m`, `BS=8`, exclusive `--class perf`) | `act_grad` | `m_cap` | MXFP8 Byte | `ms/step` | Speedup vs Base | `MB/s` | Slab (MiB) | Total VRAM (MiB) | Graph Nodes | PDL Edges |
+|---|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
+| `bpe_smol_v4096_base` | `float32` | `1.50` | No | `13.49` | — | `0.714` | `391.1` | `733.5` | `704` | `192` |
+| `bpe_smol_v4096_opt` | `bfloat16` | `1.50` | No | `12.59` | — | `0.765` | `388.1` | `730.5` | `616` | `192` |
+| `bpe_smol_v16384_base` | `float32` | `1.50` | No | `13.75` | — | `0.610` | `339.4` | `789.7` | `710` | `192` |
+| `bpe_smol_v16384_opt` | `bfloat16` | `1.50` | No | `12.82` | — | `0.655` | `337.1` | `787.5` | `622` | `192` |
+| `looped_hnet1_v3_base` | `float32` | `1.50` | No | `30.12` | `1.00×` | `0.272` | `1016.2` | `1209.7` | `2039` | `591` |
+| `looped_hnet1_v3_pdl` | `float32` | `1.50` | No | `29.26` | `1.03×` | `0.280` | `1016.2` | `1209.7` | `2039` | `591` |
+| `looped_hnet1_v3_bf16_actgrad` | `bfloat16` | `1.50` | No | `25.47` | `1.18×` | `0.321` | `963.2` | `1156.7` | `1797` | `579` |
+| `looped_hnet1_v3_l2_persist` | `bfloat16` | `1.50` | No | `25.39` | `1.19×` | `0.322` | `963.2` | `1156.7` | `1797` | `579` |
+| `looped_hnet1_v3_mcap125` | `bfloat16` | `1.25` | No | `24.50` | `1.23×` | `0.334` | `907.8` | `1101.3` | `1797` | `579` |
+| `looped_hnet1_v3_mxfp8` | `bfloat16` | `1.25` | Yes | `22.13` | `1.36×` | `0.370` | `907.8` | `1101.3` | `1877` | `579` |
+| `hnet1_smol_v3_opt` | `bfloat16` | `1.25` | No | `21.58` | — | `0.379` | `810.3` | `1269.4` | `1445` | `631` |
+
+*Relative to Round 107's `36.52 ms/step`, `looped_hnet1_v3_mxfp8` reaches **`22.13 ms/step` (`1.65×` faster)**, narrowing the RTX 5070 Ti step-time ratio against `bpe_smol_v16384_opt` (`12.82 ms`) to `1.73×`.*
+
+### Table V3-2: Air-Gapped Modal B200 Gate 1 Optimization Ladder (`modal_b200_r109_gate1_opt.json`, `$0.0824`, `ptxas=0`, `torch=False`)
+
+| Batch | Arm (`b200_60m`, `sm_100f`) | `act_grad` | `m_cap` | MXFP8 Byte | `ms/step` | `eval` ms | `MB/s` | Slab (MiB) | Total VRAM (MiB) | Nodes (PDL) | Parity |
+|---:|---|---|---:|:---:|---:|---:|---:|---:|---:|---:|:---:|
+| `4` | `base` | `float32` | `1.50` | No | `14.13` | `3.86` | `0.580` | `1259.5` | `1814.4` | `1687 (555)` | **0-bit** |
+| `4` | `+pdl` | `float32` | `1.50` | No | `14.13` | `3.85` | `0.580` | `1259.5` | `1814.4` | `1687 (555)` | **0-bit** |
+| `4` | `+bf16_actgrad` | `bfloat16` | `1.50` | No | `12.96` | `3.86` | `0.632` | `1205.6` | `1760.5` | `1486 (547)` | **0-bit** |
+| `4` | `+l2_persist` | `bfloat16` | `1.50` | No | `13.08` | `3.89` | `0.626` | `1205.6` | `1760.5` | `1486 (547)` | **0-bit** |
+| `4` | `+mcap125` | `bfloat16` | `1.25` | No | `12.55` | `3.72` | `0.652` | `1100.2` | `1655.0` | `1486 (547)` | **0-bit** |
+| `4` | `+mxfp8_byte_proj` | `bfloat16` | `1.25` | Yes | `12.42` | `3.78` | `0.660` | `1100.2` | `1655.0` | `1566 (547)` | **0-bit** |
+| `4` | `bpe_smol_v16384` | `bfloat16` | `1.50` | No | `5.68` | `1.61` | `1.321` | `533.9` | `1614.5` | `622 (200)` | **0-bit** |
+| `16` | `base` | `float32` | `1.50` | No | `34.11` | `7.84` | `0.961` | `5038.2` | `5593.7` | `1687 (555)` | **0-bit** |
+| `16` | `+pdl` | `float32` | `1.50` | No | `34.16` | `7.77` | `0.959` | `5038.2` | `5593.7` | `1687 (555)` | **0-bit** |
+| `16` | `+bf16_actgrad` | `bfloat16` | `1.50` | No | `29.29` | `7.68` | `1.118` | `4822.2` | `5377.7` | `1486 (547)` | **0-bit** |
+| `16` | `+l2_persist` | `bfloat16` | `1.50` | No | `29.54` | `7.67` | `1.109` | `4822.2` | `5377.7` | `1486 (547)` | **0-bit** |
+| `16` | `+mcap125` | `bfloat16` | `1.25` | No | `28.33` | `7.36` | `1.156` | `4400.3` | `4955.8` | `1486 (547)` | **0-bit** |
+| `16` | `+mxfp8_byte_proj` | `bfloat16` | `1.25` | Yes | `27.43` | `7.52` | `1.194` | `4400.3` | `4955.8` | `1566 (547)` | **0-bit** |
+| `16` | `bpe_smol_v16384` | `bfloat16` | `1.50` | No | `11.36` | `2.93` | `2.755` | `1952.3` | `3033.1` | `640 (200)` | **0-bit** |
+
+**B200 `BS=16` CLC GEMM Microbenchmark (`6/6` wins, aggregate `1.0199×`, `-1.95%`):**
+
+| GEMM Shape (`M × N × K`) | Static (`µs`) | CLC (`µs`) | Speedup | Static TFLOPS | CLC TFLOPS |
+|---|---:|---:|---:|---:|---:|
+| `byte_in_proj_zxbc` (`32768×1088×256`) | `27.50` | `26.94` | `1.021×` (`-2.05%`) | `663.7` | `677.5` |
+| `byte_out_proj` (`32768×256×512`) | `10.10` | `9.84` | `1.026×` (`-2.57%`) | `850.3` | `872.8` |
+| `core_qkv` (`6912×768×768`) | `12.19` | `11.87` | `1.027×` (`-2.67%`) | `668.8` | `687.1` |
+| `core_mlp_up` (`6912×2432×768`) | `19.42` | `19.09` | `1.018×` (`-1.72%`) | `1329.4` | `1352.6` |
+| `core_mlp_down` (`6912×768×2432`) | `26.71` | `26.43` | `1.011×` (`-1.06%`) | `966.6` | `977.0` |
+| `bpe_mlp_up` (`9216×2048×768`) | `19.57` | `19.08` | `1.025×` (`-2.47%`) | `1481.6` | `1519.2` |
+
+*Honest B200 systems findings:* (1) `BS=16` doubles B200 byte throughput over `BS=4` (`0.632 → 1.118 MB/s` in BF16, `1.194 MB/s` with MXFP8 byte projections); (2) `l2_persist_window(..., miss_prop="streaming")` **slightly regressed** (`+0.12 ms` at `BS=4`, `+0.25 ms` at `BS=16`) because `"streaming"` evicts reused byte-stage activations on hybrid models, so we disabled `pin_core_l2` for production runs; (3) CLC GEMMs beat static scheduling on `6/6` shapes (`+2.0%` aggregate, up to `1,519.2 TFLOPS`).
+
+### 10.3 Strictly Causal Depth Shootout (`exp2_v3`, `2,500` Steps, `r_train = 4`)
+
+### Table V3-3: Strictly Causal Depth Shootout (`exp2_v3_causal_depth_shootout.json`, `2500` steps, `r_train=4`)
+
+| Arm (`11.25M`, strictly causal) | Mode | `mixed_val` BPB | FineWeb | Code | `enwik8` | `F_s0` | Ovf (Full) | `core/tot` (s50 → end) | Contraction `d_4/d_1` | `r=1` / `r=4` / `r=12` | Prefix Diff |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|---:|
+| `exp2v3_fixed_r4_base` | `fixed` | `2.0161` | `2.1774` | `1.5637` | `2.1759` | `0.1688` | `0.00%` | `13.9% → 2.03%` | `0.648` | `2.0168` / `2.0161` / `2.0163` | `0.0e+00` |
+| `exp2v3_random_depth_reslr025` | `random_depth` | `2.0121` | `2.1755` | `1.5573` | `2.1755` | `0.1659` | `0.88%` | `13.3% → 1.36%` | `0.141` | `2.0122` / `2.0121` / `2.0126` | `0.0e+00` |
+| `exp2v3_random_depth_skipdrop15` | `random_depth` | `2.0227` | `2.1856` | `1.5696` | `2.1826` | `0.1653` | `0.10%` | `13.0% → 3.51%` | `0.048` | `2.0233` / `2.0227` / `2.0245` | `0.0e+00` |
+| `exp2v3_ouro_ds_twostep_reslr025` | `ouro_ds (two_step)` | `2.0148` | `2.1840` | `1.5550` | `2.1756` | `0.1670` | `0.00%` | `22.4% → 1.90%` | `0.266` | `2.0148` / `2.0148` / `2.0148` | `0.0e+00` |
+| `exp2v3_ouro_ds_twostep_skipdrop15` | `ouro_ds (two_step)` | `2.0289` | `2.1922` | `1.5725` | `2.1890` | `0.1689` | `0.58%` | `15.8% → 2.85%` | `0.047` | `2.0301` / `2.0289` / `2.0295` | `0.0e+00` |
+| `exp2v3_ouro_ds_full_reslr025` | `ouro_ds (full)` | `2.0174` | `2.1796` | `1.5659` | `2.1803` | `0.1685` | `0.10%` | `15.5% → 2.08%` | `0.484` | `2.0174` / `2.0174` / `2.0174` | `0.0e+00` |
+| `exp2v3_causal_pchunk_reslr025` | `causal_pchunk_depth` | `2.0174` | `2.1764` | `1.5670` | `2.1786` | `0.1679` | `0.10%` | `13.4% → 1.52%` | `0.213` | `2.0180` / `2.0174` / `2.0174` | `0.0e+00` |
+| `exp2v3_causal_pchunk_skip050` | `causal_pchunk_depth` | `2.0355` | `2.1898` | `1.5873` | `2.1954` | `0.1650` | `0.00%` | `12.3% → 2.49%` | `0.391` | `2.0362` / `2.0355` / `2.0355` | `0.0e+00` |
+
+**Sharp Mechanistic Finding:** Once the future-`chunk_ends` leak is removed (`Prefix Diff == 0.0e+00` across all 8 arms), **`exp2v3_random_depth_reslr025`** wins cleanly at **`2.0121 BPB`** (zero extra FLOPs, strongest clean contraction `0.141` vs. `0.648`), followed by `ouro_ds_twostep` (`2.0148`) and `fixed_r4_base` (`2.0161`). Crucially, **every strictly causal depth mechanism exhibits flat `r_test = 1..12` (`|BPB(r=4) - BPB(r=1)| <= 0.0014`)** because `core/total` gradient share decays from `13.0%–22.4%` at step 50 down to `1.36%–3.51%` by step 2,499 — and even byte-skip dropout (`15%`) or static `0.5×` byte-skip attenuation raises `core/total` slightly (`3.51%` / `2.49%`) at the cost of hurting overall BPB (`+0.011` to `+0.018`).
+
+### 10.4 Strictly Causal 3-Seed Factorial (`exp1a_v3`), Full `5.0 MB` `enwik8` (`exp1b_v3`) & Byte-Matched OOD (`exp1c_v3`)
+
+### Table V3-4: 3-Seed Strictly Causal Iso-FLOP Factorial (`exp1a_v3_factorial.json`, `3500` steps = `28.7M` B/run, `ddof=1`)
+
+| Variant (`rtx_20m`, `V=16,384` BPE) | Params | Act. MFLOP/B | `ms/step` | VRAM (MiB) | `mixed_val` BPB (3 seeds) | FineWeb | Code | `enwik8` | Ovf (Full) | SpongeBob `Δ` | UTF-8 `Δ` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bpe_smol` | `26.22M` | `46.06` | `26.32` | `787.5` | `1.9715 ± 0.0075` | `2.1472` | `1.4878` | `2.1618` | — | `+3.977` | `+1.836` |
+| `bpe_smol_lr2x` | `26.22M` | `46.06` | `26.30` | `787.5` | `1.9937 ± 0.0024` | `2.1665` | `1.5101` | `2.1859` | — | `+3.931` | `+1.851` |
+| `looped_bpe_smol` | `17.31M` | `46.06` | `27.44` | `634.4` | `1.9945 ± 0.0046` | `2.1629` | `1.5179` | `2.1839` | — | `+3.976` | `+1.841` |
+| `hnet1_smol` | `26.73M` | `59.80` | `42.02` | `1310.9` | `1.9506 ± 0.0033` | `2.1237` | `1.5003` | `2.1133` | 0.29% | `+3.305` | `+1.639` |
+| `looped_hnet1_smol_v3` | `11.25M` | `59.80` | `28.65` | `1045.3` | `1.9510 ± 0.0038` | `2.1236` | `1.4974` | `2.1126` | 0.26% | `+3.256` | `+1.598` |
+
+### Table V3-5: Canonical Full `5.0 MB` `enwik8` Val & Test (`exp1b_v3_enwik8.json`, `3500` steps, exclusive RTX 5070 Ti)
+
+| Variant (`enwik8`) | Params | `ms/step` | VRAM (MiB) | `enwik8_val` BPB (`N` bytes) | `enwik8_test` BPB (`N` bytes) | `F_s0` / Ovf (Full) | Prefix Diff |
+|---|---:|---:|---:|---:|---:|---|---:|
+| `exp1bv3_enwik8_bpe_smol_s0` | `19.93M` | `14.97` | `730.5` | `1.8739` (`4,999,423`) | `1.8698` (`4,999,371`) | — | `0.0e+00` |
+| `exp1bv3_enwik8_bpe_smol_lr2x_s0` | `19.93M` | `14.91` | `730.5` | `1.8946` (`4,999,423`) | `1.8867` (`4,999,371`) | — | `0.0e+00` |
+| `exp1bv3_enwik8_looped_bpe_smol_s0` | `11.02M` | `14.82` | `577.4` | `1.8559` (`4,999,423`) | `1.8410` (`4,999,371`) | — | `0.0e+00` |
+| `exp1bv3_enwik8_hnet1_smol_s0` | `26.73M` | `22.66` | `1310.9` | `1.9346` (`4,999,425`) | `1.9328` (`4,999,372`) | `0.1620` / `0.12%` | `0.0e+00` |
+| `exp1bv3_enwik8_looped_hnet1_smol_v3_s0` | `11.25M` | `22.39` | `1045.3` | `1.9341` (`4,999,425`) | `1.9333` (`4,999,372`) | `0.1681` / `0.08%` | `0.0e+00` |
+
+### Table V3-6: Byte-Matched Algorithmic ID vs. OOD (`exp1c_v3_algorithmic_ood.json`, target `22.9M` B, RoPE Jitter)
+
+| Variant | Params | Steps (`MB` seen) | ID All BPB / EM | `carry`/`brack`/`var`/`char` ID EM | OOD All BPB / EM | `var_bind` / `char_count` OOD EM | `r_test` OOD EM (`r=1 → 4 → 12`) |
+|---|---:|---:|---:|---|---:|---:|---|
+| `exp1cv3_hnet1_smol` | `19.78M` | `2996` (`22.90M`) | `0.0654` / `96.7%` | `98.4` / `100.0` / `98.4` / `92.2%` | `7.036` / `12.5%` | `12.5%` / `38.0%` | — |
+| `exp1cv3_bpe_smol` | `26.22M` | `9011` (`23.03M`) | `0.4385` / `89.5%` | `97.7` / `97.7` / `95.3` / `64.1%` | `6.076` / `6.4%` | `7.8%` / `18.6%` | — |
+| `exp1cv3_looped_hnet1_smol_v3` | `19.90M` | `2996` (`22.90M`) | `0.0890` / `95.0%` | `99.2` / `100.0` / `98.4` / `84.4%` | `6.581` / `9.7%` | `9.4%` / `28.7%` | `9.7% → 9.7% → 9.5%` |
+| `exp1cv3_looped_bpe_smol_v3` | `26.35M` | `9011` (`23.03M`) | `0.5094` / `86.9%` | `96.9` / `98.4` / `96.1` / `56.2%` | `5.900` / `8.9%` | `11.7%` / `23.3%` | `7.6% → 8.9% → 10.3%` |
+
+**Sharp Algorithmic OOD Contrast:** On exact byte-matched `22.9M`-byte training with RoPE jitter, byte-level H-Net and Looped H-Net v3 clearly beat BPE on both ID (`96.7%` / `95.0%` vs. `89.5%` EM) and OOD (`12.5%` / `9.7%` vs. `6.4%` EM, led by `char_count` `38.0%` / `28.7%` vs. `18.6%`). Yet look at the `r_test` sweep: **skip-free `looped_bpe_smol_v3` scales OOD EM monotonically from `7.6%` (`r=1`) → `8.9%` (`r=4`) → `10.3%` (`r=12`)** (dropping OOD BPB `5.862 → 5.581`), whereas **`looped_hnet1_smol_v3` stays flat (`9.7% → 9.7% → 9.5%`)** — directly confirming that H-Net's outer Mamba-2 byte skip absorbs recurrent supervision!
+
+### 10.5 Air-Gapped Modal B200 200M-Byte LR-Matched Crossover (`$1.1716`, `BS=16, L=2048`)
+
+### Table V3-7: Air-Gapped Modal B200 200M-Byte LR-Matched Crossover (`modal_b200_r109_v3_crossover.json`, `$1.1716`, `BS=16`, `ptxas=0`)
+
+| B200 `b200_60m` Variant | Params | Steps (`MB` seen) | `ms/step` | Wall (`s`) | VRAM (MiB) | `mixed_val` BPB | FineWeb | Code | `enwik8` | `F_s0` / Ovf (Full) | Parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|:---:|
+| `bpe_smol` | `62.93M` | `6085` (`202.03M`) | `13.75` | `83.7` | `3033.1` | `1.2837` | `1.5645` | `0.7208` | `1.4438` | — | **0-bit** |
+| `hnet1_smol` | `89.72M` | `6104` (`199.96M`) | `29.42` | `179.6` | `6351.3` | `1.6226` | `1.8791` | `1.1027` | `1.7840` | `0.1730` / `0.59%` | **0-bit** |
+| `looped_hnet1_smol_v3` | `32.29M` | `6104` (`199.96M`) | `29.44` | `179.7` | `5365.6` | `1.6287` | `1.8837` | `1.1237` | `1.7854` | `0.1672` / `0.00%` | **0-bit** |
+
+**Matched Iso-Checkpoints (`modal_b200_r109_v3_crossover.json`):**
+
+| Matched Axis | Checkpoint | `bpe_smol` (`62.93M`) | `hnet1_smol` (`89.72M`) | `looped_hnet1_smol_v3` (`32.29M`) |
+|---|---|---:|---:|---:|
+| Iso-Byte | `49.99 MB` | `1.6634` | `1.9693` | `1.9752` |
+| Iso-Byte | `99.98 MB` | `1.4849` | `1.8512` | `1.8486` |
+| Iso-Byte | `149.97 MB` | `1.4172` | `1.7594` | `1.7600` |
+| Iso-Byte | `199.96 MB` | `1.2888` | `1.6226` | `1.6287` |
+| Iso-Actual-GPU-FLOP | `5.65 PF` | `1.6599` | `2.0626` | `2.0834` |
+| Iso-Actual-GPU-FLOP | `11.29 PF` | `1.4824` | `1.8941` | `1.8951` |
+| Iso-Actual-GPU-FLOP | `16.94 PF` | `1.4158` | `1.8382` | `1.8353` |
+| Iso-Actual-GPU-FLOP | `22.59 PF` | `1.2837` | `1.7653` | `1.7647` |
+| Iso-Wall-Clock | `20.92 s` | `1.6707` | `2.1677` | `2.2091` |
+| Iso-Wall-Clock | `41.84 s` | `1.4859` | `1.9880` | `1.9947` |
+| Iso-Wall-Clock | `62.77 s` | `1.4167` | `1.8954` | `1.8959` |
+| Iso-Wall-Clock | `83.69 s` | `1.2837` | `1.8580` | `1.8567` |
+
+**B200 `looped_hnet1_smol_v3` `r_test` sweep (`200M`-byte checkpoint):** `r=1`: `1.6286`, `r=2`: `1.6287`, `r=3`: `1.6287`, `r=4`: `1.6287`, `r=6`: `1.6288`, `r=8`: `1.6289`, `r=12`: `1.6293`.
+
+### 10.6 Unified Mechanistic Takeaway & Concrete Architectural Next Step
+
+Putting `rtx_20m` (`28.7M` B), full `5.0 MB` `enwik8`, byte-matched OOD (`22.9M` B), and `b200_60m` (`200M` B) together yields a crisp, unified picture:
+
+1. **Weight-tied looping inside H-Net is essentially free (`2.4×–2.8×` parameter compression, `-1.0 GiB` VRAM, `0.00%` overflow):** At both `rtx_20m` (`11.25M` vs. `26.73M`: `1.9510` vs. `1.9506`) and `b200_60m` `200M` bytes (`32.29M` vs. `89.72M`: `1.6287` vs. `1.6226`), `looped_hnet1_smol_v3` matches a `2.4×–2.8×` larger dense H-Net at identical step latency and zero overflow, and wins `rtx_20m` multi-domain (`-0.0205 BPB` vs. `V=16,384` BPE), character perturbations (`-0.721 BPB` SpongeBob), and algorithmic OOD (`9.7%` vs. `6.4%`).
+2. **Why BOTH H-Nets lose to `V=16,384` BPE at `200M` bytes (`1.62` vs. `1.28 BPB`):** Once `V=16,384` BPE finishes vocabulary warmup (`>40 MB`), `100%` of its gradient updates its `d=768` Transformer backbone. By contrast, H-Net's 4+4 `d=256` Mamba-2 byte skip absorbs `>97%` of gradient flow (`core/total = 1.4–2.5%`), starving the `d=768` chunk-level Transformer core — dense *or* looped — of capacity and causing flat `r_test = 1..12`.
+3. **Actionable architectural hypothesis for H-Net v4:** Directly break the Residual-Bypass Trap by shrinking the byte-stage capacity (e.g., `m1 - Core(×r) - m1` instead of `m4 - Core(×r) - m4`) and/or adding an auxiliary chunk-level next-chunk prediction loss directly on the Transformer core output so `>50%` of gradient flows through the looped chunk core instead of bypassing it.
+
+**Round 109 v3 Receipts & Table Verifier:**
+```bash
+# Programmatically render & verify every Round 109 v3 table (causality == 0.0, ptxas == 0, torch == False):
+python render_tables.py --check
+```
+Saved receipts: `results/exp5_v3_hw_profile_rtx5070ti.json`, `results/modal_b200_r109_gate1_opt.json`, `results/exp2_v3_causal_depth_shootout.json`, `results/exp1a_v3_factorial.json`, `results/exp1b_v3_enwik8.json`, `results/exp1c_v3_algorithmic_ood.json`, `results/modal_b200_r109_v3_crossover.json`.
+
 

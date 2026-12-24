@@ -73,6 +73,7 @@ from sleek.ssm import (
 
 __all__ = [
     "BLACKWELL_L2_CAPACITY_MIB",
+    "DEPTH_MODE_TO_HALT_MODE",
     "HALT_MODES",
     "KV_MODES",
     "PTX_TARGETS",
@@ -85,7 +86,9 @@ __all__ = [
     "StageDecodeState",
     "build_decode2d_core_arena_layout",
     "build_rope_cos_sin_f32",
+    "build_training_core_arena_layout",
     "compile_all_decode_2d_ptx",
+    "compile_all_decode_2d_v3_ptx",
     "decode2d_1stage_gpu",
     "decode2d_2stage_gpu",
     "decode2d_proxy_135m",
@@ -94,10 +97,13 @@ __all__ = [
     "decode_2d_step_ref_f64",
     "init_decode_2d_params_np",
     "kv_collapse_table_2d",
+    "pack_training_core_weights_arena",
     "pin_core_arena_l2",
+    "pin_training_core_l2",
     "plan_decode2d_l2_residency",
     "plan_decode2d_l2_residency_table",
     "plan_decode_2d_graph",
+    "plan_training_core_l2_residency",
     "run_decode_2d_benchmark",
     "verify_decode_2d_causality_f64",
     "verify_r1_matches_nonlooped_hnet_f64",
@@ -110,8 +116,31 @@ BLACKWELL_L2_CAPACITY_MIB: dict[str, int] = {
     "b300": 192,
 }
 KV_MODES: tuple[str, ...] = ("shared_terminal", "looped_mla")
-HALT_MODES: tuple[str, ...] = ("none", "convergence", "ouro")
-_HALT_MODE_TO_ID: dict[str, int] = {"none": 0, "convergence": 1, "ouro": 2}
+HALT_MODES: tuple[str, ...] = (
+    "none",
+    "convergence",
+    "ouro",
+    "ouro_deep_sup",
+    "causal_pchunk_depth",
+    "random_depth",
+)
+DEPTH_MODE_TO_HALT_MODE: dict[str, str] = {
+    "fixed": "none",
+    "fixed_prior": "none",
+    "ouro": "ouro",
+    "ouro_deep_sup": "ouro_deep_sup",
+    "causal_pchunk_depth": "causal_pchunk_depth",
+    "random_depth": "random_depth",
+}
+_HALT_MODE_TO_ID: dict[str, int] = {
+    "none": 0,
+    "convergence": 1,
+    "ouro": 2,
+    "ouro_deep_sup": 3,
+    "causal_pchunk_depth": 4,
+    "random_depth": 5,
+}
+_LN2_HEX = f32_hex(math.log(2.0))
 
 _LOG2E_HEX = f32_hex(1.0 / math.log(2.0))
 _CLAMP_EXP_LO_HEX = f32_hex(-88.0)
@@ -183,6 +212,8 @@ class Mamba2StageConfig:
     a_init_range: tuple[float, float] = (1.0, 16.0)
     init_std: float = 0.02
     max_chunks: int = 256
+    target_ratio: float = 6.0
+    split_dt_proj: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model <= 0 or self.d_next <= 0:
@@ -197,6 +228,8 @@ class Mamba2StageConfig:
             raise ValueError(f"d_conv must be in (2, 3, 4), got {self.d_conv}")
         if self.max_chunks <= 0:
             raise ValueError(f"max_chunks must be > 0, got {self.max_chunks}")
+        if self.target_ratio <= 1.0:
+            raise ValueError(f"target_ratio must be > 1.0, got {self.target_ratio}")
 
     @property
     def d_inner(self) -> int:
@@ -209,6 +242,10 @@ class Mamba2StageConfig:
     @property
     def d_conv_ch(self) -> int:
         return self.d_inner + 2 * int(self.ngroups) * int(self.d_state)
+
+    @property
+    def d_in_proj_zxbc(self) -> int:
+        return self.d_inner + self.d_conv_ch
 
     @property
     def d_in_proj(self) -> int:
@@ -241,6 +278,12 @@ class LoopedCoreConfig:
     convergence_eps: float = 1e-8
     ouro_threshold: float = 0.85
     ouro_gate_bias_init: float = -0.2
+    ouro_gate_use_causal_router_feats: bool = True
+    ouro_gate_wp_init: float = 0.0
+    ouro_gate_wl_init: float = 0.0
+    causal_depth_p_weight: float = 0.65
+    causal_depth_len_weight: float = 0.35
+    random_depth_active: int | None = None
     init_scale: float = 0.25
 
     def __post_init__(self) -> None:
@@ -267,6 +310,14 @@ class LoopedCoreConfig:
         if self.qk_rope_head_dim <= 0 or (self.qk_rope_head_dim % 2) != 0 or self.qk_rope_head_dim > 128:
             raise ValueError(
                 f"LoopedCoreConfig: qk_rope_head_dim must be even in [2, 128], got {self.qk_rope_head_dim}"
+            )
+        if self.causal_depth_p_weight < 0.0 or self.causal_depth_len_weight < 0.0:
+            raise ValueError("LoopedCoreConfig: causal_depth weights must be >= 0")
+        if (self.causal_depth_p_weight + self.causal_depth_len_weight) <= 0.0:
+            raise ValueError("LoopedCoreConfig: causal_depth_p_weight + causal_depth_len_weight must be > 0")
+        if self.random_depth_active is not None and not (1 <= int(self.random_depth_active) <= int(self.r_max)):
+            raise ValueError(
+                f"LoopedCoreConfig: random_depth_active ({self.random_depth_active}) must be in [1, r_max={self.r_max}]"
             )
 
     @property
@@ -326,6 +377,8 @@ def decode2d_1stage_gpu(
     use_input_injection: bool = True,
     convergence_tol: float = 0.25,
     ouro_threshold: float = 0.85,
+    split_dt_proj: bool = False,
+    random_depth_active: int | None = None,
 ) -> Decode2DConfig:
     """1-Stage Blackwell GPU preset: ``m4 - [LoopedSmol 4L x r] - m4`` (``D=[128, 256]``, 4:1 GQA)."""
     st0 = Mamba2StageConfig(
@@ -340,6 +393,8 @@ def decode2d_1stage_gpu(
         ngroups=1,
         d_conv=4,
         max_chunks=max(64, int(max_seq_len)),
+        target_ratio=6.0,
+        split_dt_proj=bool(split_dt_proj),
     )
     core = LoopedCoreConfig(
         d_model=256,
@@ -357,6 +412,7 @@ def decode2d_1stage_gpu(
         halt_mode=halt_mode,
         convergence_tol=float(convergence_tol),
         ouro_threshold=float(ouro_threshold),
+        random_depth_active=random_depth_active,
     )
     return Decode2DConfig(
         name="decode2d_1stage_gpu",
@@ -376,6 +432,8 @@ def decode2d_2stage_gpu(
     use_input_injection: bool = True,
     convergence_tol: float = 0.25,
     ouro_threshold: float = 0.85,
+    split_dt_proj: bool = False,
+    random_depth_active: int | None = None,
 ) -> Decode2DConfig:
     """2-Stage Blackwell GPU preset: ``m4 - [m1 - LoopedSmol 4L x r - m1] - m4`` (``D=[128, 256, 384]``)."""
     cap = max(64, int(max_seq_len))
@@ -391,6 +449,8 @@ def decode2d_2stage_gpu(
         ngroups=1,
         d_conv=4,
         max_chunks=cap,
+        target_ratio=3.0,
+        split_dt_proj=bool(split_dt_proj),
     )
     st1 = Mamba2StageConfig(
         stage_idx=1,
@@ -404,6 +464,8 @@ def decode2d_2stage_gpu(
         ngroups=1,
         d_conv=4,
         max_chunks=cap,
+        target_ratio=3.0,
+        split_dt_proj=bool(split_dt_proj),
     )
     core = LoopedCoreConfig(
         d_model=384,
@@ -421,6 +483,7 @@ def decode2d_2stage_gpu(
         halt_mode=halt_mode,
         convergence_tol=float(convergence_tol),
         ouro_threshold=float(ouro_threshold),
+        random_depth_active=random_depth_active,
     )
     return Decode2DConfig(
         name="decode2d_2stage_gpu",
@@ -2215,10 +2278,327 @@ DONE:
     return kname, ptx
 
 
+def d2_split2_bf16_ptx(target: str) -> tuple[str, str]:
+    """Emit zero-spill BF16 2-way split ``[1, d0+d1] -> ([1, d0], [1, d1])`` for ``split_dt_proj``."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    kname = "d2_split2_bf16"
+    ptx = f"""
+.version {ver}
+.target {tgt}
+.address_size 64
+
+.visible .entry {kname}(
+    .param .u64 p_src,
+    .param .u64 p_o0,
+    .param .u64 p_o1,
+    .param .u32 p_d0,
+    .param .u32 p_d1
+)
+.maxntid 256, 1, 1
+{{
+    .reg .pred %p_oob, %p_s0;
+    .reg .b16 %h_v;
+    .reg .u32 %r_bx, %r_tid, %r_c, %r_d0, %r_d1, %r_tot, %r_loc;
+    .reg .u64 %rd_src, %rd_dst, %rd_off, %rd_ptr;
+
+    mov.u32 %r_bx, %ctaid.x;
+    mov.u32 %r_tid, %tid.x;
+    mad.lo.u32 %r_c, %r_bx, 256, %r_tid;
+    ld.param.u32 %r_d0, [p_d0];
+    ld.param.u32 %r_d1, [p_d1];
+    add.u32 %r_tot, %r_d0, %r_d1;
+    setp.ge.u32 %p_oob, %r_c, %r_tot;
+    @%p_oob bra DONE;
+
+    mul.wide.u32 %rd_off, %r_c, 2;
+    ld.param.u64 %rd_src, [p_src];
+    add.u64 %rd_ptr, %rd_src, %rd_off;
+    ld.global.u16 %h_v, [%rd_ptr];
+
+    setp.lt.u32 %p_s0, %r_c, %r_d0;
+    @%p_s0 bra WR0;
+    sub.u32 %r_loc, %r_c, %r_d0;
+    mul.wide.u32 %rd_off, %r_loc, 2;
+    ld.param.u64 %rd_dst, [p_o1];
+    add.u64 %rd_ptr, %rd_dst, %rd_off;
+    st.global.u16 [%rd_ptr], %h_v;
+    bra DONE;
+WR0:
+    mul.wide.u32 %rd_off, %r_c, 2;
+    ld.param.u64 %rd_dst, [p_o0];
+    add.u64 %rd_ptr, %rd_dst, %rd_off;
+    st.global.u16 [%rd_ptr], %h_v;
+DONE:
+    ret;
+}}
+"""
+    return kname, ptx
+
+
+def d2_update_prev_chunk_len_ptx(target: str) -> tuple[str, str]:
+    """Emit zero-spill 1-thread strictly causal ``prev_chunk_len`` tracker on chunk boundary."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    kname = "d2_update_prev_chunk_len"
+    ptx = f"""
+.version {ver}
+.target {tgt}
+.address_size 64
+
+.visible .entry {kname}(
+    .param .u64 p_bflag,
+    .param .u64 p_step_after,
+    .param .u64 p_last_start,
+    .param .u64 p_prev_len,
+    .param .f32 p_target_ratio
+)
+.maxntid 32, 1, 1
+{{
+    .reg .pred %p_t0, %p_emit, %p_has_prev;
+    .reg .u32 %r_tid;
+    .reg .s32 %s_b, %s_st, %s_cur, %s_last, %s_diff;
+    .reg .u64 %rd_p;
+    .reg .f32 %f_len, %f_nt;
+
+    mov.u32 %r_tid, %tid.x;
+    setp.eq.u32 %p_t0, %r_tid, 0;
+    @!%p_t0 bra DONE;
+
+    ld.param.u64 %rd_p, [p_bflag];
+    ld.global.s32 %s_b, [%rd_p];
+    setp.ne.s32 %p_emit, %s_b, 0;
+    @!%p_emit bra DONE;
+
+    ld.param.u64 %rd_p, [p_step_after];
+    ld.global.s32 %s_st, [%rd_p];
+    sub.s32 %s_cur, %s_st, 1;
+
+    ld.param.u64 %rd_p, [p_last_start];
+    ld.global.s32 %s_last, [%rd_p];
+    setp.ge.s32 %p_has_prev, %s_last, 0;
+    @%p_has_prev bra HAS_PREV;
+    ld.param.f32 %f_len, [p_target_ratio];
+    bra STORE_OUT;
+HAS_PREV:
+    sub.s32 %s_diff, %s_cur, %s_last;
+    max.s32 %s_diff, %s_diff, 1;
+    cvt.rn.f32.s32 %f_len, %s_diff;
+STORE_OUT:
+    st.global.s32 [%rd_p], %s_cur;
+    ld.param.u64 %rd_p, [p_prev_len];
+    st.global.f32 [%rd_p], %f_len;
+DONE:
+    ret;
+}}
+"""
+    return kname, ptx
+
+
+def d2_v3_halt_check_bf16_ptx(target: str) -> tuple[str, str]:
+    """Emit zero-spill 1-CTA strictly causal v3 halting kernel (``3=ouro_deep_sup, 4=causal_pchunk_depth, 5=random_depth``)."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    kname = "d2_v3_halt_check_bf16"
+    r_dot = "\n".join(emit_cta_reduce_sum_256("%f_acc", "sm_a", label="AFTER_D2V3_H"))
+    ptx = f"""
+.version {ver}
+.target {tgt}
+.address_size 64
+
+.visible .entry {kname}(
+    .param .u64 p_hcur,
+    .param .u64 p_wgate,
+    .param .u64 p_pchunk,
+    .param .u64 p_prevlen,
+    .param .u64 p_cum,
+    .param .u64 p_flag,
+    .param .u64 p_metric,
+    .param .u32 p_D,
+    .param .u32 p_mode,
+    .param .u32 p_rmax,
+    .param .u32 p_ractive,
+    .param .f32 p_b_gate,
+    .param .f32 p_w_p,
+    .param .f32 p_w_l,
+    .param .f32 p_thresh,
+    .param .f32 p_ntgt,
+    .param .f32 p_log1p_n,
+    .param .f32 p_inv_denom,
+    .param .f32 p_cp_w,
+    .param .f32 p_cl_w
+)
+.maxntid 256, 1, 1
+{{
+    .shared .align 4 .f32 sm_a[8];
+    .reg .pred %p_m3, %p_m4, %p_loop, %p_l0, %p_t0, %p_cont, %p_has_m, %p_has_rf;
+    .reg .b16 %h_c;
+    .reg .u32 %r_tid, %lane, %warp, %r_D, %r_mode, %r_i, %r_flag, %r_rmax, %r_ract;
+    .reg .s32 %s_it, %s_tgt;
+    .reg .u64 %rd_c, %rd_wg, %rd_pc, %rd_pl, %rd_cum, %rd_flag, %rd_m, %rd_off, %rd_ptr, %tmp_rd0, %p_off;
+    .reg .f32 %f_c, %f_w, %f_acc, %sh, %f_z, %f_e, %f_prob, %f_cdf, %f_rem;
+    .reg .f32 %f_bg, %f_wp, %f_wl, %f_thr, %f_nt, %f_logn, %f_invd, %f_cpw, %f_clw;
+    .reg .f32 %f_pc, %f_pl, %f_lp, %f_pf, %f_lf, %f_sprob, %f_slen, %f_s, %f_rtgt, %f_it;
+
+    mov.u32 %r_tid, %tid.x;
+    and.b32 %lane, %r_tid, 31;
+    shr.u32 %warp, %r_tid, 5;
+    ld.param.u32 %r_mode, [p_mode];
+    ld.param.u64 %rd_flag, [p_flag];
+    ld.param.u64 %rd_cum, [p_cum];
+    ld.param.u64 %rd_m, [p_metric];
+    setp.ne.u64 %p_has_m, %rd_m, 0;
+
+    setp.eq.u32 %p_m3, %r_mode, 3;
+    @%p_m3 bra MODE_OURO_DS;
+
+    // Modes 4 (causal_pchunk_depth) and 5 (random_depth): thread 0 evaluates iteration counter in p_cum
+    setp.eq.u32 %p_t0, %r_tid, 0;
+    @!%p_t0 bra DONE;
+    ld.global.f32 %f_it, [%rd_cum];
+    add.f32 %f_it, %f_it, 0f3F800000;
+    st.global.f32 [%rd_cum], %f_it;
+    cvt.rni.s32.f32 %s_it, %f_it;
+
+    setp.eq.u32 %p_m4, %r_mode, 4;
+    @!%p_m4 bra MODE_RAND;
+
+    // Mode 4: causal_pchunk_depth (strictly causal p_chunk + prev_chunk_len)
+    ld.param.u64 %rd_pc, [p_pchunk];
+    ld.global.f32 %f_pc, [%rd_pc];
+    sub.f32 %f_sprob, %f_pc, 0f3F000000;
+    mul.f32 %f_sprob, %f_sprob, 0f40000000;
+    max.f32 %f_sprob, %f_sprob, 0f00000000;
+    min.f32 %f_sprob, %f_sprob, 0f3F800000;
+
+    ld.param.u64 %rd_pl, [p_prevlen];
+    ld.global.f32 %f_pl, [%rd_pl];
+    max.f32 %f_pl, %f_pl, 0f3F800000;
+    add.f32 %f_lp, %f_pl, 0f3F800000;
+    lg2.approx.f32 %f_lp, %f_lp;
+    mul.f32 %f_lp, %f_lp, {_LN2_HEX};
+    ld.param.f32 %f_logn, [p_log1p_n];
+    ld.param.f32 %f_invd, [p_inv_denom];
+    sub.f32 %f_slen, %f_logn, %f_lp;
+    mul.f32 %f_slen, %f_slen, %f_invd;
+    fma.rn.f32 %f_slen, %f_slen, 0f3F000000, 0f3F000000;
+    max.f32 %f_slen, %f_slen, 0f00000000;
+    min.f32 %f_slen, %f_slen, 0f3F800000;
+
+    ld.param.f32 %f_cpw, [p_cp_w];
+    ld.param.f32 %f_clw, [p_cl_w];
+    mul.f32 %f_s, %f_cpw, %f_sprob;
+    fma.rn.f32 %f_s, %f_clw, %f_slen, %f_s;
+    max.f32 %f_s, %f_s, 0f00000000;
+    min.f32 %f_s, %f_s, 0f3F800000;
+
+    ld.param.u32 %r_rmax, [p_rmax];
+    sub.u32 %r_rmax, %r_rmax, 1;
+    cvt.rn.f32.u32 %f_rtgt, %r_rmax;
+    fma.rn.f32 %f_rtgt, %f_s, %f_rtgt, 0f3F800000;
+    cvt.rni.s32.f32 %s_tgt, %f_rtgt;
+    max.s32 %s_tgt, %s_tgt, 1;
+    @%p_has_m st.global.f32 [%rd_m], %f_s;
+    setp.lt.s32 %p_cont, %s_it, %s_tgt;
+    selp.u32 %r_flag, 1, 0, %p_cont;
+    st.global.s32 [%rd_flag], %r_flag;
+    bra DONE;
+
+MODE_RAND:
+    // Mode 5: random_depth (halt once cur_iter >= r_active)
+    ld.param.u32 %r_ract, [p_ractive];
+    mov.b32 %s_tgt, %r_ract;
+    max.s32 %s_tgt, %s_tgt, 1;
+    @%p_has_m st.global.f32 [%rd_m], %f_it;
+    setp.lt.s32 %p_cont, %s_it, %s_tgt;
+    selp.u32 %r_flag, 1, 0, %p_cont;
+    st.global.s32 [%rd_flag], %r_flag;
+    bra DONE;
+
+MODE_OURO_DS:
+    // Mode 3: ouro_deep_sup (dot(h_cur, w_gate) + b_gate + w_p * p_feat + w_l * len_feat)
+    ld.param.u64 %rd_c, [p_hcur];
+    ld.param.u64 %rd_wg, [p_wgate];
+    ld.param.u32 %r_D, [p_D];
+    mov.f32 %f_acc, 0f00000000;
+    mov.u32 %r_i, %r_tid;
+L_ODS:
+    setp.lt.u32 %p_loop, %r_i, %r_D;
+    @!%p_loop bra ODS_RED;
+    mul.wide.u32 %rd_off, %r_i, 2;
+    add.u64 %rd_ptr, %rd_c, %rd_off;
+    ld.global.u16 %h_c, [%rd_ptr];
+    cvt.f32.bf16 %f_c, %h_c;
+    mul.wide.u32 %rd_off, %r_i, 4;
+    add.u64 %rd_ptr, %rd_wg, %rd_off;
+    ld.global.f32 %f_w, [%rd_ptr];
+    fma.rn.f32 %f_acc, %f_c, %f_w, %f_acc;
+    add.u32 %r_i, %r_i, 256;
+    bra L_ODS;
+ODS_RED:
+{r_dot}
+    setp.eq.u32 %p_t0, %r_tid, 0;
+    @!%p_t0 bra DONE;
+    ld.param.f32 %f_bg, [p_b_gate];
+    add.f32 %f_z, %f_acc, %f_bg;
+
+    ld.param.u64 %rd_pc, [p_pchunk];
+    setp.ne.u64 %p_has_rf, %rd_pc, 0;
+    @!%p_has_rf bra ODS_SIG;
+    ld.global.f32 %f_pc, [%rd_pc];
+    ld.param.f32 %f_nt, [p_ntgt];
+    rcp.rn.f32 %f_pf, %f_nt;
+    sub.f32 %f_pf, %f_pc, %f_pf;
+    ld.param.u64 %rd_pl, [p_prevlen];
+    ld.global.f32 %f_pl, [%rd_pl];
+    max.f32 %f_pl, %f_pl, 0f3F800000;
+    add.f32 %f_lp, %f_pl, 0f3F800000;
+    lg2.approx.f32 %f_lp, %f_lp;
+    mul.f32 %f_lp, %f_lp, {_LN2_HEX};
+    ld.param.f32 %f_logn, [p_log1p_n];
+    div.rn.f32 %f_lf, %f_lp, %f_logn;
+    ld.param.f32 %f_wp, [p_w_p];
+    ld.param.f32 %f_wl, [p_w_l];
+    fma.rn.f32 %f_z, %f_wp, %f_pf, %f_z;
+    fma.rn.f32 %f_z, %f_wl, %f_lf, %f_z;
+
+ODS_SIG:
+    neg.f32 %f_z, %f_z;
+    max.f32 %f_z, %f_z, {_CLAMP_EXP_LO_HEX};
+    min.f32 %f_z, %f_z, {_CLAMP_EXP_HI_HEX};
+    mul.rn.f32 %f_z, %f_z, {_LOG2E_HEX};
+    ex2.approx.f32 %f_e, %f_z;
+    add.f32 %f_e, %f_e, 0f3F800000;
+    div.rn.f32 %f_prob, 0f3F800000, %f_e;
+
+    ld.global.f32 %f_cdf, [%rd_cum];
+    sub.f32 %f_rem, 0f3F800000, %f_cdf;
+    fma.rn.f32 %f_cdf, %f_rem, %f_prob, %f_cdf;
+    st.global.f32 [%rd_cum], %f_cdf;
+    @%p_has_m st.global.f32 [%rd_m], %f_cdf;
+    ld.param.f32 %f_thr, [p_thresh];
+    setp.lt.f32 %p_cont, %f_cdf, %f_thr;
+    selp.u32 %r_flag, 1, 0, %p_cont;
+    st.global.s32 [%rd_flag], %r_flag;
+DONE:
+    ret;
+}}
+"""
+    return kname, ptx
+
+
 def compile_all_decode_2d_ptx(
     targets: tuple[str, ...] = PTX_TARGETS,
+    *,
+    include_v3: bool = False,
 ) -> dict[str, dict[str, dict[str, int]]]:
-    """Offline ``$0.00`` CPU compile + strict ``allow_spill=False, lint=True`` audit across all targets."""
+    """Offline ``$0.00`` CPU compile + strict ``allow_spill=False, lint=True`` audit across all targets.
+
+    Defaults to ``include_v3=False`` (exact 15 Phase-2B kernels) for backward compatibility with
+    ``tests/test_decode_2d_cpu.py``; pass ``include_v3=True`` or call ``compile_all_decode_2d_v3_ptx``
+    to audit all 18 kernels including the R109-v3 ``split2``, ``update_prev_chunk_len``, and
+    ``v3_halt_check`` emitters.
+    """
     report: dict[str, dict[str, dict[str, int]]] = {}
     for tgt in targets:
         emitters: list[tuple[str, str]] = [
@@ -2238,6 +2618,14 @@ def compile_all_decode_2d_ptx(
             d2_halt_check_bf16_ptx(tgt),
             d2_record_step_out_ptx(tgt),
         ]
+        if include_v3:
+            emitters.extend(
+                [
+                    d2_split2_bf16_ptx(tgt),
+                    d2_update_prev_chunk_len_ptx(tgt),
+                    d2_v3_halt_check_bf16_ptx(tgt),
+                ]
+            )
         for kname, ptx_src in emitters:
             cubin, stats = compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=False, lint=True)
             entry = report.setdefault(kname, {})
@@ -2250,6 +2638,13 @@ def compile_all_decode_2d_ptx(
                 "smem_bytes": int(stats["smem_bytes"]),
             }
     return report
+
+
+def compile_all_decode_2d_v3_ptx(
+    targets: tuple[str, ...] = PTX_TARGETS,
+) -> dict[str, dict[str, dict[str, int]]]:
+    """Offline ``$0.00`` CPU compile audit for all 18 Phase-2B + R109-v3 decode_2d PTX kernels."""
+    return compile_all_decode_2d_ptx(targets, include_v3=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2337,6 +2732,110 @@ def _launch_linear(
         block=(256, 1, 1),
         args=[x, w, y, ("u32", k_dim), ("u32", n_dim)],
         stream=resolve_stream(ref=x, stream=stream),
+    )
+
+
+def _launch_split2(
+    src: Any,
+    o0: Any,
+    o1: Any,
+    d0: int,
+    d1: int,
+    *,
+    target: str | None = None,
+    stream: Any = None,
+) -> None:
+    tgt = str(resolve_target(target))
+    kname, _ = d2_split2_bf16_ptx(tgt)
+    nk = _cached_ptx(tgt, ("split2",), kname, lambda: d2_split2_bf16_ptx(tgt)[1])
+    tot = int(d0) + int(d1)
+    nk.launch(
+        grid=((tot + 255) // 256, 1, 1),
+        block=(256, 1, 1),
+        args=[src, o0, o1, ("u32", int(d0)), ("u32", int(d1))],
+        stream=resolve_stream(ref=src, stream=stream),
+    )
+
+
+def _launch_update_prev_chunk_len(
+    b_flag: Any,
+    step_after: Any,
+    last_start: Any,
+    prev_len: Any,
+    *,
+    target_ratio: float,
+    target: str | None = None,
+    stream: Any = None,
+) -> None:
+    tgt = str(resolve_target(target))
+    kname, _ = d2_update_prev_chunk_len_ptx(tgt)
+    nk = _cached_ptx(tgt, ("upd_prev_len",), kname, lambda: d2_update_prev_chunk_len_ptx(tgt)[1])
+    nk.launch(
+        grid=(1, 1, 1),
+        block=(32, 1, 1),
+        args=[b_flag, step_after, last_start, prev_len, ("f32", float(target_ratio))],
+        stream=resolve_stream(ref=b_flag, stream=stream),
+    )
+
+
+def _launch_v3_halt_check(
+    h_cur: Any,
+    w_gate: Any,
+    p_chunk: Any | None,
+    prev_len: Any | None,
+    cum_buf: Any,
+    cont_flag: Any,
+    *,
+    halt_mode: str,
+    r_max: int,
+    r_active: int,
+    b_gate: float,
+    w_p: float,
+    w_l: float,
+    ouro_threshold: float,
+    target_ratio: float,
+    causal_p_weight: float,
+    causal_len_weight: float,
+    metric_out: Any = None,
+    target: str | None = None,
+    stream: Any = None,
+) -> None:
+    tgt = str(resolve_target(target))
+    kname, _ = d2_v3_halt_check_bf16_ptx(tgt)
+    nk = _cached_ptx(tgt, ("v3_halt_check",), kname, lambda: d2_v3_halt_check_bf16_ptx(tgt)[1])
+    d_dim = int(h_cur.shape[-1])
+    mode_id = _HALT_MODE_TO_ID[halt_mode]
+    null = ("u64", 0)
+    nt = float(target_ratio)
+    log1p_n = math.log1p(nt)
+    inv_denom = 1.0 / max(log1p_n - math.log(2.0), 1e-6)
+    w_tot = max(float(causal_p_weight) + float(causal_len_weight), 1e-12)
+    nk.launch(
+        grid=(1, 1, 1),
+        block=(256, 1, 1),
+        args=[
+            h_cur,
+            w_gate,
+            p_chunk if p_chunk is not None else null,
+            prev_len if prev_len is not None else null,
+            cum_buf,
+            cont_flag,
+            metric_out if metric_out is not None else null,
+            ("u32", d_dim),
+            ("u32", mode_id),
+            ("u32", int(r_max)),
+            ("u32", int(r_active)),
+            ("f32", float(b_gate)),
+            ("f32", float(w_p)),
+            ("f32", float(w_l)),
+            ("f32", float(ouro_threshold)),
+            ("f32", nt),
+            ("f32", log1p_n),
+            ("f32", inv_denom),
+            ("f32", float(causal_p_weight) / w_tot),
+            ("f32", float(causal_len_weight) / w_tot),
+        ],
+        stream=resolve_stream(ref=h_cur, stream=stream),
     )
 
 
@@ -2922,6 +3421,166 @@ def pin_core_arena_l2(
         yield {"pinned": True, "arena_ptr": ptr, "arena_bytes": nbytes}
 
 
+def _is_training_core_weight_key(name: str) -> bool:
+    return name.startswith("core_l") or name in ("core_adapt_norm", "core_final_norm")
+
+
+def build_training_core_arena_layout(
+    cfg_or_specs: Any,
+    *,
+    dtype: str = "bfloat16",
+    align: int = 64,
+) -> tuple[Layout, list[str]]:
+    """Build ONE contiguous ``sleek.arena.Layout`` for looped-core training weights (Blackwell L2-pinnable).
+
+    Accepts a ``LoopedHNetSmolModel``, a ``LoopedHNetConfig``, or a ``param_specs`` dict mapping
+    ``name -> (shape, dtype)``. Packs all recurrent ``core_l*`` + ``core_adapt_norm`` +
+    ``core_final_norm`` weights matching ``dtype`` into one contiguous cacheline-aligned slab.
+    """
+    eff_dt = str(dtype)
+    if isinstance(cfg_or_specs, dict):
+        specs: dict[str, tuple[tuple[int, ...], str]] = cfg_or_specs
+    elif hasattr(cfg_or_specs, "param_specs") and callable(cfg_or_specs.param_specs):
+        specs = cfg_or_specs.param_specs(dtype=eff_dt)
+    elif hasattr(cfg_or_specs, "hidden_size") and hasattr(cfg_or_specs, "num_core_layers"):
+        # Direct LoopedHNetConfig without importing model.py
+        c = cfg_or_specs
+        d = int(c.hidden_size)
+        hq_d = int(c.num_attention_heads) * int(c.head_dim)
+        hkv_d = int(c.num_key_value_heads) * int(c.head_dim)
+        inter = int(c.intermediate_size)
+        specs = {}
+        for i in range(int(c.num_core_layers)):
+            lp = f"core_l{i}_"
+            specs[f"{lp}norm1"] = ((d,), eff_dt)
+            specs[f"{lp}wq"] = ((hq_d, d), eff_dt)
+            specs[f"{lp}wk"] = ((hkv_d, d), eff_dt)
+            specs[f"{lp}wv"] = ((hkv_d, d), eff_dt)
+            specs[f"{lp}wo"] = ((d, hq_d), eff_dt)
+            if bool(getattr(c, "qk_norm", False)):
+                specs[f"{lp}q_norm"] = ((int(c.head_dim),), eff_dt)
+                specs[f"{lp}k_norm"] = ((int(c.head_dim),), eff_dt)
+            specs[f"{lp}norm2"] = ((d,), eff_dt)
+            specs[f"{lp}wgate"] = ((inter, d), eff_dt)
+            specs[f"{lp}wup"] = ((inter, d), eff_dt)
+            specs[f"{lp}wdown"] = ((d, inter), eff_dt)
+        if bool(getattr(c, "has_input_injection", False)):
+            specs["core_adapt_norm"] = ((d,), eff_dt)
+        if bool(getattr(c, "is_hierarchical", False)) and bool(getattr(c, "add_main_final_norm", True)):
+            specs["core_final_norm"] = ((d,), eff_dt)
+    else:
+        raise TypeError(
+            "build_training_core_arena_layout expects a param_specs dict, LoopedHNetSmolModel, or LoopedHNetConfig"
+        )
+
+    entries: list[tuple[str, tuple[int, ...]]] = []
+    names: list[str] = []
+    for k, (sh, dt) in specs.items():
+        if _is_training_core_weight_key(k) and str(dt) == eff_dt:
+            entries.append((k, tuple(int(v) for v in sh)))
+            names.append(k)
+    if not entries:
+        raise ValueError(f"No training core weights matching dtype={eff_dt!r} found")
+    return Layout([("training_looped_core", entries)], align=int(align)), names
+
+
+def plan_training_core_l2_residency(
+    cfg_or_specs: Any,
+    *,
+    dtype: str = "bfloat16",
+    device_keys: tuple[str, ...] = ("rtx5070ti", "b200", "b300"),
+) -> dict[str, Any]:
+    """Pure-CPU ``$0.00`` training looped-core contiguous ``Arena`` size & Blackwell L2 residency planner."""
+    import sleek
+
+    eff_dt = str(dtype)
+    sleek_dt = sleek.bfloat16 if eff_dt == "bfloat16" else sleek.float32
+    layout, names = build_training_core_arena_layout(cfg_or_specs, dtype=eff_dt)
+    meta_arena = Arena(layout, {"w": sleek_dt}, device="meta")
+    st = meta_arena.storage("w")
+    arena_bytes = int(st.numel()) * int(st.element_size())
+    arena_mib = arena_bytes / float(1 << 20)
+    per_device: dict[str, dict[str, Any]] = {}
+    for key in device_keys:
+        cap = int(BLACKWELL_L2_CAPACITY_MIB.get(key.lower(), 64))
+        per_device[key] = {
+            "l2_capacity_mib": cap,
+            "fits_entire_core_in_l2": arena_mib <= (0.85 * float(cap)),
+            "l2_utilization_pct": round(100.0 * arena_mib / float(cap), 2),
+        }
+    return {
+        "name": str(getattr(cfg_or_specs, "name", "custom_specs")),
+        "dtype": eff_dt,
+        "num_tensors": len(names),
+        "tensor_names": names,
+        "arena_bytes": arena_bytes,
+        "arena_mib": round(arena_mib, 3),
+        "per_device": per_device,
+    }
+
+
+def pack_training_core_weights_arena(
+    params_cuda: dict[str, Any],
+    *,
+    dtype: str = "bfloat16",
+    device: str = "cuda",
+    align: int = 64,
+) -> tuple[Arena, dict[str, Any], tuple[int, int]]:
+    """Pack CUDA training looped-core weight tensors into ONE contiguous ``Arena`` for ``l2_persist_window``.
+
+    Returns ``(arena, packed_params, (device_ptr, num_bytes))``. The returned ``packed_params`` dict
+    replaces every packed core parameter with its zero-copy view inside ``arena`` so optimizer steps
+    update weights directly in-place while keeping the entire recurrent core contiguous in L2!
+    """
+    import sleek
+
+    eff_dt = str(dtype)
+    sleek_dt = sleek.bfloat16 if eff_dt == "bfloat16" else sleek.float32
+    specs: dict[str, tuple[tuple[int, ...], str]] = {
+        k: (tuple(int(d) for d in v.shape), dtype_name(v)) for k, v in params_cuda.items()
+    }
+    layout, names = build_training_core_arena_layout(specs, dtype=eff_dt, align=align)
+    arena = Arena(layout, {"w": sleek_dt}, device=device)
+    views = arena.views("w")
+    packed = dict(params_cuda)
+    for k in names:
+        views[k].copy_(params_cuda[k])
+        packed[k] = views[k]
+    st = arena.storage("w")
+    span = (int(st.data_ptr()), int(st.numel()) * int(st.element_size()))
+    return arena, packed, span
+
+
+@contextlib.contextmanager
+def pin_training_core_l2(
+    arena_or_span: Any,
+    *,
+    enabled: bool = True,
+    hit_ratio: float = 1.0,
+    stream: Any = None,
+):
+    """Pin contiguous training looped-core weights in Blackwell L2 via ``sleek.cuda.l2_persist_window``."""
+    if isinstance(arena_or_span, tuple) and len(arena_or_span) == 2:
+        ptr, nbytes = int(arena_or_span[0]), int(arena_or_span[1])
+    elif hasattr(arena_or_span, "storage"):
+        st = arena_or_span.storage("w")
+        ptr, nbytes = int(st.data_ptr()), int(st.numel()) * int(st.element_size())
+    else:
+        raise TypeError("pin_training_core_l2 expects a (ptr, nbytes) span tuple or a packed Arena")
+    if not enabled or ptr == 0 or nbytes <= 0:
+        yield {"pinned": False, "arena_bytes": nbytes}
+        return
+    with l2_persist_window(
+        ptr,
+        nbytes,
+        hit_ratio=float(hit_ratio),
+        miss_prop="streaming",
+        auto_limit=True,
+        stream=stream,
+    ):
+        yield {"pinned": True, "arena_ptr": ptr, "arena_bytes": nbytes}
+
+
 # ---------------------------------------------------------------------------
 # 5. Deterministic Weight Initialization & Exact Float64 Reference Oracle
 # ---------------------------------------------------------------------------
@@ -2955,16 +3614,25 @@ def _init_mamba2_block_np(rng: np.random.Generator, st: Mamba2StageConfig, prefi
     a_vals = rng.uniform(float(st.a_init_range[0]), float(st.a_init_range[1]), size=(h,))
     a_log = np.log(a_vals).astype(np.float32)
     conv_b = 1.0 / math.sqrt(float(k))
-    return {
-        f"{prefix}norm_w": np.ones((d,), dtype=np.float32),
-        f"{prefix}in_proj": _trunc_norm(rng, (d_in, d), st.init_std),
-        f"{prefix}conv_w": rng.uniform(-conv_b, conv_b, size=(d_c, k)).astype(np.float32),
-        f"{prefix}conv_b": np.zeros((d_c,), dtype=np.float32),
-        f"{prefix}A_log": a_log,
-        f"{prefix}D": np.ones((h,), dtype=np.float32),
-        f"{prefix}dt_bias": dt_bias,
-        f"{prefix}out_proj": _trunc_norm(rng, (d, d_inner), st.init_std),
-    }
+    full_in = _trunc_norm(rng, (d_in, d), st.init_std)
+    out: dict[str, np.ndarray] = {f"{prefix}norm_w": np.ones((d,), dtype=np.float32)}
+    if st.split_dt_proj:
+        d_zxbc = d_inner + d_c
+        out[f"{prefix}in_proj_zxbc"] = np.ascontiguousarray(full_in[:d_zxbc], dtype=np.float32)
+        out[f"{prefix}dt_proj"] = np.ascontiguousarray(full_in[d_zxbc:], dtype=np.float32)
+    else:
+        out[f"{prefix}in_proj"] = full_in
+    out.update(
+        {
+            f"{prefix}conv_w": rng.uniform(-conv_b, conv_b, size=(d_c, k)).astype(np.float32),
+            f"{prefix}conv_b": np.zeros((d_c,), dtype=np.float32),
+            f"{prefix}A_log": a_log,
+            f"{prefix}D": np.ones((h,), dtype=np.float32),
+            f"{prefix}dt_bias": dt_bias,
+            f"{prefix}out_proj": _trunc_norm(rng, (d, d_inner), st.init_std),
+        }
+    )
+    return out
 
 
 def init_decode_2d_params_np(cfg: Decode2DConfig, *, seed: int = 2026) -> dict[str, np.ndarray]:
@@ -3020,6 +3688,11 @@ def init_decode_2d_params_np(cfg: Decode2DConfig, *, seed: int = 2026) -> dict[s
         params["core_w_adapt"] = np.ones((D,), dtype=np.float32)
     params["main_final_norm"] = np.ones((D,), dtype=np.float32)
     params["core_w_exit_gate"] = rng.normal(0.0, 1.0 / math.sqrt(float(D)), size=(D,)).astype(np.float32)
+    if mc.halt_mode == "ouro_deep_sup":
+        params["core_exit_gate_b"] = np.array([float(mc.ouro_gate_bias_init)], dtype=np.float32)
+        if mc.ouro_gate_use_causal_router_feats:
+            params["core_exit_gate_wp"] = np.array([float(mc.ouro_gate_wp_init)], dtype=np.float32)
+            params["core_exit_gate_wl"] = np.array([float(mc.ouro_gate_wl_init)], dtype=np.float32)
     return params
 
 
@@ -3049,7 +3722,7 @@ class Mamba2State:
 
 @dataclass
 class StageDecodeState:
-    """Recurrent state for one H-Net Mamba-2 + Router + EMA stage."""
+    """Recurrent state for one H-Net Mamba-2 + Router + EMA stage (with strictly causal prev_chunk_len)."""
 
     enc_states: list[Mamba2State]
     dec_states: list[Mamba2State]
@@ -3057,6 +3730,8 @@ class StageDecodeState:
     ema_state: Any
     step_idx: Any
     chunk_count: Any
+    last_chunk_start: Any = -1
+    prev_chunk_len: Any = 6.0
 
     @classmethod
     def zeros_numpy(cls, st: Mamba2StageConfig) -> StageDecodeState:
@@ -3068,6 +3743,8 @@ class StageDecodeState:
             ema_state=np.zeros((1, d), dtype=np.float64),
             step_idx=0,
             chunk_count=0,
+            last_chunk_start=-1,
+            prev_chunk_len=float(st.target_ratio),
         )
 
     @classmethod
@@ -3075,6 +3752,10 @@ class StageDecodeState:
         import sleek
 
         d = int(st.d_model)
+        last_st = sleek.zeros(1, dtype=sleek.int32, device=device)
+        last_st.fill_(-1)
+        prev_l = sleek.zeros(1, dtype=sleek.float32, device=device)
+        prev_l.fill_(float(st.target_ratio))
         return cls(
             enc_states=[Mamba2State.zeros_cuda(st, device=device) for _ in range(st.num_encoder_layers)],
             dec_states=[Mamba2State.zeros_cuda(st, device=device) for _ in range(st.num_decoder_layers)],
@@ -3082,6 +3763,8 @@ class StageDecodeState:
             ema_state=sleek.zeros(1, d, dtype=sleek.float32, device=device),
             step_idx=sleek.zeros(1, dtype=sleek.int32, device=device),
             chunk_count=sleek.zeros(1, dtype=sleek.int32, device=device),
+            last_chunk_start=last_st,
+            prev_chunk_len=prev_l,
         )
 
 
@@ -3172,7 +3855,6 @@ def _mamba2_step_f64(
     gn = g_dim * n_dim
 
     norm_w = rnd(params[f"{prefix}norm_w"])
-    in_proj = rnd(params[f"{prefix}in_proj"])
     conv_w = rnd(params[f"{prefix}conv_w"])
     conv_b = rnd(params[f"{prefix}conv_b"])
     a_neg = -np.exp(np.asarray(params[f"{prefix}A_log"], dtype=np.float64))
@@ -3181,10 +3863,19 @@ def _mamba2_step_f64(
     out_proj = rnd(params[f"{prefix}out_proj"])
 
     h_norm = rnd(_rms_norm_f64(rnd(u_t), norm_w, st.rms_norm_eps))
-    proj = rnd(h_norm @ in_proj.T)
-    z_t = proj[:, :d_inner].reshape(1, 1, h, p_dim)
-    xbc_t = proj[:, d_inner : d_inner + d_conv_ch]
-    dt_t = proj[:, d_inner + d_conv_ch :].reshape(1, 1, h)
+    if st.split_dt_proj or f"{prefix}in_proj_zxbc" in params:
+        in_zxbc = rnd(params[f"{prefix}in_proj_zxbc"])
+        dt_w = rnd(params[f"{prefix}dt_proj"])
+        proj_zxbc = rnd(h_norm @ in_zxbc.T)
+        z_t = proj_zxbc[:, :d_inner].reshape(1, 1, h, p_dim)
+        xbc_t = proj_zxbc[:, d_inner:]
+        dt_t = rnd(h_norm @ dt_w.T).reshape(1, 1, h)
+    else:
+        in_proj = rnd(params[f"{prefix}in_proj"])
+        proj = rnd(h_norm @ in_proj.T)
+        z_t = proj[:, :d_inner].reshape(1, 1, h, p_dim)
+        xbc_t = proj[:, d_inner : d_inner + d_conv_ch]
+        dt_t = proj[:, d_inner + d_conv_ch :].reshape(1, 1, h)
 
     xbc_conv_t, next_conv = causal_conv1d_step_reference_f64(
         xbc_t, conv_w, mstate.conv_state, conv_b, silu=True
@@ -3236,10 +3927,17 @@ def _router_step_f64(
     else:
         cos_v = float(np.sum(q_n * st_state.prev_k_norm))
         p_t = 0.5 * (1.0 - cos_v)
-    b_raw = 1 if (int(st_state.step_idx) == 0 or p_t >= 0.5) else 0
+    cur_pos = int(st_state.step_idx)
+    b_raw = 1 if (cur_pos == 0 or p_t >= 0.5) else 0
     b_eff = 1 if (b_raw == 1 and int(st_state.chunk_count) < int(st.max_chunks)) else 0
+    if b_eff == 1:
+        if int(st_state.last_chunk_start) >= 0:
+            st_state.prev_chunk_len = float(max(1, cur_pos - int(st_state.last_chunk_start)))
+        else:
+            st_state.prev_chunk_len = float(st.target_ratio)
+        st_state.last_chunk_start = cur_pos
     st_state.prev_k_norm[...] = k_n
-    st_state.step_idx = int(st_state.step_idx) + 1
+    st_state.step_idx = cur_pos + 1
     st_state.chunk_count = int(st_state.chunk_count) + b_eff
     return float(p_t), int(b_eff)
 
@@ -3343,6 +4041,28 @@ def _core_single_iter_f64(
     return h, cur_a_list, cur_b_list
 
 
+def _causal_pchunk_target_depth_f64(
+    p_chunk: float,
+    prev_chunk_len: float,
+    *,
+    target_ratio: float,
+    r_max: int,
+    p_weight: float = 0.65,
+    len_weight: float = 0.35,
+) -> tuple[int, float]:
+    """Strictly causal spatial-surprise -> discrete decode depth ``r_target in [1, r_max]``."""
+    nt = float(target_ratio)
+    log1p_n = math.log1p(nt)
+    denom = max(log1p_n - math.log(2.0), 1e-6)
+    s_len = min(max(0.5 + 0.5 * (log1p_n - math.log1p(max(1.0, float(prev_chunk_len)))) / denom, 0.0), 1.0)
+    s_prob = min(max(2.0 * (float(p_chunk) - 0.5), 0.0), 1.0)
+    w_tot = max(float(p_weight) + float(len_weight), 1e-12)
+    surprise = min(max((float(p_weight) * s_prob + float(len_weight) * s_len) / w_tot, 0.0), 1.0)
+    r_tgt = 1 + round(surprise * float(max(0, int(r_max) - 1)))
+    r_tgt = max(1, min(int(r_max), r_tgt))
+    return r_tgt, surprise
+
+
 def _run_looped_core_f64(
     h_pre: np.ndarray,
     params: dict[str, np.ndarray],
@@ -3350,6 +4070,9 @@ def _run_looped_core_f64(
     cfg: Decode2DConfig,
     rope_cs: np.ndarray,
     *,
+    p_chunk: float = 1.0,
+    prev_chunk_len: float | None = None,
+    active_depth: int | None = None,
     bf16_round: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Run ``Stage 1a/2 (WHILE)`` + ``Stage 1b/3 (IF terminal KV commit)`` in exact ``float64``."""
@@ -3361,6 +4084,47 @@ def _run_looped_core_f64(
     cur_a_last: list[np.ndarray] = []
     cur_b_last: list[np.ndarray] = []
     w_gate = np.asarray(params["core_w_exit_gate"], dtype=np.float64)
+    target_ratio = float(cfg.stages[-1].target_ratio)
+    eff_prev_len = target_ratio if prev_chunk_len is None else float(prev_chunk_len)
+
+    # Precompute target depth for deterministic strictly causal depth policies
+    if mc.halt_mode == "causal_pchunk_depth":
+        r_causal_target, _ = _causal_pchunk_target_depth_f64(
+            p_chunk,
+            eff_prev_len,
+            target_ratio=target_ratio,
+            r_max=int(mc.r_max),
+            p_weight=float(mc.causal_depth_p_weight),
+            len_weight=float(mc.causal_depth_len_weight),
+        )
+    else:
+        r_causal_target = int(mc.r_max)
+
+    if mc.halt_mode == "random_depth":
+        r_rand_target = int(
+            active_depth
+            if active_depth is not None
+            else (mc.random_depth_active if mc.random_depth_active is not None else mc.r_max)
+        )
+        r_rand_target = max(1, min(int(mc.r_max), r_rand_target))
+    else:
+        r_rand_target = int(mc.r_max)
+
+    b_gate_val = (
+        float(np.asarray(params["core_exit_gate_b"], dtype=np.float64).reshape(-1)[0])
+        if "core_exit_gate_b" in params
+        else float(mc.ouro_gate_bias_init)
+    )
+    wp_val = (
+        float(np.asarray(params["core_exit_gate_wp"], dtype=np.float64).reshape(-1)[0])
+        if "core_exit_gate_wp" in params
+        else float(mc.ouro_gate_wp_init)
+    )
+    wl_val = (
+        float(np.asarray(params["core_exit_gate_wl"], dtype=np.float64).reshape(-1)[0])
+        if "core_exit_gate_wl" in params
+        else float(mc.ouro_gate_wl_init)
+    )
 
     for _k in range(int(mc.r_max)):
         h_prev = h_cur
@@ -3381,6 +4145,20 @@ def _run_looped_core_f64(
             ouro_cum = ouro_cum + (1.0 - ouro_cum) * p_exit
             if ouro_cum >= float(mc.ouro_threshold):
                 break
+        elif mc.halt_mode == "ouro_deep_sup":
+            z = float(np.dot(h_cur.reshape(-1), w_gate)) + b_gate_val
+            if mc.ouro_gate_use_causal_router_feats:
+                p_feat = float(p_chunk) - (1.0 / max(target_ratio, 1e-6))
+                len_feat = math.log1p(max(1.0, eff_prev_len)) / max(math.log1p(target_ratio), 1e-6)
+                z += wp_val * p_feat + wl_val * len_feat
+            p_exit = 1.0 / (1.0 + math.exp(max(-88.0, min(88.0, -z))))
+            ouro_cum = ouro_cum + (1.0 - ouro_cum) * p_exit
+            if ouro_cum >= float(mc.ouro_threshold):
+                break
+        elif (mc.halt_mode == "causal_pchunk_depth" and iters_done >= r_causal_target) or (
+            mc.halt_mode == "random_depth" and iters_done >= r_rand_target
+        ):
+            break
 
     # Stage 1b/3: Terminal-only KV commit + main_pos++ + main_final_norm
     pos = int(state.main_pos)
@@ -3413,6 +4191,7 @@ def decode_2d_step_ref_f64(
     byte_id: int,
     rope_cs: np.ndarray,
     *,
+    active_depth: int | None = None,
     bf16_round: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Run one exact ``float64`` 2-D adaptive byte decode step -> ``(logits[V], step_info)``."""
@@ -3436,7 +4215,15 @@ def decode_2d_step_ref_f64(
         if b0 == 1:
             h_pre = _pad_or_slice_f64(h0, cfg.core.d_model)
             z_main, iters_exec = _run_looped_core_f64(
-                h_pre, params, state, cfg, rope_cs, bf16_round=bf16_round
+                h_pre,
+                params,
+                state,
+                cfg,
+                rope_cs,
+                p_chunk=p0,
+                prev_chunk_len=float(state.stages[0].prev_chunk_len),
+                active_depth=active_depth,
+                bf16_round=bf16_round,
             )
             z_chunk = _pad_or_slice_f64(z_main, st0.d_model)
             state.stages[0].ema_state[...] = gated_ema_step_reference_f64(
@@ -3457,7 +4244,15 @@ def decode_2d_step_ref_f64(
                 # Stages 2 & 3: Looped core WHILE + terminal KV commit + EMA1
                 h_pre = _pad_or_slice_f64(h1, cfg.core.d_model)
                 z_main, iters_exec = _run_looped_core_f64(
-                    h_pre, params, state, cfg, rope_cs, bf16_round=bf16_round
+                    h_pre,
+                    params,
+                    state,
+                    cfg,
+                    rope_cs,
+                    p_chunk=p1,
+                    prev_chunk_len=float(state.stages[1].prev_chunk_len),
+                    active_depth=active_depth,
+                    bf16_round=bf16_round,
                 )
                 z_chunk1 = _pad_or_slice_f64(z_main, st1.d_model)
                 state.stages[1].ema_state[...] = gated_ema_step_reference_f64(
@@ -3502,6 +4297,7 @@ def decode_2d_sequence_ref_f64(
     byte_ids: Sequence[int] | np.ndarray,
     rope_cs: np.ndarray | None = None,
     *,
+    active_depth: int | None = None,
     bf16_round: bool = False,
 ) -> tuple[np.ndarray, list[dict[str, Any]], Decode2DState]:
     """Decode a full byte sequence step-by-step in exact ``float64``."""
@@ -3512,7 +4308,9 @@ def decode_2d_sequence_ref_f64(
     logits_list: list[np.ndarray] = []
     infos: list[dict[str, Any]] = []
     for tok in ids:
-        lg, info = decode_2d_step_ref_f64(cfg, params, state, tok, eff_rope, bf16_round=bf16_round)
+        lg, info = decode_2d_step_ref_f64(
+            cfg, params, state, tok, eff_rope, active_depth=active_depth, bf16_round=bf16_round
+        )
         logits_list.append(lg)
         infos.append(info)
     return np.stack(logits_list, axis=0), infos, state
@@ -3784,9 +4582,10 @@ class _Mamba2StepWorkspace:
 
         d = int(st.d_model)
         gn = int(st.ngroups) * int(st.d_state)
+        proj_w = st.d_in_proj_zxbc if st.split_dt_proj else st.d_in_proj
         return cls(
             h_norm=sleek.zeros(1, d, dtype=sleek.bfloat16, device=device),
-            proj=sleek.zeros(1, st.d_in_proj, dtype=sleek.bfloat16, device=device),
+            proj=sleek.zeros(1, proj_w, dtype=sleek.bfloat16, device=device),
             z=sleek.zeros(1, st.d_inner, dtype=sleek.bfloat16, device=device),
             xbc=sleek.zeros(1, st.d_conv_ch, dtype=sleek.bfloat16, device=device),
             dt=sleek.zeros(1, st.nheads, dtype=sleek.bfloat16, device=device),
@@ -3834,10 +4633,24 @@ class Decode2DGpu:
 
         # 2. Upload remaining parameters (Mamba-2 stages, routers, embeddings, Ouro FP32 exit gate)
         self._a_neg: dict[str, Any] = {}
+        self._ouro_gate_b_val = float(cfg.core.ouro_gate_bias_init)
+        self._ouro_gate_wp_val = float(cfg.core.ouro_gate_wp_init)
+        self._ouro_gate_wl_val = float(cfg.core.ouro_gate_wl_init)
+        if "core_exit_gate_b" in params_np:
+            self._ouro_gate_b_val = float(np.asarray(params_np["core_exit_gate_b"], dtype=np.float64).reshape(-1)[0])
+        if "core_exit_gate_wp" in params_np:
+            self._ouro_gate_wp_val = float(np.asarray(params_np["core_exit_gate_wp"], dtype=np.float64).reshape(-1)[0])
+        if "core_exit_gate_wl" in params_np:
+            self._ouro_gate_wl_val = float(np.asarray(params_np["core_exit_gate_wl"], dtype=np.float64).reshape(-1)[0])
         for k, arr in params_np.items():
             if k in self.params:
                 continue
-            if k.endswith(("A_log", "D", "dt_bias")) or k == "core_w_exit_gate":
+            if k.endswith(("A_log", "D", "dt_bias")) or k in (
+                "core_w_exit_gate",
+                "core_exit_gate_b",
+                "core_exit_gate_wp",
+                "core_exit_gate_wl",
+            ):
                 self.params[k] = sleek.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(device)
             else:
                 self.params[k] = _to_cuda_bf16(arr, device=device)
@@ -3951,10 +4764,15 @@ class Decode2DGpu:
     ) -> None:
         gn = int(st.ngroups) * int(st.d_state)
         _launch_rms_mix(u_t, self.params[f"{prefix}norm_w"], ws.h_norm, eps=st.rms_norm_eps, target=self.target, stream=stream)
-        _launch_linear(ws.h_norm, self.params[f"{prefix}in_proj"], ws.proj, target=self.target, stream=stream)
-        _launch_split3(
-            ws.proj, ws.z, ws.xbc, ws.dt, st.d_inner, st.d_conv_ch, st.nheads, target=self.target, stream=stream
-        )
+        if st.split_dt_proj or f"{prefix}in_proj_zxbc" in self.params:
+            _launch_linear(ws.h_norm, self.params[f"{prefix}in_proj_zxbc"], ws.proj, target=self.target, stream=stream)
+            _launch_split2(ws.proj, ws.z, ws.xbc, st.d_inner, st.d_conv_ch, target=self.target, stream=stream)
+            _launch_linear(ws.h_norm, self.params[f"{prefix}dt_proj"], ws.dt, target=self.target, stream=stream)
+        else:
+            _launch_linear(ws.h_norm, self.params[f"{prefix}in_proj"], ws.proj, target=self.target, stream=stream)
+            _launch_split3(
+                ws.proj, ws.z, ws.xbc, ws.dt, st.d_inner, st.d_conv_ch, st.nheads, target=self.target, stream=stream
+            )
         causal_conv1d_step(
             ws.xbc,
             self.params[f"{prefix}conv_w"],
@@ -4018,6 +4836,15 @@ class Decode2DGpu:
             self._p_buf[stage_idx],
             self._b_flag[stage_idx],
             max_chunks=st.max_chunks,
+            target=self.target,
+            stream=stream,
+        )
+        _launch_update_prev_chunk_len(
+            self._b_flag[stage_idx],
+            self.state.stages[stage_idx].step_idx,
+            self.state.stages[stage_idx].last_chunk_start,
+            self.state.stages[stage_idx].prev_chunk_len,
+            target_ratio=st.target_ratio,
             target=self.target,
             stream=stream,
         )
@@ -4124,25 +4951,52 @@ class Decode2DGpu:
             dst_h = self._h_cur if li == mc.num_layers - 1 else self._h_work
             _launch_res_add(self._h_work, self._o_proj, dst_h, scale=mc.residual_scale, target=self.target, stream=stream)
 
-        if mc.halt_mode == "convergence":
-            p1, p2 = float(mc.convergence_tol) ** 2, float(mc.convergence_eps)
-        elif mc.halt_mode == "ouro":
-            p1, p2 = float(mc.ouro_gate_bias_init), float(mc.ouro_threshold)
+        if mc.halt_mode in ("ouro_deep_sup", "causal_pchunk_depth", "random_depth"):
+            last_st = self.cfg.stages[-1]
+            last_idx = self.cfg.num_stages - 1
+            use_rf = bool(mc.ouro_gate_use_causal_router_feats) or (mc.halt_mode == "causal_pchunk_depth")
+            r_act = int(mc.random_depth_active if mc.random_depth_active is not None else self._r_max_active)
+            _launch_v3_halt_check(
+                self._h_cur,
+                self.params["core_w_exit_gate"],
+                self._p_buf[last_idx] if use_rf else None,
+                self.state.stages[last_idx].prev_chunk_len if use_rf else None,
+                self._ouro_cum,
+                self._continue_flag,
+                halt_mode=mc.halt_mode,
+                r_max=int(self._r_max_active),
+                r_active=r_act,
+                b_gate=self._ouro_gate_b_val,
+                w_p=self._ouro_gate_wp_val,
+                w_l=self._ouro_gate_wl_val,
+                ouro_threshold=float(mc.ouro_threshold),
+                target_ratio=float(last_st.target_ratio),
+                causal_p_weight=float(mc.causal_depth_p_weight),
+                causal_len_weight=float(mc.causal_depth_len_weight),
+                metric_out=self._halt_metric,
+                target=self.target,
+                stream=stream,
+            )
         else:
-            p1, p2 = 0.0, 0.0
-        _launch_halt_check(
-            self._h_cur,
-            self._h_prev,
-            self.params["core_w_exit_gate"],
-            self._ouro_cum,
-            self._continue_flag,
-            halt_mode=mc.halt_mode,
-            p1=p1,
-            p2=p2,
-            metric_out=self._halt_metric,
-            target=self.target,
-            stream=stream,
-        )
+            if mc.halt_mode == "convergence":
+                p1, p2 = float(mc.convergence_tol) ** 2, float(mc.convergence_eps)
+            elif mc.halt_mode == "ouro":
+                p1, p2 = float(mc.ouro_gate_bias_init), float(mc.ouro_threshold)
+            else:
+                p1, p2 = 0.0, 0.0
+            _launch_halt_check(
+                self._h_cur,
+                self._h_prev,
+                self.params["core_w_exit_gate"],
+                self._ouro_cum,
+                self._continue_flag,
+                halt_mode=mc.halt_mode,
+                p1=p1,
+                p2=p2,
+                metric_out=self._halt_metric,
+                target=self.target,
+                stream=stream,
+            )
 
     def _run_commit_kv_and_ema(self, parent_stage_idx: int, stream: Any) -> None:
         mc = self.cfg.core
@@ -4305,7 +5159,7 @@ class Decode2DGpu:
 
         eff_s = resolve_stream(stream=stream)
         with sleek.cuda.stream(eff_s):
-            for st_s in self.state.stages:
+            for si_idx, st_s in enumerate(self.state.stages):
                 for ms in (*st_s.enc_states, *st_s.dec_states):
                     ms.conv_state.fill_(0.0)
                     ms.ssm_state.fill_(0.0)
@@ -4313,6 +5167,8 @@ class Decode2DGpu:
                 st_s.ema_state.fill_(0.0)
                 st_s.step_idx.fill_(0)
                 st_s.chunk_count.fill_(0)
+                st_s.last_chunk_start.fill_(-1)
+                st_s.prev_chunk_len.fill_(float(self.cfg.stages[si_idx].target_ratio))
             self.state.cache_a.fill_(0.0)
             self.state.cache_b.fill_(0.0)
             self.state.main_pos.fill_(0)

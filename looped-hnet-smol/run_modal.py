@@ -53,6 +53,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime as dt_mod
 import fcntl
@@ -63,13 +64,16 @@ import importlib.util
 import json
 import math
 import os
+import queue
 import shutil
 import statistics
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+import traceback
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -100,10 +104,29 @@ HARD_MAX_USD_CEILING: float = 2.00
 DEFAULT_TARGET = "sm_100f"
 DEFAULT_BUNDLE = Path(tempfile.gettempdir()) / "sleek_r104_looped_hnet_smol_bundle"
 DEFAULT_CORPORA_DIR = Path("/data/agent/sleek/dl/r104_corpora")
+DEFAULT_CORPORA_300M_DIR = Path("/data/agent/sleek/dl/r109_corpora_300m")
 RESULTS_DIR = THIS_DIR / "results"
 RTX_DECODE_2D_RECEIPT = RESULTS_DIR / "exp6_decode_2d.json"
 LEDGER_PATH = SLEEK_REPO / "results" / "modal" / "LEDGER_SM100.md"
-LEDGER_BUDGET_CAP_USD = 22.5500
+LEDGER_BUDGET_CAP_USD = 25.1142
+
+MODAL_MODES: tuple[str, ...] = ("legacy", "gate1_opt", "crossover_v3")
+DEFAULT_MAX_USD_BY_MODE: dict[str, float] = {
+    "gate1_opt": 0.35,
+    "crossover_v3": 1.95,
+}
+BPE_V16384_FILE = "bpe_v16384.json"
+BPE_V16384_MIXED_BPT = 3.5168
+B200_V3_BPE_SEQ_LEN = 576
+B200_V3_TARGET_BYTES = 200_000_000
+B200_V3_EVAL_BYTES = 1_048_576
+B200_V3_R_TEST_VALUES: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 12)
+GATE1_OPT_BATCH_SIZES: tuple[int, ...] = (4, 16)
+B200_V3_CROSSOVER_VARIANTS: tuple[str, ...] = (
+    "bpe_smol",
+    "hnet1_smol",
+    "looped_hnet1_smol_v3",
+)
 
 DEFAULT_STEPS = 250
 DEFAULT_BATCH_SIZE = 4
@@ -327,10 +350,14 @@ def _build_b200_variant_config(
     if is_ec:
         overrides["name"] = "looped_hnet1_smol_b200_60m_iso_flop_ec"
         overrides["depth_mode"] = "entropy_coupled"
+        overrides["allow_noncausal_legacy"] = True
     elif is_v2_1 or is_v2_2:
         rec = dict(v2_recipe or {})
+        dm = str(rec.get("depth_mode", "entropy_coupled_v2"))
         overrides["name"] = f"{preset_variant}_b200_60m_iso_flop_v2"
-        overrides["depth_mode"] = str(rec.get("depth_mode", "entropy_coupled_v2"))
+        overrides["depth_mode"] = dm
+        if dm in cfg_mod.NONCAUSAL_LEGACY_DEPTH_MODES:
+            overrides["allow_noncausal_legacy"] = True
         overrides["injection_mode"] = str(rec.get("injection_mode", "none"))
         overrides["core_lr_scale"] = float(rec.get("core_lr_scale", 2.0))
         overrides["bptt_steps"] = rec.get("bptt_steps", None)
@@ -344,6 +371,207 @@ def _build_b200_variant_config(
     return cfg
 
 
+def _assert_v3_causal_modal_config(cfg: Any) -> None:
+    """Fail-closed causality guard for Round 109 v3 Modal B200 runs."""
+    import config as cfg_mod
+
+    if cfg.depth_mode in cfg_mod.NONCAUSAL_LEGACY_DEPTH_MODES or bool(cfg.allow_noncausal_legacy):
+        raise ValueError(
+            f"Modal v3 causality guard refused non-causal legacy depth_mode={cfg.depth_mode!r} on {cfg.name!r}"
+        )
+    if cfg.depth_mode not in cfg_mod.CAUSAL_V3_DEPTH_MODES:
+        raise ValueError(
+            f"Modal v3 causality guard refused depth_mode={cfg.depth_mode!r}; "
+            f"expected one of {cfg_mod.CAUSAL_V3_DEPTH_MODES}"
+        )
+
+
+def _build_b200_v3_config(
+    variant: str,
+    *,
+    batch_size: int = 16,
+    steps: int = 6104,
+    v3_depth_mode: str = "causal_pchunk_depth",
+    v3_overrides: Mapping[str, Any] | None = None,
+    m_cap_ratio: float = 1.25,
+    use_mxfp8_byte_proj: bool = False,
+    bpe_bpt: float = BPE_V16384_MIXED_BPT,
+) -> Any:
+    """Build strictly causal LR-matched ``b200_60m`` Round 109 v3 configs.
+
+    LR matching:
+      - ``bpe_smol`` (V=16384, L=576): ``peak_lr=1e-3, min_lr=1e-4``
+      - ``hnet1_smol`` & ``looped_hnet1_smol_v3`` (L=2048): ``peak_lr=5e-4, min_lr=5e-5`` with
+        ``s0.lr_multiplier=2.0 -> 1e-3`` and ``core_lr_scale=2.0 -> 1e-3`` (exact effective LR match!).
+    """
+    import config as cfg_mod
+
+    dm = str(v3_depth_mode).strip()
+    if dm not in cfg_mod.CAUSAL_V3_DEPTH_MODES:
+        raise ValueError(f"v3_depth_mode={dm!r} refused; must be one of {cfg_mod.CAUSAL_V3_DEPTH_MODES}")
+
+    extra = dict(v3_overrides or {})
+    if bool(extra.get("allow_noncausal_legacy", False)):
+        raise ValueError("v3_overrides refuses allow_noncausal_legacy=True")
+    if "depth_mode" in extra and str(extra["depth_mode"]) not in cfg_mod.CAUSAL_V3_DEPTH_MODES:
+        raise ValueError(f"v3_overrides depth_mode={extra['depth_mode']!r} not in {cfg_mod.CAUSAL_V3_DEPTH_MODES}")
+
+    eff_steps = max(1, int(steps))
+    warmup = min(200, max(1, eff_steps // 20)) if eff_steps >= 500 else min(25, max(1, eff_steps // 10))
+
+    if variant == "bpe_smol":
+        base = cfg_mod.get_preset("bpe_smol", "b200_60m", budget="iso_flop")
+        ov: dict[str, Any] = {
+            "name": "bpe_smol_v16384_b200_60m_v3",
+            "vocab_size": 16384,
+            "seq_len": B200_V3_BPE_SEQ_LEN,
+            "bpe_bytes_per_token": float(bpe_bpt),
+            "batch_size": int(batch_size),
+            "micro_steps": 1,
+            "total_steps": eff_steps,
+            "warmup_steps": warmup,
+            "peak_lr": 1e-3,
+            "min_lr": 1e-4,
+            "z_loss_coeff": 0.0,
+            "dtype": "bfloat16",
+            "keep_residual_2d": True,
+        }
+        cfg = base.with_overrides(**ov)
+    elif variant == "hnet1_smol":
+        base = cfg_mod.get_preset("hnet1_smol", "b200_60m", budget="iso_flop")
+        ov = {
+            "name": "hnet1_smol_b200_60m_v3",
+            "batch_size": int(batch_size),
+            "micro_steps": 1,
+            "total_steps": eff_steps,
+            "warmup_steps": warmup,
+            "peak_lr": 5e-4,
+            "min_lr": 5e-5,
+            "core_lr_scale": 2.0,
+            "z_loss_coeff": 0.0,
+            "dtype": "bfloat16",
+            "split_dt_proj": True,
+            "reset_ssd_on_doc": True,
+            "keep_residual_2d": True,
+            "use_mxfp8_byte_proj": bool(use_mxfp8_byte_proj),
+            "stage_ratio_loss_weight": 0.50,
+        }
+        cfg = base.with_overrides(**ov)
+        if m_cap_ratio is not None:
+            cfg = cfg.with_m_cap_ratio(float(m_cap_ratio))
+    elif variant in ("looped_hnet1_smol_v3", "looped_hnet1_smol"):
+        base = cfg_mod.get_preset("looped_hnet1_smol", "b200_60m", budget="iso_flop")
+        ov = {
+            "name": f"looped_hnet1_smol_b200_60m_v3_{dm}",
+            "batch_size": int(batch_size),
+            "micro_steps": 1,
+            "total_steps": eff_steps,
+            "warmup_steps": warmup,
+            "peak_lr": 5e-4,
+            "min_lr": 5e-5,
+            "loop_depth": int(extra.pop("loop_depth", base.loop_depth)),
+            "depth_mode": dm,
+            "ouro_deep_sup_mode": str(extra.pop("ouro_deep_sup_mode", "two_step")),
+            "mor_loss_weight": float(extra.pop("mor_loss_weight", 0.05)),
+            "injection_mode": "none",
+            "core_lr_scale": 2.0,
+            "bptt_steps": None,
+            "detach_prelude": True,
+            "residual_proj_lr_scale": float(extra.pop("residual_proj_lr_scale", 0.25)),
+            "z_loss_coeff": 0.0,
+            "dtype": "bfloat16",
+            "split_dt_proj": True,
+            "reset_ssd_on_doc": True,
+            "keep_residual_2d": True,
+            "use_mxfp8_byte_proj": bool(use_mxfp8_byte_proj),
+            "stage_ratio_loss_weight": float(extra.pop("stage_ratio_loss_weight", 0.50)),
+        }
+        if dm == "random_depth":
+            ov["random_depth_min"] = int(extra.pop("random_depth_min", 1))
+            ov["random_depth_max"] = int(extra.pop("random_depth_max", ov["loop_depth"]))
+        ov.update(extra)
+        cfg = base.with_overrides(**ov)
+        if m_cap_ratio is not None:
+            cfg = cfg.with_m_cap_ratio(float(m_cap_ratio))
+    else:
+        raise ValueError(f"Unsupported b200 v3 variant {variant!r}")
+
+    _assert_v3_causal_modal_config(cfg)
+    ok_align, issues = cfg.check_blackwell_alignment()
+    if not ok_align:
+        raise ValueError(f"Unaligned b200 v3 config {cfg.name}: {issues}")
+    return cfg
+
+
+def _make_modal_trainer(
+    mdl: Any,
+    *,
+    batch_size: int,
+    seed: int,
+    enable_pdl: bool = False,
+    act_grad_dtype: str = "float32",
+    pin_core_l2: bool = False,
+    name: str | None = None,
+) -> tuple[Any, Any | None, dict[str, Any]]:
+    """Build a CUDA ``ag.Trainer`` wiring ``enable_pdl``, ``act_grad_dtype``, and L2 core arena pinning."""
+    import decode_2d
+    import model as mdl_mod
+    import sleek.autograd as ag
+
+    c = mdl.cfg
+    eff_dt = "bfloat16"
+    p_specs = mdl.param_specs(dtype=eff_dt)
+    init_np = mdl.init_params(seed=int(seed))
+    p_cuda = mdl_mod.params_to_cuda(init_np, p_specs, dtype=eff_dt)
+    l2_arena: Any | None = None
+    l2_meta: dict[str, Any] = {"enabled": bool(pin_core_l2), "pinned": False, "arena_bytes": 0}
+    if pin_core_l2:
+        l2_arena, p_cuda, l2_span = decode_2d.pack_training_core_weights_arena(
+            p_cuda, dtype=eff_dt, device="cuda"
+        )
+        l2_meta = {
+            "enabled": True,
+            "pinned": bool(l2_span[1] > 0),
+            "arena_ptr": int(l2_span[0]),
+            "arena_bytes": int(l2_span[1]),
+            "arena_mib": round(float(l2_span[1]) / float(1 << 20), 3),
+        }
+    auto_unused = bool(
+        c.is_truncated_bptt or (c.train_loop_depth is not None and c.loop_depth != c.train_loop_depth)
+    )
+    loss_fn = mdl.make_loss_fn(
+        batch_size=int(batch_size),
+        dtype=eff_dt,
+        ignore_index=-100,
+        use_embedding_segments=True,
+        return_aux=True,
+    )
+    b_specs = mdl.batch_specs(batch_size=int(batch_size), use_embedding_segments=True)
+    trainer = ag.Trainer(
+        loss_fn,
+        params=p_cuda,
+        batch_specs=b_specs,
+        lr=float(c.peak_lr),
+        betas=(float(c.adam_beta1), float(c.adam_beta2)),
+        eps=float(c.adam_eps),
+        weight_decay=float(c.weight_decay),
+        param_lr_scales=mdl.param_lr_scales(),
+        param_wd_scales=mdl.param_wd_scales(),
+        max_grad_norm=float(c.max_grad_norm),
+        master_weights=True,
+        stochastic_rounding=False,
+        optimizer="adamw",
+        lr_schedule=mdl.make_lr_schedule(),
+        micro_steps=1,
+        device="cuda",
+        allow_unused_params=auto_unused,
+        act_grad_dtype=str(act_grad_dtype),
+        enable_pdl=bool(enable_pdl),
+        name=(f"modal_{c.name}" if name is None else str(name)),
+    )
+    return trainer, l2_arena, l2_meta
+
+
 # ---------------------------------------------------------------------------
 # Compact Real-Byte Corpora Slicing (Exact Document Boundaries, Zero Downloads)
 # ---------------------------------------------------------------------------
@@ -354,15 +582,21 @@ def _inspect_slice_plan(
     *,
     train_slice_bytes: int = DEFAULT_TRAIN_SLICE_BYTES,
     val_slice_bytes: int = DEFAULT_VAL_SLICE_BYTES,
+    domain_val_slice_bytes: int = DEFAULT_DOMAIN_VAL_SLICE_BYTES,
+    enwik8_val_slice_bytes: int = DEFAULT_ENWIK8_VAL_SLICE_BYTES,
+    tokenizer_file: str = _TOKENIZER_FILE,
 ) -> list[dict[str, Any]]:
     """Compute exact document-aligned slice statistics without copying any bytes."""
     plan: list[dict[str, Any]] = []
-    for corpus, split, default_cap, has_domains in _CORPORA_SLICES:
-        cap = (
-            int(train_slice_bytes)
-            if (corpus == "mixed" and split == "train")
-            else (int(val_slice_bytes) if (corpus == "mixed" and split == "val") else int(default_cap))
-        )
+    for corpus, split, _default_cap, has_domains in _CORPORA_SLICES:
+        if corpus == "mixed" and split == "train":
+            cap = int(train_slice_bytes)
+        elif corpus == "mixed" and split == "val":
+            cap = int(val_slice_bytes)
+        elif corpus == "enwik8" and split == "val":
+            cap = int(enwik8_val_slice_bytes)
+        else:
+            cap = int(domain_val_slice_bytes)
         bin_p = corpora_dir / f"{corpus}_{split}.bin"
         docs_p = corpora_dir / f"{corpus}_{split}_docs.npy"
         doms_p = corpora_dir / f"{corpus}_{split}_domains.npy"
@@ -394,14 +628,19 @@ def _inspect_slice_plan(
                 for d in (0, 1, 2)
             }
         plan.append(rec)
-    tok_p = corpora_dir / _TOKENIZER_FILE
+    tok_p = corpora_dir / tokenizer_file
+    if not tok_p.is_file() and tokenizer_file == BPE_V16384_FILE:
+        alt_tok = corpora_dir / "bpe_mixed_v16384.json"
+        if alt_tok.is_file():
+            tok_p = alt_tok
     if not tok_p.is_file():
         raise FileNotFoundError(f"Missing BPE tokenizer {tok_p}. Run prepare_corpora.py first.")
     plan.append(
         {
             "corpus": "tokenizer",
-            "split": "v8192",
+            "split": tok_p.stem,
             "source_bin": str(tok_p),
+            "dst_name": tokenizer_file,
             "source_bytes": int(tok_p.stat().st_size),
             "slice_bytes": int(tok_p.stat().st_size),
             "slice_docs": 0,
@@ -418,6 +657,9 @@ def _stage_corpora_slices(
     *,
     train_slice_bytes: int = DEFAULT_TRAIN_SLICE_BYTES,
     val_slice_bytes: int = DEFAULT_VAL_SLICE_BYTES,
+    domain_val_slice_bytes: int = DEFAULT_DOMAIN_VAL_SLICE_BYTES,
+    enwik8_val_slice_bytes: int = DEFAULT_ENWIK8_VAL_SLICE_BYTES,
+    tokenizer_file: str = _TOKENIZER_FILE,
 ) -> dict[str, Any]:
     """Slice compact real-byte corpora on exact document boundaries into ``corpora_dst``."""
     corpora_dst.mkdir(parents=True, exist_ok=True)
@@ -425,6 +667,9 @@ def _stage_corpora_slices(
         corpora_src,
         train_slice_bytes=train_slice_bytes,
         val_slice_bytes=val_slice_bytes,
+        domain_val_slice_bytes=domain_val_slice_bytes,
+        enwik8_val_slice_bytes=enwik8_val_slice_bytes,
+        tokenizer_file=tokenizer_file,
     )
     staged: list[dict[str, Any]] = []
     total_bytes = 0
@@ -434,13 +679,14 @@ def _stage_corpora_slices(
         split = str(item["split"])
         if corpus == "tokenizer":
             src_tok = Path(item["source_bin"])
-            dst_tok = corpora_dst / _TOKENIZER_FILE
+            dst_name = str(item.get("dst_name", tokenizer_file))
+            dst_tok = corpora_dst / dst_name
             shutil.copy2(src_tok, dst_tok)
             sz = dst_tok.stat().st_size
             total_bytes += sz
             staged.append(
                 {
-                    "file": _TOKENIZER_FILE,
+                    "file": dst_name,
                     "bytes": sz,
                     "sha256": _sha256_file(dst_tok),
                 }
@@ -499,35 +745,48 @@ def _stage_corpora_slices(
 
 
 def _clear_sleek_compile_caches() -> None:
-    """Clear in-memory cubin/LRU caches so every precompiled kernel writes to the bundle cache."""
+    """Clear in-memory cubin/LRU caches via public APIs so every precompiled kernel hits the bundle cache."""
+    import sleek.autograd as ag
     import sleek.ptx as ptx_rt
-    from sleek.autograd import _fast_norms, _linear_xent, _sr_ptx
 
-    ptx_rt._CUBIN_MEM_CACHE.clear()
-    ptx_rt._NATIVE_KERNEL_CACHE.clear()
-    for mod, fn_name in (
-        (_fast_norms, "compile_rmsnorm_bwd_fused_cubin"),
-        (_fast_norms, "compile_partial_dw_reduce_cubin"),
-        (_fast_norms, "compile_xent_bwd_vec4_cubin"),
-        (_fast_norms, "compile_gqa_fold_dkv_cubin"),
-        (_linear_xent, "compile_chunk_xent_fwd_cubin"),
-        (_linear_xent, "compile_chunk_xent_bwd_cubin"),
-        (_linear_xent, "compile_xent_reduce_mean_cubin"),
-        (_sr_ptx, "compile_tick_u32_cubin"),
-        (_sr_ptx, "compile_adamw_bf16_sr_cubin"),
-    ):
-        fn = getattr(mod, fn_name, None)
-        if fn is not None and hasattr(fn, "cache_clear"):
-            fn.cache_clear()
+    ag.clear_autograd_kernel_cache()
+    cubin_mem = getattr(ptx_rt, "_CUBIN_MEM_CACHE", None)
+    if isinstance(cubin_mem, dict):
+        cubin_mem.clear()
+
+
+def _make_gate1_bf16_gemm_program() -> Any:
+    """Build the dynamic-shape BF16 GEMM program used for static vs ``tcgen05.tile_schedule=clc`` A/B."""
+    from sleek.dsl import BF16, dims, dt, kernel, round_to
+
+    M, N, K = dims(M=None, N=None, K=None)
+
+    def fn(a, b):
+        return {"c": BF16(round_to(a @ b.T, dt.bf16))}
+
+    # Avoid PEP-563 stringified annotations under ``from __future__ import annotations``.
+    fn.__annotations__ = {"a": BF16[M, K], "b": BF16[N, K]}
+    return kernel(name="r109_gate1_bf16_gemm", target="sm_100f")(fn)
+
+
+def _gate1_clc_gemm_shapes(batch_size: int) -> list[tuple[str, int, int, int]]:
+    bs = int(batch_size)
+    return [
+        ("byte_in_proj_zxbc", bs * 2048, 1088, 256),
+        ("byte_out_proj", bs * 2048, 256, 512),
+        ("core_qkv", bs * 432, 768, 768),
+        ("core_mlp_up", bs * 432, 2432, 768),
+        ("core_mlp_down", bs * 432, 768, 2432),
+        ("bpe_mlp_up", bs * B200_V3_BPE_SEQ_LEN, 2048, 768),
+    ]
 
 
 def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
-    """Precompile every pure-PTX kernel for ``decode_2d``, ``hnet-repro``, and ``model.py``."""
+    """Precompile every pure-PTX kernel for ``decode_2d``, ``hnet-repro`` (+ v3), and ``model.py`` (+ v3)."""
     import decode_2d
     import model as mdl_mod
     import sleek_ptx as sleek_ptx_mod
     from sleek.algorithms import gated_ema_step_ptx, prefix_chunk_indices_ptx
-    from sleek.autograd._fast_norms import compile_gqa_fold_dkv_cubin
     from sleek.dsl.block_mask import (
         emit_doc_block_csr_bwd_pack_ptx,
         emit_doc_block_csr_bwd_rank_ptx,
@@ -561,8 +820,8 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
             }
         )
 
-    # 1. decode_2d pure-PTX helpers (15 kernels) + Mamba-2 / Conv1d / EMA decode step kernels
-    d2_rep = decode_2d.compile_all_decode_2d_ptx(targets=(target,))
+    # 1. decode_2d pure-PTX helpers (all 18 Phase-2B + R109-v3 kernels) + Mamba-2 / Conv1d / EMA decode steps
+    d2_rep = decode_2d.compile_all_decode_2d_v3_ptx(targets=(target,))
     for kname, per_t in d2_rep.items():
         st = per_t[target]
         assert int(st["stack_bytes"]) == 0, (kname, st)
@@ -621,8 +880,10 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
             ),
         )
 
-    # 2. hnet-repro pure-PTX helpers (26 base + full BF16/FP32 bwd matrix) + chunk/doc-mask ops
-    hr_ptx = mdl_mod.load_hnet_repro_modules()["ptx_helpers"]
+    # 2. hnet-repro pure-PTX helpers (base + full BF16/FP32 bwd + 16 Mamba-2 v3 kernels) + chunk/doc-mask ops
+    hr_mods = mdl_mod.load_hnet_repro_modules()
+    hr_ptx = hr_mods["ptx_helpers"]
+    hr_mb = hr_mods["mamba2_block"]
     hr_rep = hr_ptx.compile_all_hnet_ptx_helpers(targets=(target,))
     for kname, st in hr_rep[target].items():
         assert int(st["stack_bytes"]) == 0, (kname, st)
@@ -634,6 +895,21 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
                 "stack_bytes": 0,
                 "smem_bytes": int(st["smem_bytes"]),
                 "cubin_bytes": int(st.get("cubin_bytes", 0)),
+                "fence_lint": "pass",
+            }
+        )
+    m2v3_rep = hr_mb.compile_all_mamba2_v3_ptx(targets=(target,), include_fallbacks=True)
+    for kname, per_t in m2v3_rep.items():
+        st = per_t[target]
+        assert int(st["stack_bytes"]) == 0, (kname, st)
+        compiled_log.append(
+            {
+                "name": f"mamba2_v3/{kname}",
+                "target": target,
+                "regs": int(st["regs"]),
+                "stack_bytes": 0,
+                "smem_bytes": int(st["smem_bytes"]),
+                "cubin_bytes": int(st["cubin_bytes"]),
                 "fence_lint": "pass",
             }
         )
@@ -667,24 +943,7 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
     _compile_one("block_mask/doc_block_csr_bwd_rank", emit_doc_block_csr_bwd_rank_ptx(target))
     _compile_one("block_mask/doc_block_csr_bwd_pack", emit_doc_block_csr_bwd_pack_ptx(target))
 
-    # GQA backward dKV fold PTX cubin
-    k_gqa, cub_gqa, st_gqa, ptx_gqa = compile_gqa_fold_dkv_cubin(target, False)
-    v_gqa = sleek_ptx_mod.verdict(sleek_ptx_mod.lint_text(ptx_gqa))
-    assert v_gqa in ("pass", "vacuous"), f"fence_lint failed for {k_gqa}: {v_gqa}"
-    assert int(st_gqa.get("stack_bytes", 0)) == 0, (k_gqa, st_gqa)
-    compiled_log.append(
-        {
-            "name": f"attn/{k_gqa}",
-            "target": target,
-            "regs": int(st_gqa.get("regs", 0)),
-            "stack_bytes": 0,
-            "smem_bytes": int(st_gqa.get("smem_bytes", 0)),
-            "cubin_bytes": len(cub_gqa),
-            "fence_lint": v_gqa,
-        }
-    )
-
-    # 3. looped-hnet-smol/model.py r104_* custom_vjp pure-PTX helpers (BF16 + FP32)
+    # 3. looped-hnet-smol/model.py r104_* + R109-v3 custom_vjp pure-PTX helpers (BF16 + FP32)
     r104_emitters: list[tuple[str, str]] = [
         mdl_mod._gather_rope_by_pos_ptx(target),
         mdl_mod._compose_byte_offsets_ptx(target),
@@ -724,6 +983,22 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
                 )
     for kname, ptx_src in r104_emitters:
         _compile_one(f"r104_model/{kname}", ptx_src)
+
+    mv3_rep = mdl_mod.compile_all_model_v3_ptx(targets=(target,))
+    for kname, per_t in mv3_rep.items():
+        st = per_t[target]
+        assert int(st["stack_bytes"]) == 0, (kname, st)
+        compiled_log.append(
+            {
+                "name": f"r109_model_v3/{kname}",
+                "target": target,
+                "regs": int(st.get("registers", 0)),
+                "stack_bytes": 0,
+                "smem_bytes": 0,
+                "cubin_bytes": 0,
+                "fence_lint": "pass",
+            }
+        )
 
     return compiled_log
 
@@ -806,9 +1081,19 @@ def build_bundle(
     val_slice_bytes: int = DEFAULT_VAL_SLICE_BYTES,
     v2_crossover: bool = False,
     v2_recipe: Mapping[str, Any] | None = None,
+    mode: str = "legacy",
+    v3_depth_mode: str = "causal_pchunk_depth",
+    v3_overrides: Mapping[str, Any] | None = None,
+    v3_mcap_ratio: float = 1.25,
+    target_bytes: int = B200_V3_TARGET_BYTES,
+    act_grad_dtype: str = "bfloat16",
+    enable_pdl: bool = True,
+    pin_core_l2: bool = True,
 ) -> dict[str, Any]:
     """Build the complete air-gapped ``sm_100f`` bundle locally on CPU (``$0.00`` Modal spend)."""
     _assert_zero_torch("build_bundle start")
+    if mode not in MODAL_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}; expected one of {MODAL_MODES}")
     t0 = time.perf_counter()
 
     if bundle_dir.exists():
@@ -844,12 +1129,34 @@ def build_bundle(
             exps_total_bytes += sz
             exps_files_logged.append({"rel": f"{dirname}/{fn}", "bytes": sz})
 
-    # 3. Stage compact REAL-byte corpora slices + bpe_mixed_v8192.json
+    # 3. Stage REAL-byte corpora slices + tokenizer (V=16384 for v3 modes, V=8192 for legacy/v2)
+    if mode == "gate1_opt":
+        eff_tok = BPE_V16384_FILE
+        eff_train_b = min(int(train_slice_bytes), 4 * 1024 * 1024)
+        eff_val_b = min(int(val_slice_bytes), 256 * 1024)
+        eff_dom_b = 128 * 1024
+        eff_enw_b = 128 * 1024
+    elif mode == "crossover_v3":
+        eff_tok = BPE_V16384_FILE
+        eff_train_b = max(int(target_bytes) + 8_000_000, int(train_slice_bytes))
+        eff_val_b = max(B200_V3_EVAL_BYTES, int(val_slice_bytes))
+        eff_dom_b = B200_V3_EVAL_BYTES
+        eff_enw_b = B200_V3_EVAL_BYTES
+    else:
+        eff_tok = _TOKENIZER_FILE
+        eff_train_b = int(train_slice_bytes)
+        eff_val_b = int(val_slice_bytes)
+        eff_dom_b = DEFAULT_DOMAIN_VAL_SLICE_BYTES
+        eff_enw_b = DEFAULT_ENWIK8_VAL_SLICE_BYTES
+
     corpora_meta = _stage_corpora_slices(
         corpora_dir,
         corpora_dst,
-        train_slice_bytes=train_slice_bytes,
-        val_slice_bytes=val_slice_bytes,
+        train_slice_bytes=eff_train_b,
+        val_slice_bytes=eff_val_b,
+        domain_val_slice_bytes=eff_dom_b,
+        enwik8_val_slice_bytes=eff_enw_b,
+        tokenizer_file=eff_tok,
     )
 
     # 4. Precompile ALL sm_100f PTX cubins + dynamic_doc_attention + AutogradStep + AdamW on CPU
@@ -878,21 +1185,92 @@ def build_bundle(
     variant_precompile_log: list[dict[str, Any]] = []
     attn_meta: dict[str, Any] = {}
     ptx_log: list[dict[str, Any]] = []
+    clc_gemm_log: dict[str, Any] = {}
+    mxfp8_log: list[str] = []
+
+    def _precompile_step_and_opt(
+        label: str,
+        cfg: Any,
+        *,
+        bs: int,
+        ag_dt: str,
+        with_opt: bool = True,
+    ) -> None:
+        tv0 = time.perf_counter()
+        mdl = mdl_mod.LoopedHNetSmolModel(cfg)
+        p_specs = mdl.param_specs(dtype="bfloat16")
+        b_specs = mdl.batch_specs(batch_size=int(bs), use_embedding_segments=True)
+        loss_fn = mdl.make_loss_fn(
+            batch_size=int(bs),
+            dtype="bfloat16",
+            use_embedding_segments=True,
+            return_aux=True,
+        )
+        all_specs = {**b_specs, **p_specs}
+        arg_names = list(all_specs.keys())
+        p_set = set(p_specs.keys())
+        argnums = tuple(i for i, nm in enumerate(arg_names) if nm in p_set) if with_opt else ()
+
+        def _pos_fn(*args: Any) -> Any:
+            return loss_fn(**dict(zip(arg_names, args, strict=True)))
+
+        step = ag.value_and_grad(
+            _pos_fn,
+            specs=all_specs,
+            argnums=argnums,
+            name=f"pre_{label}",
+            optimize=True,
+            act_grad_dtype=str(ag_dt),
+        )
+        grad_specs = step.precompile(target, micro_steps=1, allow_spill=False)
+        n_opt = 0
+        if with_opt:
+            opt_cache = ag.AdamW.precompile_kernels(
+                p_specs,
+                grad_specs=grad_specs,
+                target=target,
+                max_grad_norm=float(cfg.max_grad_norm),
+                master_weights=True,
+                stochastic_rounding=False,
+                allow_spill=False,
+            )
+            n_opt = len(opt_cache)
+        dt_v = round(time.perf_counter() - tv0, 2)
+        variant_precompile_log.append(
+            {
+                "variant": label,
+                "name": cfg.name,
+                "batch_size": int(bs),
+                "act_grad_dtype": str(ag_dt),
+                "with_opt": bool(with_opt),
+                "unique_params": cfg.parameter_count(),
+                "theoretical_mflops_per_byte": round(cfg.flops_per_byte()["mflops_per_byte"], 3),
+                "actual_gpu_mflops_per_byte": round(cfg.actual_gpu_flops_per_byte()["mflops_per_byte"], 3),
+                "adamw_kernels": n_opt,
+                "elapsed_s": dt_v,
+            }
+        )
+        print(
+            f"  -> {label:<28s} BS={bs:<2d} ag_dt={ag_dt:<8s} ({cfg.parameter_count() / 1e6:5.2f}M) "
+            f"precompiled in {dt_v:.2f}s",
+            flush=True,
+        )
 
     try:
         import model as mdl_mod
-        import sleek
         import sleek.autograd as ag
         import sleek.ptx as ptx_rt
         import sleek_ptx as sleek_ptx_mod
         from sleek.dsl.attention import AttentionVariant
 
+        import sleek
+
         _clear_sleek_compile_caches()
 
-        print(f"[PRECOMPILE 1/3] Compiling pure-PTX kernels for {target} (0 B spills, fence_lint)...", flush=True)
+        print(f"[PRECOMPILE 1/3] Compiling pure-PTX kernels (base + R109-v3) for {target}...", flush=True)
         ptx_log = _precompile_all_pure_ptx(target)
 
-        print(f"[PRECOMPILE 2/3] Compiling dynamic_doc_attention (head_dim=128, fwd + 3-kernel bwd) for {target}...", flush=True)
+        print(f"[PRECOMPILE 2/3] Compiling dynamic_doc_attention (head_dim=128) for {target}...", flush=True)
         attn_variant = AttentionVariant(
             name="hnet_dyn_doc_d128_c",
             head_dim=128,
@@ -915,48 +1293,98 @@ def build_bundle(
             "bwd_stack_bytes": int(bwd_art.stack_bytes or 0),
         }
 
-        active_variants = B200_V2_CROSSOVER_VARIANTS if v2_crossover else B200_ISO_FLOP_VARIANTS
-        print(
-            f"[PRECOMPILE 3/3] Precompiling AutogradStep + AdamW kernels for all {len(active_variants)} "
-            f"b200_60m Iso-FLOP variants (BS={batch_size}, target={target}, v2_crossover={v2_crossover})...",
-            flush=True,
-        )
-        for variant in active_variants:
-            tv0 = time.perf_counter()
-            cfg = _build_b200_variant_config(variant, batch_size=batch_size, steps=steps, v2_recipe=v2_recipe)
-            mdl = mdl_mod.LoopedHNetSmolModel(cfg)
-            step = mdl.build_step(
-                batch_size=int(batch_size),
-                dtype="bfloat16",
-                use_embedding_segments=True,
-                return_aux=True,
-            )
-            grad_specs = step.precompile(target, micro_steps=1, allow_spill=False)
-            opt_cache = ag.AdamW.precompile_kernels(
-                mdl.param_specs(dtype="bfloat16"),
-                grad_specs=grad_specs,
-                target=target,
-                max_grad_norm=float(cfg.max_grad_norm),
-                master_weights=True,
-                stochastic_rounding=False,
-                allow_spill=False,
-            )
-            dt_v = round(time.perf_counter() - tv0, 2)
-            variant_precompile_log.append(
-                {
-                    "variant": variant,
-                    "name": cfg.name,
-                    "unique_params": cfg.parameter_count(),
-                    "mflops_per_byte": round(cfg.flops_per_byte()["mflops_per_byte"], 3),
-                    "adamw_kernels": len(opt_cache),
-                    "elapsed_s": dt_v,
-                }
-            )
+        if mode == "gate1_opt":
             print(
-                f"  -> {variant:<18s} ({cfg.parameter_count() / 1e6:5.2f}M, "
-                f"{cfg.flops_per_byte()['mflops_per_byte']:.2f} MFLOP/B) precompiled in {dt_v:.2f}s",
+                f"[PRECOMPILE 3/3] Gate 1 Opt: static + CLC GEMMs, MXFP8 byte-proj, BS={GATE1_OPT_BATCH_SIZES} "
+                f"fp32/bf16 act_grad graphs for {target}...",
                 flush=True,
             )
+            gemm_prog = _make_gate1_bf16_gemm_program()
+            k_static = sleek.compile(gemm_prog, target=target, pins=None, allow_spill=False)
+            k_clc = sleek.compile(
+                gemm_prog, target=target, pins={"tcgen05.tile_schedule": "clc"}, allow_spill=False
+            )
+            clc_gemm_log = {
+                "static_name": k_static.name,
+                "clc_name": k_clc.name,
+                "clc_pins": {"tcgen05.tile_schedule": "clc"},
+                "shapes_per_bs": {str(bs): _gate1_clc_gemm_shapes(bs) for bs in GATE1_OPT_BATCH_SIZES},
+            }
+            hr_mb = mdl_mod.load_hnet_repro_modules()["mamba2_block"]
+            for pname, prog in hr_mb.mxfp8_linear_programs().items():
+                sleek.compile(prog, target=target, allow_spill=False)
+                mxfp8_log.append(pname)
+
+            for bs in GATE1_OPT_BATCH_SIZES:
+                c_base = _build_b200_v3_config(
+                    "looped_hnet1_smol_v3",
+                    batch_size=bs,
+                    steps=20,
+                    v3_depth_mode=v3_depth_mode,
+                    v3_overrides=v3_overrides,
+                    m_cap_ratio=1.5,
+                )
+                _precompile_step_and_opt(f"gate1_bs{bs}_base_fp32", c_base, bs=bs, ag_dt="float32")
+                _precompile_step_and_opt(f"gate1_bs{bs}_bf16", c_base, bs=bs, ag_dt="bfloat16")
+                c_m125 = _build_b200_v3_config(
+                    "looped_hnet1_smol_v3",
+                    batch_size=bs,
+                    steps=20,
+                    v3_depth_mode=v3_depth_mode,
+                    v3_overrides=v3_overrides,
+                    m_cap_ratio=1.25,
+                )
+                _precompile_step_and_opt(f"gate1_bs{bs}_mcap125", c_m125, bs=bs, ag_dt="bfloat16")
+                c_mx = _build_b200_v3_config(
+                    "looped_hnet1_smol_v3",
+                    batch_size=bs,
+                    steps=20,
+                    v3_depth_mode=v3_depth_mode,
+                    v3_overrides=v3_overrides,
+                    m_cap_ratio=1.25,
+                    use_mxfp8_byte_proj=True,
+                )
+                _precompile_step_and_opt(f"gate1_bs{bs}_mxfp8", c_mx, bs=bs, ag_dt="bfloat16")
+                c_bpe = _build_b200_v3_config("bpe_smol", batch_size=bs, steps=20)
+                _precompile_step_and_opt(f"gate1_bs{bs}_bpe16k", c_bpe, bs=bs, ag_dt="bfloat16")
+        elif mode == "crossover_v3":
+            byte_steps = max(1, round(float(target_bytes) / float(int(batch_size) * 2048)))
+            print(
+                f"[PRECOMPILE 3/3] Crossover v3: 3 LR-matched models (BS={batch_size}, ag_dt={act_grad_dtype}, "
+                f"r_test={B200_V3_R_TEST_VALUES}) for {target}...",
+                flush=True,
+            )
+            for variant in B200_V3_CROSSOVER_VARIANTS:
+                cfg = _build_b200_v3_config(
+                    variant,
+                    batch_size=batch_size,
+                    steps=byte_steps,
+                    v3_depth_mode=v3_depth_mode,
+                    v3_overrides=v3_overrides,
+                    m_cap_ratio=v3_mcap_ratio,
+                )
+                _precompile_step_and_opt(f"v3_{variant}", cfg, bs=batch_size, ag_dt=act_grad_dtype)
+                if variant == "looped_hnet1_smol_v3":
+                    mdl_v3 = mdl_mod.LoopedHNetSmolModel(cfg)
+                    for rv in B200_V3_R_TEST_VALUES:
+                        em = mdl_v3.build_eval_model_with_depth(int(rv), include_z_loss=False)
+                        _precompile_step_and_opt(
+                            f"v3_looped_eval_r{rv}",
+                            em.cfg,
+                            bs=batch_size,
+                            ag_dt=act_grad_dtype,
+                            with_opt=False,
+                        )
+        else:
+            active_variants = B200_V2_CROSSOVER_VARIANTS if v2_crossover else B200_ISO_FLOP_VARIANTS
+            print(
+                f"[PRECOMPILE 3/3] Precompiling AutogradStep + AdamW kernels for all {len(active_variants)} "
+                f"b200_60m Iso-FLOP variants (BS={batch_size}, target={target}, v2_crossover={v2_crossover})...",
+                flush=True,
+            )
+            for variant in active_variants:
+                cfg = _build_b200_variant_config(variant, batch_size=batch_size, steps=steps, v2_recipe=v2_recipe)
+                _precompile_step_and_opt(variant, cfg, bs=batch_size, ag_dt="float32")
 
         # 5. Stage dereferenced sleek + _native*.so + sleek_ptx
         sleek_src = Path(ptx_rt.__file__).resolve().parent
@@ -996,13 +1424,29 @@ def build_bundle(
     )
 
     elapsed_s = round(time.perf_counter() - t0, 2)
+    schema_by_mode = {
+        "gate1_opt": "r109-modal-bundle-gate1-opt-v3",
+        "crossover_v3": "r109-modal-bundle-crossover-v3",
+        "legacy": ("r107-modal-bundle-v2" if v2_crossover else "r104-modal-bundle-v1"),
+    }
     meta: dict[str, Any] = {
-        "schema": "r107-modal-bundle-v2" if v2_crossover else "r104-modal-bundle-v1",
+        "schema": schema_by_mode[mode],
+        "mode": mode,
         "target": str(target),
         "v2_crossover": bool(v2_crossover),
         "v2_recipe": dict(v2_recipe or {}),
+        "v3_config": {
+            "depth_mode": str(v3_depth_mode),
+            "overrides": dict(v3_overrides or {}),
+            "m_cap_ratio": float(v3_mcap_ratio),
+            "target_bytes": int(target_bytes),
+            "act_grad_dtype": str(act_grad_dtype),
+            "enable_pdl": bool(enable_pdl),
+            "pin_core_l2": bool(pin_core_l2),
+        },
         "batch_size": int(batch_size),
         "steps_default": int(steps),
+        "tokenizer_file": eff_tok,
         "dsl_version": dsl_version,
         "git_sha_sleek": _current_git_sha(SLEEK_REPO),
         "git_sha_experiments": _current_git_sha(EXP_ROOT),
@@ -1016,6 +1460,8 @@ def build_bundle(
         "kernel_cache": kernel_cache_meta,
         "pure_ptx_count": len(ptx_log),
         "pure_ptx_kernels": ptx_log,
+        "clc_gemm_precompiled": clc_gemm_log,
+        "mxfp8_programs_precompiled": mxfp8_log,
         "dynamic_doc_attention": attn_meta,
         "variants_precompiled": variant_precompile_log,
         "estimated_upload_bytes": upload_bytes,
@@ -1024,7 +1470,7 @@ def build_bundle(
     (bundle_dir / "bundle_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     _assert_zero_torch("build_bundle end")
     print(
-        f"[PRECOMPILE DONE] Bundle -> {bundle_dir} in {elapsed_s:.1f}s | "
+        f"[PRECOMPILE DONE] mode={mode} Bundle -> {bundle_dir} in {elapsed_s:.1f}s | "
         f"{kernel_cache_meta['cubin_files']} cubins + {kernel_cache_meta['aot_so_files']} AOT .so "
         f"({kernel_cache_meta['gzip_bytes'] / (1 << 20):.2f} MiB gz) | "
         f"exps={exps_total_bytes / 1024:.1f} KiB | "
@@ -1129,46 +1575,65 @@ def _install_ptxas_guard(airgap_info: dict[str, Any]) -> None:
 
 
 def _evaluate_paired_split(
-    trainer: Any,
+    trainer_or_fn: Any,
     model: Any,
     batches: Sequence[Any],
     *,
     is_byte: bool,
 ) -> dict[str, Any]:
-    """Evaluate held-out Cartesia normalized BPB + eval_step latency via captured ``CUDAGraph``."""
-    import sleek
+    """Evaluate held-out Cartesia normalized BPB + all-batch masked ``RouterHealthAccumulator`` stats."""
+    import diagnostics as diag
     from data_pipeline import compute_bpb
 
-    if not batches:
-        return {"bpb": None, "lm_loss": None, "eval_batches": 0, "eval_step_ms": None}
+    import sleek
 
-    prepared = [model.prepare_batch_numpy(pb, use_embedding_segments=True) for pb in batches]
+    if not batches:
+        return {"bpb": None, "lm_loss": None, "eval_batches": 0, "eval_step_ms": None, "router_health": None}
+
+    cfg = model.cfg
+    target_ratios = [float(st.target_ratio) for st in cfg.stages] if cfg.stages else None
+    acc = diag.RouterHealthAccumulator(target_ratios=target_ratios)
+
+    eval_call = (
+        (lambda b_np: trainer_or_fn.eval_step(b_np, return_aux=True))
+        if hasattr(trainer_or_fn, "eval_step")
+        else trainer_or_fn
+    )
+    prepared = [
+        model.prepare_batch_numpy(pb, use_embedding_segments=True, training=False) for pb in batches
+    ]
     total_nats = 0.0
     total_valid_tokens = 0
     total_raw_bytes = 0
     step_ms: list[float] = []
-    last_aux: dict[str, np.ndarray] = {}
 
     for idx, (pb, b_np) in enumerate(zip(batches, prepared, strict=True)):
         if pb.n_valid_tokens <= 0 or pb.n_raw_bytes <= 0:
             continue
         sleek.cuda.synchronize()
         t0 = time.perf_counter()
-        loss_val, aux = trainer.eval_step(b_np, return_aux=True)
+        loss_val, aux = eval_call(b_np)
         sleek.cuda.synchronize()
         dt_ms = (time.perf_counter() - t0) * 1000.0
         # Exclude first eval_step (captures eval_graph) from steady-state eval_step_ms if > 1 batch
         if idx > 0 or len(prepared) == 1:
             step_ms.append(dt_ms)
-        lm_loss = float(np.asarray(aux["lm_loss"]).reshape(-1)[0]) if "lm_loss" in aux else float(loss_val)
+        lm_key = "lm_loss_main" if "lm_loss_main" in aux else "lm_loss"
+        lm_loss = float(np.asarray(aux[lm_key]).reshape(-1)[0]) if lm_key in aux else float(loss_val)
         assert math.isfinite(lm_loss), f"Non-finite eval lm_loss={lm_loss}"
         total_nats += lm_loss * float(pb.n_valid_tokens)
         total_valid_tokens += int(pb.n_valid_tokens)
         total_raw_bytes += int(pb.n_raw_bytes)
-        last_aux = aux
+        # All-batch masked accumulation strictly passing doc_id (fixes padded-tail bug!)
+        acc.update(
+            aux,
+            doc_id=b_np.get("doc_id", pb.doc_id),
+            weight=float(pb.n_valid_tokens),
+        )
 
     mean_nll = total_nats / float(max(1, total_valid_tokens))
     bpb = compute_bpb(mean_nll, n_valid_tokens=total_valid_tokens, n_raw_bytes=total_raw_bytes)
+    router_health = acc.finalize()
     return {
         "bpb": round(float(bpb), 5),
         "lm_loss_nats": round(float(mean_nll), 5),
@@ -1177,7 +1642,62 @@ def _evaluate_paired_split(
         "eval_batches": len(prepared),
         "eval_step_ms": round(float(statistics.median(step_ms)), 3) if step_ms else None,
         "mode": "byte" if is_byte else "bpe",
-        "last_aux": last_aux,
+        "router_health": router_health,
+    }
+
+
+def _interpolate_modal_curve(points: Sequence[tuple[float, float]], target_x: float) -> float | None:
+    pts = [(float(x), float(y)) for x, y in points if math.isfinite(x) and math.isfinite(y)]
+    if not pts:
+        return None
+    pts.sort(key=lambda t: t[0])
+    if target_x <= pts[0][0]:
+        return pts[0][1]
+    if target_x >= pts[-1][0]:
+        return pts[-1][1]
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        if x0 <= target_x <= x1:
+            if abs(x1 - x0) <= 1e-12:
+                return y1
+            alpha = (target_x - x0) / (x1 - x0)
+            return y0 + alpha * (y1 - y0)
+    return pts[-1][1]
+
+
+def _compute_modal_iso_checkpoints(
+    variant_results: Mapping[str, Any],
+    *,
+    x_key: str,
+    x_scale: float = 1.0,
+    unit: str = "",
+) -> dict[str, Any]:
+    curves: dict[str, list[tuple[float, float]]] = {}
+    max_xs: list[float] = []
+    for variant, rec in variant_results.items():
+        pts: list[tuple[float, float]] = []
+        for snap in rec.get("val_curve", ()):
+            xv = snap.get(x_key)
+            yv = snap.get("mixed_val_bpb")
+            if xv is not None and yv is not None:
+                pts.append((float(xv) / float(x_scale), float(yv)))
+        if pts:
+            curves[variant] = pts
+            max_xs.append(pts[-1][0])
+    if not max_xs:
+        return {"x_key": x_key, "unit": unit, "common_max_x": None, "matched_grid": [], "by_variant": {}}
+    x_common = min(max_xs)
+    grid = [round(x_common * frac, 4) for frac in (0.25, 0.50, 0.75, 1.00)]
+    return {
+        "x_key": x_key,
+        "unit": unit,
+        "common_max_x": round(x_common, 4),
+        "matched_grid": grid,
+        "by_variant": {
+            v: {f"{x:.4f}{unit}": _interpolate_modal_curve(pts, x) for x in grid}
+            for v, pts in curves.items()
+        },
     }
 
 
@@ -1192,8 +1712,8 @@ def _run_b200_part_a_iso_flop(
 ) -> dict[str, Any]:
     """Part A: Scaled-up ``b200_60m`` Iso-FLOP training & held-out multi-domain BPB."""
     import data_pipeline as dp
-    import diagnostics as diag
     import model as mdl_mod
+
     import sleek
 
     active_variants = B200_V2_CROSSOVER_VARIANTS if v2_crossover else B200_ISO_FLOP_VARIANTS
@@ -1299,6 +1819,7 @@ def _run_b200_part_a_iso_flop(
         warmup_n = min(5, max(1, steps // 10))
         curve: list[dict[str, Any]] = []
         val_curve: list[dict[str, Any]] = []
+        f_trajectory: list[dict[str, Any]] = []
         losses_all: list[float] = []
         steady_step_s = 0.0
         steady_steps_counted = 0
@@ -1326,26 +1847,33 @@ def _run_b200_part_a_iso_flop(
                 )
             if step_i in val_eval_steps and step_i < steps:
                 ev_mid = _evaluate_paired_split(trainer, mdl, mixed_ev_batches, is_byte=cfg.is_byte_level)
-                aux_mid = ev_mid.pop("last_aux", {})
-                rh_mid = (
-                    diag.router_health_report(aux_mid, target_ratios=[st.target_ratio for st in cfg.stages])
-                    if (aux_mid and cfg.stages)
-                    else None
-                )
-                s0_mid = rh_mid["stages"].get("s0", {}) if rh_mid else {}
+                rh_mid = ev_mid.get("router_health")
+                s0_mid = rh_mid["stages"].get("s0", {}) if isinstance(rh_mid, dict) else {}
+                b_seen = int(sum(pb.n_raw_bytes for pb in raw_batches[:step_i]))
+                if s0_mid:
+                    f_trajectory.append(
+                        {
+                            "step": step_i,
+                            "bytes_seen": b_seen,
+                            "f_s0": s0_mid.get("boundary_rate_F"),
+                            "overflow_frac_nonempty": s0_mid.get("overflow_frac_nonempty"),
+                            "overflow_frac_full_rows": s0_mid.get("overflow_frac_full_rows"),
+                        }
+                    )
                 val_curve.append(
                     {
                         "step": step_i,
-                        "bytes_seen": int(sum(pb.n_raw_bytes for pb in raw_batches[:step_i])),
+                        "bytes_seen": b_seen,
                         "mixed_val_bpb": ev_mid["bpb"],
                         "f_s0": s0_mid.get("boundary_rate_F"),
-                        "overflow_rate": s0_mid.get("overflow_rate"),
+                        "overflow_rate": s0_mid.get("overflow_frac_nonempty"),
+                        "overflow_frac_full_rows": s0_mid.get("overflow_frac_full_rows"),
                         "lr": round(float(trainer.lr), 7),
                     }
                 )
                 print(
                     f"    [{variant} @ step {step_i:4d}] mixed_val BPB={ev_mid['bpb']:.4f} "
-                    f"F={s0_mid.get('boundary_rate_F')} ovf={s0_mid.get('overflow_rate')}",
+                    f"F={s0_mid.get('boundary_rate_F')} ovf_full={s0_mid.get('overflow_frac_full_rows')}",
                     flush=True,
                 )
 
@@ -1359,19 +1887,47 @@ def _run_b200_part_a_iso_flop(
         for split_key, paired in eval_splits.items():
             ev_batches = paired["byte_batches"] if cfg.is_byte_level else paired["bpe_batches"]
             ev_res = _evaluate_paired_split(trainer, mdl, ev_batches, is_byte=cfg.is_byte_level)
-            last_aux = ev_res.pop("last_aux", {})
+            rh = ev_res.pop("router_health", None)
             val_metrics[split_key] = ev_res
             if split_key == "mixed_val":
                 eval_step_ms_mixed = ev_res["eval_step_ms"]
-                if last_aux:
-                    mixed_router_health = diag.router_health_report(
-                        last_aux,
-                        target_ratios=[st.target_ratio for st in cfg.stages],
-                    )
+                mixed_router_health = rh
+
+        s0_fin = (
+            mixed_router_health["stages"].get("s0", {})
+            if isinstance(mixed_router_health, dict) and "stages" in mixed_router_health
+            else {}
+        )
+        if s0_fin:
+            f_trajectory.append(
+                {
+                    "step": int(steps),
+                    "bytes_seen": int(total_train_bytes),
+                    "f_s0": s0_fin.get("boundary_rate_F"),
+                    "overflow_frac_nonempty": s0_fin.get("overflow_frac_nonempty"),
+                    "overflow_frac_full_rows": s0_fin.get("overflow_frac_full_rows"),
+                }
+            )
+        ovf_full_series = [
+            float(pt["overflow_frac_full_rows"])
+            for pt in f_trajectory
+            if pt.get("overflow_frac_full_rows") is not None
+        ]
+        ovf_ne_series = [
+            float(pt["overflow_frac_nonempty"])
+            for pt in f_trajectory
+            if pt.get("overflow_frac_nonempty") is not None
+        ]
+        peak_midrun_ovf = (
+            max(ovf_full_series)
+            if ovf_full_series
+            else (max(ovf_ne_series) if ovf_ne_series else None)
+        )
 
         summ = trainer.summary()
         pb = cfg.param_count_breakdown()
         fb = cfg.flops_per_byte()
+        afb = cfg.actual_gpu_flops_per_byte()
         bytes_per_sec = (
             (float(total_train_bytes) / float(steps)) / (ms_per_step / 1000.0)
             if ms_per_step > 0.0
@@ -1388,6 +1944,9 @@ def _run_b200_part_a_iso_flop(
             "seq_len": cfg.seq_len,
             "main_seq_len": cfg.main_seq_len,
             "mflops_per_byte": round(fb["mflops_per_byte"], 3),
+            "theoretical_mflops_per_byte": round(fb["mflops_per_byte"], 3),
+            "actual_gpu_mflops_per_byte": round(afb["mflops_per_byte"], 3),
+            "padding_overhead_ratio": round(afb["padding_overhead_ratio"], 3),
             "steps": steps,
             "batch_size": batch_size,
             "total_train_bytes": total_train_bytes,
@@ -1398,6 +1957,7 @@ def _run_b200_part_a_iso_flop(
             "eval_step_ms": eval_step_ms_mixed,
             "cuda_graph": bool(summ["cuda_graph"]),
             "graph_nodes": int(summ["graph_nodes"]) if summ["graph_nodes"] is not None else None,
+            "pdl_edges": int(summ.get("pdl_edges", 0)),
             "total_accounted_bytes": int(summ["total_accounted_bytes"]),
             "total_accounted_mib": round(int(summ["total_accounted_bytes"]) / (1 << 20), 2),
             "params_bytes": int(summ["params_bytes"]),
@@ -1410,6 +1970,10 @@ def _run_b200_part_a_iso_flop(
             "train_loss_end": round(losses_all[-1], 5),
             "training_curve": curve,
             "val_curve": val_curve,
+            "f_trajectory": f_trajectory,
+            "final_overflow_frac_full_rows": s0_fin.get("overflow_frac_full_rows"),
+            "final_overflow_frac_nonempty": s0_fin.get("overflow_frac_nonempty"),
+            "peak_midrun_overflow_frac": peak_midrun_ovf,
             "val_bpb": {k: v["bpb"] for k, v in val_metrics.items()},
             "val_details": val_metrics,
             "router_health": mixed_router_health,
@@ -1471,6 +2035,942 @@ def _run_decode_2d_suite(target_name: str) -> dict[str, Any]:
         flush=True,
     )
     return res
+
+
+class _ModalBatchPrefetcher:
+    """Single-thread background CPU prefetcher for long Modal B200 crossover runs."""
+
+    def __init__(
+        self,
+        sampler: Any,
+        model: Any,
+        *,
+        total_steps: int,
+        depth_rng: np.random.Generator | None = None,
+        byte_skip_rng: np.random.Generator | None = None,
+        maxsize: int = 16,
+    ) -> None:
+        self._sampler = sampler
+        self._model = model
+        self._total = int(total_steps)
+        self._depth_rng = depth_rng
+        self._byte_skip_rng = byte_skip_rng
+        self._q: queue.Queue[Any] = queue.Queue(maxsize=max(4, int(maxsize)))
+        self._stop = threading.Event()
+        self._err: BaseException | None = None
+        self._thread = threading.Thread(target=self._worker, name="modal_v3_prefetch", daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        try:
+            for _ in range(self._total):
+                if self._stop.is_set():
+                    return
+                pb = self._sampler.next_batch()
+                b_np = self._model.prepare_batch_numpy(
+                    pb,
+                    use_embedding_segments=True,
+                    depth_rng=self._depth_rng,
+                    byte_skip_rng=self._byte_skip_rng,
+                    training=True,
+                )
+                while not self._stop.is_set():
+                    try:
+                        self._q.put((pb, b_np), timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:  # noqa: BLE001
+            self._err = exc
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def next_item(self) -> tuple[Any, dict[str, np.ndarray]]:
+        item = self._q.get()
+        if item is None:
+            if self._err is not None:
+                raise self._err
+            raise StopIteration("_ModalBatchPrefetcher exhausted unexpectedly")
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+def _modal_params_to_f32(params: Mapping[str, Any]) -> dict[str, np.ndarray]:
+    from sleek.quant import bf16_u16_to_f32
+
+    out: dict[str, np.ndarray] = {}
+    for k, v in params.items():
+        arr = np.ascontiguousarray(v.cpu().numpy())
+        if str(v.dtype.name) == "bfloat16":
+            out[k] = np.ascontiguousarray(bf16_u16_to_f32(arr), dtype=np.float32)
+        else:
+            out[k] = np.ascontiguousarray(arr, dtype=np.float32)
+    return out
+
+
+def _eval_b200_r_test_sweep(
+    *,
+    base_cfg: Any,
+    params_f32: Mapping[str, np.ndarray],
+    val_batches: Sequence[Any],
+    r_values: Sequence[int],
+    batch_size: int,
+    act_grad_dtype: str = "bfloat16",
+) -> dict[str, Any]:
+    """Run zero-backward ``CUDAGraph`` ``r_test`` sweep on B200 with ``RouterHealthAccumulator``."""
+    import model as mdl_mod
+    import sleek.autograd as ag
+
+    import sleek
+
+    dt_map = {
+        "float32": sleek.float32,
+        "bfloat16": sleek.bfloat16,
+        "float16": sleek.float16,
+        "int32": sleek.int32,
+        "int64": sleek.int64,
+        "uint8": sleek.uint8,
+        "uint16": sleek.uint16,
+    }
+    base_mdl = mdl_mod.LoopedHNetSmolModel(base_cfg)
+    results: dict[str, Any] = {}
+    for rv in r_values:
+        em = base_mdl.build_eval_model_with_depth(int(rv), include_z_loss=False)
+        p_specs = em.param_specs(dtype="bfloat16")
+        b_specs = em.batch_specs(batch_size=int(batch_size), use_embedding_segments=True)
+        loss_fn = em.make_loss_fn(
+            batch_size=int(batch_size),
+            dtype="bfloat16",
+            use_embedding_segments=True,
+            return_aux=True,
+        )
+        all_specs = {**b_specs, **p_specs}
+        arg_names = list(all_specs.keys())
+
+        def _pos_fn(*args: Any, _lf: Any = loss_fn, _an: list[str] = arg_names) -> Any:
+            return _lf(**dict(zip(_an, args, strict=True)))
+
+        step = ag.value_and_grad(
+            _pos_fn,
+            specs=all_specs,
+            argnums=(),
+            name=f"v3_eval_r{rv}",
+            optimize=True,
+            act_grad_dtype=str(act_grad_dtype),
+        )
+        gpu_params = mdl_mod.params_to_cuda(params_f32, p_specs, dtype="bfloat16")
+        batch_slots = {
+            bk: sleek.zeros(*sh, dtype=dt_map[dt_nm], device="cuda") for bk, (sh, dt_nm) in b_specs.items()
+        }
+        runner = step.compile_gpu({**gpu_params, **batch_slots}, device="cuda")
+        captured = False
+
+        def _eval_one(
+            b_np: dict[str, np.ndarray],
+            _runner: Any = runner,
+            _slots: dict[str, Any] = batch_slots,
+            _bkeys: Sequence[str] = tuple(b_specs.keys()),
+        ) -> tuple[float, dict[str, np.ndarray]]:
+            nonlocal captured
+            for bk in _bkeys:
+                _slots[bk].copy_(sleek.from_numpy(np.ascontiguousarray(b_np[bk])))
+            if not captured:
+                _runner.capture_eval_step(warmup=1)
+                captured = True
+            _runner.eval_step()
+            return float(_runner.loss()), _runner.aux_numpy()
+
+        t0 = time.perf_counter()
+        try:
+            ev = _evaluate_paired_split(_eval_one, em, val_batches, is_byte=True)
+        finally:
+            runner.close()
+            del runner, gpu_params, batch_slots
+            gc.collect()
+            sleek.cuda.empty_cache()
+        rh = ev.get("router_health") or {}
+        results[f"r{int(rv)}"] = {
+            "r_test": int(rv),
+            "bpb": ev["bpb"],
+            "eval_step_ms": ev["eval_step_ms"],
+            "eval_wall_s": round(time.perf_counter() - t0, 3),
+            "depth": rh.get("depth"),
+            "s0_router": rh.get("stages", {}).get("s0"),
+            "contraction": rh.get("contraction"),
+        }
+        print(
+            f"    [crossover_v3 r_test={rv:2d}] mixed_val BPB={ev['bpb']} eval={ev['eval_step_ms']}ms",
+            flush=True,
+        )
+    return results
+
+
+def _benchmark_b200_clc_gemms(batch_size: int, target: str) -> dict[str, Any]:
+    """Live B200 A/B benchmark of default ``static`` vs ``tcgen05.tile_schedule=clc`` GEMMs."""
+    import sleek
+
+    gemm_prog = _make_gate1_bf16_gemm_program()
+    k_static = sleek.compile(gemm_prog, target=target, pins=None, allow_spill=False)
+    k_clc = sleek.compile(gemm_prog, target=target, pins={"tcgen05.tile_schedule": "clc"}, allow_spill=False)
+
+    shapes = _gate1_clc_gemm_shapes(batch_size)
+    rows: list[dict[str, Any]] = []
+    tot_static_us = 0.0
+    tot_clc_us = 0.0
+    n_warm = 5
+    n_iters = 25
+
+    for lbl, m, n, k in shapes:
+        a = sleek.zeros(m, k, dtype=sleek.bfloat16, device="cuda")
+        b = sleek.zeros(n, k, dtype=sleek.bfloat16, device="cuda")
+        c_s = sleek.zeros(m, n, dtype=sleek.bfloat16, device="cuda")
+        c_c = sleek.zeros(m, n, dtype=sleek.bfloat16, device="cuda")
+        prep_s = k_static.prepare(a=a, b=b, c=c_s)
+        prep_c = k_clc.prepare(a=a, b=b, c=c_c)
+
+        timings: dict[str, float] = {}
+        for mode_k, prep in (("static", prep_s), ("clc", prep_c)):
+            for _ in range(n_warm):
+                prep()
+            sleek.cuda.synchronize()
+            ev0 = sleek.cuda.Event(enable_timing=True)
+            ev1 = sleek.cuda.Event(enable_timing=True)
+            ev0.record()
+            for _ in range(n_iters):
+                prep()
+            ev1.record()
+            sleek.cuda.synchronize()
+            timings[mode_k] = (float(ev0.elapsed_time(ev1)) * 1000.0) / float(n_iters)
+
+        flops = 2.0 * float(m) * float(n) * float(k)
+        s_us = timings["static"]
+        c_us = timings["clc"]
+        tot_static_us += s_us
+        tot_clc_us += c_us
+        rows.append(
+            {
+                "shape": lbl,
+                "M": m,
+                "N": n,
+                "K": k,
+                "static_us": round(s_us, 2),
+                "clc_us": round(c_us, 2),
+                "speedup_x": round(s_us / max(c_us, 1e-9), 4),
+                "delta_pct": round(100.0 * (c_us - s_us) / max(s_us, 1e-9), 2),
+                "static_tflops": round(flops / max(s_us * 1e6, 1e-9), 2),
+                "clc_tflops": round(flops / max(c_us * 1e6, 1e-9), 2),
+            }
+        )
+        del a, b, c_s, c_c, prep_s, prep_c
+    sleek.cuda.empty_cache()
+
+    return {
+        "batch_size": int(batch_size),
+        "shapes": rows,
+        "total_static_us": round(tot_static_us, 2),
+        "total_clc_us": round(tot_clc_us, 2),
+        "aggregate_speedup_x": round(tot_static_us / max(tot_clc_us, 1e-9), 4),
+        "aggregate_delta_pct": round(100.0 * (tot_clc_us - tot_static_us) / max(tot_static_us, 1e-9), 2),
+    }
+
+
+def run_worker_b200_gate1_opt(
+    bundle_dir: Path,
+    *,
+    seed: int = 109,
+    v3_depth_mode: str | None = None,
+    v3_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Modal Batch 1 (``--mode gate1_opt``): B200 optimization gate (BS=4 & BS=16, CLC A/B, MXFP8, profile_regions)."""
+    meta, airgap = _configure_airgapped_worker(bundle_dir)
+    _install_ptxas_guard(airgap)
+
+    import data_pipeline as dp
+    import decode_2d
+    import model as mdl_mod
+
+    import sleek
+    from sleek import cuda
+
+    t0_all = time.perf_counter()
+    props = cuda.get_device_properties()
+    drv = cuda.driver_version()
+    sm_tag = f"sm_{props.major}{props.minor}"
+    v3_meta = meta.get("v3_config", {})
+    eff_dm = str(v3_depth_mode or v3_meta.get("depth_mode", "causal_pchunk_depth"))
+    eff_ov = dict(v3_overrides if v3_overrides is not None else (v3_meta.get("overrides") or {}))
+    print(
+        f"[B200 GATE1_OPT] GPU: {props.name} ({sm_tag}, {props.total_memory / (1 << 30):.1f} GiB, "
+        f"driver {drv[0]}.{drv[1]}) | target={airgap['target']} | depth={eff_dm} | zero-PyTorch",
+        flush=True,
+    )
+
+    corpora_dir = bundle_dir / "corpora"
+    bpe = dp.load_bpe_tokenizer(BPE_V16384_FILE, corpora_dir=corpora_dir)
+    mixed_train = dp.load_corpus_split("mixed", "train", corpora_dir=corpora_dir)
+
+    by_bs: dict[str, Any] = {}
+    n_warm = 5
+    n_timed = 20
+
+    for bs in GATE1_OPT_BATCH_SIZES:
+        bs_key = f"bs{bs}"
+        byte_sampler = dp.PackedBatchSampler(
+            mixed_train, batch_size=bs, seq_len=2048, bpe=None, seed=seed, shuffle_docs=True
+        )
+        bpe_sampler = dp.PackedBatchSampler(
+            mixed_train, batch_size=bs, seq_len=B200_V3_BPE_SEQ_LEN, bpe=bpe, seed=seed, shuffle_docs=True
+        )
+        pb_byte = byte_sampler.next_batch()
+        pb_bpe = bpe_sampler.next_batch()
+
+        # Exact ablation ladder for Gate 1 Opt
+        arm_defs: list[tuple[str, str, dict[str, Any]]] = [
+            (
+                "base",
+                "looped_hnet1_smol_v3",
+                {"m_cap_ratio": 1.5, "act_grad_dtype": "float32", "enable_pdl": False, "pin_core_l2": False, "use_mxfp8": False},
+            ),
+            (
+                "+pdl",
+                "looped_hnet1_smol_v3",
+                {"m_cap_ratio": 1.5, "act_grad_dtype": "float32", "enable_pdl": True, "pin_core_l2": False, "use_mxfp8": False},
+            ),
+            (
+                "+bf16_actgrad",
+                "looped_hnet1_smol_v3",
+                {"m_cap_ratio": 1.5, "act_grad_dtype": "bfloat16", "enable_pdl": True, "pin_core_l2": False, "use_mxfp8": False},
+            ),
+            (
+                "+l2_persist",
+                "looped_hnet1_smol_v3",
+                {"m_cap_ratio": 1.5, "act_grad_dtype": "bfloat16", "enable_pdl": True, "pin_core_l2": True, "use_mxfp8": False},
+            ),
+            (
+                "+mcap125",
+                "looped_hnet1_smol_v3",
+                {"m_cap_ratio": 1.25, "act_grad_dtype": "bfloat16", "enable_pdl": True, "pin_core_l2": True, "use_mxfp8": False},
+            ),
+            (
+                "bpe_smol_v16384",
+                "bpe_smol",
+                {"m_cap_ratio": 1.25, "act_grad_dtype": "bfloat16", "enable_pdl": True, "pin_core_l2": False, "use_mxfp8": False},
+            ),
+            (
+                "+mxfp8_byte_proj",
+                "looped_hnet1_smol_v3",
+                {"m_cap_ratio": 1.25, "act_grad_dtype": "bfloat16", "enable_pdl": True, "pin_core_l2": True, "use_mxfp8": True},
+            ),
+        ]
+
+        arm_results: dict[str, Any] = {}
+        region_prof_mcap125: dict[str, Any] | None = None
+        stage_log: list[str] = []
+
+        for label, var_name, spec in arm_defs:
+            stage = "init_cfg"
+            stage_log.append(f"{bs_key}/{label}: start")
+            cfg = _build_b200_v3_config(
+                var_name,
+                batch_size=bs,
+                steps=50,
+                v3_depth_mode=eff_dm,
+                v3_overrides=eff_ov,
+                m_cap_ratio=float(spec["m_cap_ratio"]),
+                use_mxfp8_byte_proj=bool(spec["use_mxfp8"]),
+            )
+            mdl = mdl_mod.LoopedHNetSmolModel(cfg)
+            pb_cur = pb_byte if cfg.is_byte_level else pb_bpe
+            b_np = mdl.prepare_batch_numpy(pb_cur, use_embedding_segments=True, training=True)
+
+            trainer = None
+            l2_arena = None
+            primary_exc: BaseException | None = None
+            try:
+                stage = "make_trainer"
+                trainer, l2_arena, l2_meta = _make_modal_trainer(
+                    mdl,
+                    batch_size=bs,
+                    seed=seed,
+                    enable_pdl=bool(spec["enable_pdl"]),
+                    act_grad_dtype=str(spec["act_grad_dtype"]),
+                    pin_core_l2=bool(spec["pin_core_l2"]),
+                    name=f"gate1_{bs_key}_{label}",
+                )
+                sleek.cuda.synchronize()
+                stage_log.append(f"{bs_key}/{label}: make_trainer ok (l2={l2_meta.get('arena_mib', 0)}MiB)")
+                l2_ctx = (
+                    decode_2d.pin_training_core_l2(l2_arena, enabled=True)
+                    if (spec["pin_core_l2"] and l2_arena is not None)
+                    else contextlib.nullcontext()
+                )
+                with l2_ctx:
+                    stage = "verify_graph_parity"
+                    parity = trainer.verify_graph_parity(b_np, strict=True)
+                    sleek.cuda.synchronize()
+                    assert parity.passed and parity.max_abs_diff == 0.0, f"{bs_key}/{label} parity failed: {parity}"
+                    stage_log.append(f"{bs_key}/{label}: parity ok")
+
+                    for wi in range(n_warm):
+                        stage = f"warmup_{wi}"
+                        lv = float(trainer.step(b_np))
+                        assert math.isfinite(lv), f"{bs_key}/{label} non-finite loss={lv}"
+                    sleek.cuda.synchronize()
+                    stage = "timed_step"
+                    t0 = time.perf_counter()
+                    for _ in range(n_timed):
+                        trainer.step(b_np)
+                    sleek.cuda.synchronize()
+                    step_ms = (time.perf_counter() - t0) * 1000.0 / float(n_timed)
+
+                    stage = "eval_step"
+                    trainer.eval_step(b_np, return_aux=True)
+                    sleek.cuda.synchronize()
+                    t_ev = time.perf_counter()
+                    for _ in range(n_timed):
+                        trainer.eval_step(b_np, return_aux=True)
+                    sleek.cuda.synchronize()
+                    eval_ms = (time.perf_counter() - t_ev) * 1000.0 / float(n_timed)
+
+                    if label == "+mcap125" and trainer.runner is not None and hasattr(trainer.runner, "profile_regions"):
+                        stage = "profile_regions"
+                        region_prof_mcap125 = trainer.runner.profile_regions(warmup=3, iters=10)
+                        sleek.cuda.synchronize()
+
+                stage = "summary"
+                summ = trainer.summary()
+                fb = cfg.flops_per_byte()
+                afb = cfg.actual_gpu_flops_per_byte()
+                arm_results[label] = {
+                    "variant": var_name,
+                    "batch_size": int(bs),
+                    "seq_len": int(cfg.seq_len),
+                    "main_seq_len": int(cfg.main_seq_len),
+                    "params_total": int(cfg.parameter_count()),
+                    "theoretical_mflops_per_byte": round(float(fb["mflops_per_byte"]), 3),
+                    "actual_gpu_mflops_per_byte": round(float(afb["mflops_per_byte"]), 3),
+                    "padding_overhead_ratio": round(float(afb["padding_overhead_ratio"]), 3),
+                    "enable_pdl": bool(summ.get("enable_pdl", spec["enable_pdl"])),
+                    "act_grad_dtype": str(summ.get("act_grad_dtype", spec["act_grad_dtype"])),
+                    "pdl_edges": int(summ.get("pdl_edges", 0)),
+                    "l2_persist": l2_meta,
+                    "use_mxfp8_byte_proj": bool(cfg.use_mxfp8_byte_proj),
+                    "m_cap_ratio": float(cfg.m_cap_ratio),
+                    "ms_per_step": round(step_ms, 3),
+                    "eval_step_ms": round(eval_ms, 3),
+                    "bytes_per_sec": round(float(pb_cur.n_raw_bytes) / max(step_ms / 1000.0, 1e-9), 1),
+                    "graph_nodes": int(summ["graph_nodes"]) if summ["graph_nodes"] is not None else None,
+                    "slab_peak_mib": round(int(summ["slab_peak_bytes"]) / float(1 << 20), 2),
+                    "total_accounted_mib": round(int(summ["total_accounted_bytes"]) / float(1 << 20), 2),
+                    "graph_parity": parity.to_dict(),
+                }
+                msg = (
+                    f"  [Gate1 {bs_key} {label:<18s}] {step_ms:6.2f} ms/step | eval={eval_ms:5.2f} ms | "
+                    f"nodes={arm_results[label]['graph_nodes']} | pdl_edges={arm_results[label]['pdl_edges']} | "
+                    f"slab={arm_results[label]['slab_peak_mib']:.1f} MiB | parity=0-bit"
+                )
+                stage_log.append(msg)
+                print(msg, flush=True)
+            except BaseException as exc:
+                primary_exc = exc
+                tb_str = traceback.format_exc()
+                stage_log.append(f"{bs_key}/{label} FAILED at stage={stage}: {type(exc).__name__}: {exc}")
+                raise RuntimeError(
+                    f"Gate1 FAILED at {bs_key}/{label} stage={stage}: {type(exc).__name__}: {exc}\n"
+                    f"--- stage_log ---\n" + "\n".join(stage_log) + f"\n--- original_tb ---\n{tb_str}"
+                ) from exc
+            finally:
+                try:
+                    if trainer is not None:
+                        trainer.close()
+                except Exception as close_exc:
+                    if primary_exc is None:
+                        raise
+                    stage_log.append(f"{bs_key}/{label} close() after error: {close_exc}")
+                del trainer, mdl
+                if l2_arena is not None:
+                    del l2_arena
+                gc.collect()
+                try:
+                    cuda.empty_cache()
+                except Exception as ec_exc:
+                    if primary_exc is None:
+                        raise
+                    stage_log.append(f"{bs_key}/{label} empty_cache() after error: {ec_exc}")
+
+        clc_ab = _benchmark_b200_clc_gemms(bs, str(airgap["target"]))
+        print(
+            f"  [Gate1 {bs_key} +clc_gemm        ] static={clc_ab['total_static_us']:.1f}us "
+            f"clc={clc_ab['total_clc_us']:.1f}us speedup={clc_ab['aggregate_speedup_x']:.3f}x "
+            f"({clc_ab['aggregate_delta_pct']:+.2f}%)",
+            flush=True,
+        )
+
+        by_bs[bs_key] = {
+            "batch_size": int(bs),
+            "arms": arm_results,
+            "clc_gemm_ab": clc_ab,
+            "profile_regions_mcap125": region_prof_mcap125,
+        }
+
+    profiler_tools = {
+        "ncu_available": shutil.which("ncu") is not None,
+        "nsys_available": shutil.which("nsys") is not None,
+        "profile_regions_captured": True,
+    }
+
+    _assert_zero_torch("run_worker_b200_gate1_opt end")
+    airgap["torch_imported"] = "torch" in sys.modules
+    assert airgap["ptxas_invocations"] == 0, f"Unexpected ptxas invocations: {airgap['ptxas_invocations']}"
+
+    return {
+        "schema": "r109-modal-b200-gate1-opt-v3",
+        "mode": "gate1_opt",
+        "gpu": props.name,
+        "sm": sm_tag,
+        "vram_gib": round(props.total_memory / (1 << 30), 2),
+        "driver": f"{drv[0]}.{drv[1]}",
+        "bundle_target": str(meta["target"]),
+        "bundle_kernel_cache_sha256": str(meta["kernel_cache"]["sha256"]),
+        "airgap": airgap,
+        "profiler_tools": profiler_tools,
+        "worker_elapsed_s": round(time.perf_counter() - t0_all, 2),
+        "benchmarks": by_bs,
+        "pass": True,
+    }
+
+
+def run_worker_b200_crossover_v3(
+    bundle_dir: Path,
+    *,
+    batch_size: int = 16,
+    target_bytes: int = B200_V3_TARGET_BYTES,
+    seed: int = 109,
+    v3_depth_mode: str | None = None,
+    v3_overrides: Mapping[str, Any] | None = None,
+    v3_mcap_ratio: float | None = None,
+    enable_pdl: bool | None = None,
+    act_grad_dtype: str | None = None,
+    pin_core_l2: bool | None = None,
+) -> dict[str, Any]:
+    """Modal Batch 2 (``--mode crossover_v3``): 200M-byte strictly causal LR-matched B200 crossover."""
+    meta, airgap = _configure_airgapped_worker(bundle_dir)
+    _install_ptxas_guard(airgap)
+
+    import data_pipeline as dp
+    import decode_2d
+    import model as mdl_mod
+
+    import sleek
+    from sleek import cuda
+
+    t0_all = time.perf_counter()
+    props = cuda.get_device_properties()
+    drv = cuda.driver_version()
+    sm_tag = f"sm_{props.major}{props.minor}"
+    v3_meta = meta.get("v3_config", {})
+    eff_dm = str(v3_depth_mode or v3_meta.get("depth_mode", "causal_pchunk_depth"))
+    eff_ov = dict(v3_overrides if v3_overrides is not None else (v3_meta.get("overrides") or {}))
+    eff_mcap = float(v3_mcap_ratio if v3_mcap_ratio is not None else v3_meta.get("m_cap_ratio", 1.25))
+    eff_pdl = bool(enable_pdl if enable_pdl is not None else v3_meta.get("enable_pdl", True))
+    eff_ag_dt = str(act_grad_dtype or v3_meta.get("act_grad_dtype", "bfloat16"))
+    eff_l2 = bool(pin_core_l2 if pin_core_l2 is not None else v3_meta.get("pin_core_l2", True))
+
+    print(
+        f"[B200 CROSSOVER_V3] GPU: {props.name} ({sm_tag}, {props.total_memory / (1 << 30):.1f} GiB) | "
+        f"target_bytes={target_bytes:,} BS={batch_size} depth={eff_dm} mcap={eff_mcap} "
+        f"pdl={eff_pdl} ag_dt={eff_ag_dt} l2={eff_l2} | zero-PyTorch",
+        flush=True,
+    )
+
+    corpora_dir = bundle_dir / "corpora"
+    bpe = dp.load_bpe_tokenizer(BPE_V16384_FILE, corpora_dir=corpora_dir)
+    mixed_train = dp.load_corpus_split("mixed", "train", corpora_dir=corpora_dir)
+    mixed_val = dp.load_corpus_split("mixed", "val", corpora_dir=corpora_dir)
+
+    domain_val_splits: dict[str, Any] = {}
+    for dom_name in ("fineweb", "nemotron_code", "enwik8"):
+        if (corpora_dir / f"{dom_name}_val.bin").is_file():
+            domain_val_splits[dom_name] = dp.load_corpus_split(dom_name, "val", corpora_dir=corpora_dir)
+
+    t_prep = time.perf_counter()
+    eval_splits: dict[str, dict[str, Any]] = {
+        "mixed_val": dp.build_corpus_eval_batches(
+            mixed_val,
+            bpe=bpe,
+            batch_size=batch_size,
+            seq_len_byte=2048,
+            seq_len_bpe=B200_V3_BPE_SEQ_LEN,
+            max_eval_bytes=B200_V3_EVAL_BYTES,
+        )
+    }
+    for dom_name, dom_split in domain_val_splits.items():
+        eval_splits[f"{dom_name}_val"] = dp.build_corpus_eval_batches(
+            dom_split,
+            bpe=bpe,
+            batch_size=batch_size,
+            seq_len_byte=2048,
+            seq_len_bpe=B200_V3_BPE_SEQ_LEN,
+            max_eval_bytes=B200_V3_EVAL_BYTES,
+        )
+    emp_bpt = float(eval_splits["mixed_val"]["stats"]["bytes_per_token"])
+    byte_steps = max(1, round(float(target_bytes) / float(int(batch_size) * 2048)))
+    bpe_bps_est = float(int(batch_size) * B200_V3_BPE_SEQ_LEN) * emp_bpt
+    bpe_steps = max(1, round(float(target_bytes) / max(bpe_bps_est, 1.0)))
+    data_prep_s = round(time.perf_counter() - t_prep, 2)
+
+    variant_results: dict[str, Any] = {}
+    for variant in B200_V3_CROSSOVER_VARIANTS:
+        n_steps = bpe_steps if variant == "bpe_smol" else byte_steps
+        cfg = _build_b200_v3_config(
+            variant,
+            batch_size=batch_size,
+            steps=n_steps,
+            v3_depth_mode=eff_dm,
+            v3_overrides=eff_ov,
+            m_cap_ratio=eff_mcap,
+            bpe_bpt=emp_bpt,
+        )
+        mdl = mdl_mod.LoopedHNetSmolModel(cfg)
+        fb = cfg.flops_per_byte()
+        afb = cfg.actual_gpu_flops_per_byte()
+
+        sampler = dp.PackedBatchSampler(
+            mixed_train,
+            batch_size=batch_size,
+            seq_len=int(cfg.seq_len),
+            bpe=(None if cfg.is_byte_level else bpe),
+            seed=seed,
+            shuffle_docs=True,
+        )
+        need_depth_rng = (
+            cfg.depth_mode == "random_depth"
+            or (cfg.depth_mode == "ouro_deep_sup" and cfg.ouro_deep_sup_mode == "two_step")
+        )
+        depth_rng = np.random.default_rng(109_001 + int(seed) * 1013) if need_depth_rng else None
+        byte_skip_rng = (
+            np.random.default_rng(109_002 + int(seed) * 1019 + int(cfg.byte_skip_dropout_seed))
+            if (cfg.is_hierarchical and float(cfg.byte_skip_dropout_prob) > 0.0)
+            else None
+        )
+
+        use_l2 = bool(eff_l2 and cfg.is_hierarchical)
+        t_init = time.perf_counter()
+        trainer, l2_arena, l2_meta = _make_modal_trainer(
+            mdl,
+            batch_size=batch_size,
+            seed=seed,
+            enable_pdl=eff_pdl,
+            act_grad_dtype=eff_ag_dt,
+            pin_core_l2=use_l2,
+            name=f"v3_xover_{variant}",
+        )
+        init_s = round(time.perf_counter() - t_init, 2)
+
+        probe_pb = sampler.next_batch()
+        probe_b = mdl.prepare_batch_numpy(probe_pb, use_embedding_segments=True, training=False)
+        parity = trainer.verify_graph_parity(probe_b, strict=True)
+        assert parity.passed and parity.max_abs_diff == 0.0, f"{variant} graph parity failed: {parity}"
+
+        # Reset fresh sampler for deterministic full training pass
+        sampler = dp.PackedBatchSampler(
+            mixed_train,
+            batch_size=batch_size,
+            seq_len=int(cfg.seq_len),
+            bpe=(None if cfg.is_byte_level else bpe),
+            seed=seed,
+            shuffle_docs=True,
+        )
+        eval_interval = max(1, n_steps // 10)
+        val_eval_steps = set(range(eval_interval, n_steps, eval_interval))
+        mixed_ev_batches = (
+            eval_splits["mixed_val"]["byte_batches"]
+            if cfg.is_byte_level
+            else eval_splits["mixed_val"]["bpe_batches"]
+        )
+
+        val_curve: list[dict[str, Any]] = []
+        f_trajectory: list[dict[str, Any]] = []
+        warmup_n = min(10, max(1, n_steps // 20))
+        steady_step_s = 0.0
+        steady_steps_counted = 0
+        train_wall_s = 0.0
+        total_train_bytes = 0
+        total_train_tokens = 0
+        loss_start: float | None = None
+        loss_end: float | None = None
+        saved_params_f32: dict[str, np.ndarray] | None = None
+
+        l2_ctx = (
+            decode_2d.pin_training_core_l2(l2_arena, enabled=True)
+            if (use_l2 and l2_arena is not None)
+            else contextlib.nullcontext()
+        )
+        prefetcher = _ModalBatchPrefetcher(
+            sampler,
+            mdl,
+            total_steps=n_steps,
+            depth_rng=depth_rng,
+            byte_skip_rng=byte_skip_rng,
+            maxsize=16,
+        )
+        xover_exc: BaseException | None = None
+        try:
+            with l2_ctx:
+                for step_i in range(1, n_steps + 1):
+                    pb, b_np = prefetcher.next_item()
+                    t_s0 = time.perf_counter()
+                    loss_val = float(trainer.step(b_np))
+                    dt_s = time.perf_counter() - t_s0
+                    train_wall_s += dt_s
+                    if step_i > warmup_n:
+                        steady_step_s += dt_s
+                        steady_steps_counted += 1
+                    assert math.isfinite(loss_val), f"{variant} step {step_i}: non-finite loss={loss_val}"
+                    if loss_start is None:
+                        loss_start = loss_val
+                    loss_end = loss_val
+                    total_train_bytes += int(pb.n_raw_bytes)
+                    total_train_tokens += int(pb.n_valid_tokens)
+
+                    if step_i in val_eval_steps:
+                        ev_mid = _evaluate_paired_split(
+                            trainer, mdl, mixed_ev_batches, is_byte=cfg.is_byte_level
+                        )
+                        rh_mid = ev_mid.get("router_health") or {}
+                        s0_mid = rh_mid.get("stages", {}).get("s0", {})
+                        if s0_mid:
+                            f_trajectory.append(
+                                {
+                                    "step": step_i,
+                                    "bytes_seen": total_train_bytes,
+                                    "f_s0": s0_mid.get("boundary_rate_F"),
+                                    "overflow_frac_nonempty": s0_mid.get("overflow_frac_nonempty"),
+                                    "overflow_frac_full_rows": s0_mid.get("overflow_frac_full_rows"),
+                                }
+                            )
+                        val_curve.append(
+                            {
+                                "step": step_i,
+                                "bytes_seen": total_train_bytes,
+                                "theoretical_flops_seen": float(total_train_bytes) * float(fb["total"]),
+                                "actual_gpu_flops_seen": float(total_train_bytes) * float(afb["total"]),
+                                "wall_s": round(train_wall_s, 3),
+                                "mixed_val_bpb": ev_mid["bpb"],
+                                "f_s0": s0_mid.get("boundary_rate_F"),
+                                "overflow_frac_nonempty": s0_mid.get("overflow_frac_nonempty"),
+                                "overflow_frac_full_rows": s0_mid.get("overflow_frac_full_rows"),
+                                "lr": round(float(trainer.lr), 7),
+                            }
+                        )
+                        print(
+                            f"    [{variant} @ step {step_i:4d}/{n_steps}] bytes={total_train_bytes / 1e6:5.1f}M "
+                            f"mixed_val BPB={ev_mid['bpb']:.4f} F={s0_mid.get('boundary_rate_F')} "
+                            f"ovf_full={s0_mid.get('overflow_frac_full_rows')}",
+                            flush=True,
+                        )
+
+                sleek.cuda.synchronize()
+                val_metrics: dict[str, Any] = {}
+                mixed_router_health: dict[str, Any] | None = None
+                eval_step_ms_mixed: float | None = None
+                for split_key, paired in eval_splits.items():
+                    ev_batches = paired["byte_batches"] if cfg.is_byte_level else paired["bpe_batches"]
+                    ev_res = _evaluate_paired_split(trainer, mdl, ev_batches, is_byte=cfg.is_byte_level)
+                    rh = ev_res.pop("router_health", None)
+                    val_metrics[split_key] = ev_res
+                    if split_key == "mixed_val":
+                        eval_step_ms_mixed = ev_res["eval_step_ms"]
+                        mixed_router_health = rh
+
+                if variant == "looped_hnet1_smol_v3":
+                    saved_params_f32 = _modal_params_to_f32(trainer.params)
+                summ = trainer.summary()
+        except BaseException as exc:
+            xover_exc = exc
+            raise
+        finally:
+            try:
+                prefetcher.close()
+                trainer.close()
+            except Exception:
+                if xover_exc is None:
+                    raise
+            del trainer, mdl
+            if l2_arena is not None:
+                del l2_arena
+            gc.collect()
+            try:
+                cuda.empty_cache()
+            except Exception:
+                if xover_exc is None:
+                    raise
+
+        s0_fin = (
+            mixed_router_health.get("stages", {}).get("s0", {})
+            if isinstance(mixed_router_health, dict)
+            else {}
+        )
+        if s0_fin:
+            f_trajectory.append(
+                {
+                    "step": n_steps,
+                    "bytes_seen": total_train_bytes,
+                    "f_s0": s0_fin.get("boundary_rate_F"),
+                    "overflow_frac_nonempty": s0_fin.get("overflow_frac_nonempty"),
+                    "overflow_frac_full_rows": s0_fin.get("overflow_frac_full_rows"),
+                }
+            )
+        val_curve.append(
+            {
+                "step": n_steps,
+                "bytes_seen": total_train_bytes,
+                "theoretical_flops_seen": float(total_train_bytes) * float(fb["total"]),
+                "actual_gpu_flops_seen": float(total_train_bytes) * float(afb["total"]),
+                "wall_s": round(train_wall_s, 3),
+                "mixed_val_bpb": val_metrics["mixed_val"]["bpb"],
+                "f_s0": s0_fin.get("boundary_rate_F"),
+                "overflow_frac_nonempty": s0_fin.get("overflow_frac_nonempty"),
+                "overflow_frac_full_rows": s0_fin.get("overflow_frac_full_rows"),
+                "lr": round(float(cfg.min_lr), 7),
+            }
+        )
+
+        ovf_full_vals = [
+            float(pt["overflow_frac_full_rows"])
+            for pt in f_trajectory
+            if pt.get("overflow_frac_full_rows") is not None
+        ]
+        ovf_ne_vals = [
+            float(pt["overflow_frac_nonempty"])
+            for pt in f_trajectory
+            if pt.get("overflow_frac_nonempty") is not None
+        ]
+        peak_midrun_ovf = (
+            max(ovf_full_vals) if ovf_full_vals else (max(ovf_ne_vals) if ovf_ne_vals else None)
+        )
+        ms_per_step = (steady_step_s * 1000.0) / float(max(1, steady_steps_counted))
+        bytes_per_sec = float(total_train_bytes) / max(train_wall_s, 1e-9)
+
+        r_test_sweep: dict[str, Any] | None = None
+        if variant == "looped_hnet1_smol_v3" and saved_params_f32 is not None:
+            print(f"  [crossover_v3] Running r_test sweep {B200_V3_R_TEST_VALUES} on {variant}...", flush=True)
+            r_test_sweep = _eval_b200_r_test_sweep(
+                base_cfg=cfg,
+                params_f32=saved_params_f32,
+                val_batches=mixed_ev_batches,
+                r_values=B200_V3_R_TEST_VALUES,
+                batch_size=batch_size,
+                act_grad_dtype=eff_ag_dt,
+            )
+            del saved_params_f32
+            gc.collect()
+
+        pb_cnt = cfg.param_count_breakdown()
+        rec: dict[str, Any] = {
+            "variant": variant,
+            "name": cfg.name,
+            "unique_params": pb_cnt["total"],
+            "unique_params_m": round(pb_cnt["total"] / 1e6, 3),
+            "effective_transformer_depth": cfg.effective_transformer_depth,
+            "loop_depth": cfg.loop_depth,
+            "depth_mode": cfg.depth_mode,
+            "seq_len": cfg.seq_len,
+            "main_seq_len": cfg.main_seq_len,
+            "peak_lr": float(cfg.peak_lr),
+            "theoretical_mflops_per_byte": round(float(fb["mflops_per_byte"]), 3),
+            "actual_gpu_mflops_per_byte": round(float(afb["mflops_per_byte"]), 3),
+            "padding_overhead_ratio": round(float(afb["padding_overhead_ratio"]), 3),
+            "steps": n_steps,
+            "batch_size": batch_size,
+            "target_train_bytes": int(target_bytes),
+            "total_train_bytes": total_train_bytes,
+            "total_train_tokens": total_train_tokens,
+            "trainer_init_s": init_s,
+            "train_wall_s": round(train_wall_s, 3),
+            "ms_per_step": round(ms_per_step, 3),
+            "train_bytes_per_sec": round(bytes_per_sec, 1),
+            "eval_step_ms": eval_step_ms_mixed,
+            "enable_pdl": bool(summ.get("enable_pdl", eff_pdl)),
+            "act_grad_dtype": str(summ.get("act_grad_dtype", eff_ag_dt)),
+            "pdl_edges": int(summ.get("pdl_edges", 0)),
+            "l2_persist": l2_meta,
+            "cuda_graph": bool(summ["cuda_graph"]),
+            "graph_nodes": int(summ["graph_nodes"]) if summ["graph_nodes"] is not None else None,
+            "total_accounted_mib": round(int(summ["total_accounted_bytes"]) / float(1 << 20), 2),
+            "slab_peak_mib": round(int(summ["slab_peak_bytes"]) / float(1 << 20), 2),
+            "graph_parity": parity.to_dict(),
+            "train_loss_start": round(float(loss_start or 0.0), 5),
+            "train_loss_end": round(float(loss_end or 0.0), 5),
+            "val_curve": val_curve,
+            "f_trajectory": f_trajectory,
+            "final_overflow_frac_full_rows": s0_fin.get("overflow_frac_full_rows"),
+            "final_overflow_frac_nonempty": s0_fin.get("overflow_frac_nonempty"),
+            "peak_midrun_overflow_frac": peak_midrun_ovf,
+            "val_bpb": {k: v["bpb"] for k, v in val_metrics.items()},
+            "val_details": val_metrics,
+            "router_health": mixed_router_health,
+            "r_test_sweep": r_test_sweep,
+            "pass": True,
+        }
+        variant_results[variant] = rec
+        print(
+            f"  [Crossover v3 {variant:<20s}] {rec['unique_params_m']:5.2f}M | "
+            f"{rec['ms_per_step']:6.2f} ms/step | bytes={total_train_bytes / 1e6:5.1f}M | "
+            f"mixed_val BPB={rec['val_bpb'].get('mixed_val')} | ovf_full={rec['final_overflow_frac_full_rows']}",
+            flush=True,
+        )
+
+    iso_checkpoints = {
+        "iso_byte": _compute_modal_iso_checkpoints(variant_results, x_key="bytes_seen", x_scale=1e6, unit="MB"),
+        "iso_actual_gpu_flop": _compute_modal_iso_checkpoints(
+            variant_results, x_key="actual_gpu_flops_seen", x_scale=1e15, unit="PF"
+        ),
+        "iso_wall_clock": _compute_modal_iso_checkpoints(variant_results, x_key="wall_s", x_scale=1.0, unit="s"),
+    }
+
+    _assert_zero_torch("run_worker_b200_crossover_v3 end")
+    airgap["torch_imported"] = "torch" in sys.modules
+    assert airgap["ptxas_invocations"] == 0, f"Unexpected ptxas invocations: {airgap['ptxas_invocations']}"
+
+    return {
+        "schema": "r109-modal-b200-v3-crossover",
+        "mode": "crossover_v3",
+        "gpu": props.name,
+        "sm": sm_tag,
+        "vram_gib": round(props.total_memory / (1 << 30), 2),
+        "driver": f"{drv[0]}.{drv[1]}",
+        "bundle_target": str(meta["target"]),
+        "bundle_kernel_cache_sha256": str(meta["kernel_cache"]["sha256"]),
+        "airgap": airgap,
+        "v3_config": {
+            "depth_mode": eff_dm,
+            "overrides": eff_ov,
+            "m_cap_ratio": eff_mcap,
+            "target_bytes": int(target_bytes),
+            "batch_size": int(batch_size),
+            "enable_pdl": eff_pdl,
+            "act_grad_dtype": eff_ag_dt,
+            "pin_core_l2": eff_l2,
+        },
+        "data_prep_s": data_prep_s,
+        "eval_split_stats": {k: v["stats"] for k, v in eval_splits.items()},
+        "results": variant_results,
+        "iso_checkpoints": iso_checkpoints,
+        "worker_elapsed_s": round(time.perf_counter() - t0_all, 2),
+        "pass": True,
+    }
 
 
 def run_worker_b200(
@@ -1541,6 +3041,7 @@ def run_worker_b300(
 
     import data_pipeline as dp
     import model as mdl_mod
+
     import sleek
     from sleek import cuda
 
@@ -1784,10 +3285,20 @@ def dispatch_modal(
     record_ledger: bool = True,
     v2_crossover: bool = False,
     v2_recipe: Mapping[str, Any] | None = None,
+    mode: str = "legacy",
+    v3_depth_mode: str = "causal_pchunk_depth",
+    v3_overrides: Mapping[str, Any] | None = None,
+    v3_mcap_ratio: float = 1.25,
+    target_bytes: int = B200_V3_TARGET_BYTES,
+    enable_pdl: bool = True,
+    act_grad_dtype: str = "bfloat16",
+    pin_core_l2: bool = True,
 ) -> dict[str, Any]:
     """Dispatch single-container air-gapped Modal B200 / B300 verification under a hard USD cap."""
     import modal  # Lazy import: keeps --dry-run and --precompile-only usable in sleek-dev!
 
+    if mode not in MODAL_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}; expected one of {MODAL_MODES}")
     gpus = _normalize_gpus(gpus)
     if max_usd <= 0.0 or max_usd > HARD_MAX_USD_CEILING:
         raise ValueError(
@@ -1806,10 +3317,15 @@ def dispatch_modal(
             f"Refusing non-portable bundle target={eff_target!r} for Modal {gpus}; "
             "rebuild with `--precompile-only --target sm_100f`"
         )
-    if int(meta.get("batch_size", -1)) != int(batch_size):
+    if mode != "gate1_opt" and int(meta.get("batch_size", -1)) != int(batch_size):
         raise ValueError(
             f"Bundle was precompiled for batch_size={meta.get('batch_size')}, "
             f"but --batch-size={batch_size} was requested; rebuild with `--precompile-only --batch-size {batch_size}`"
+        )
+    if mode in ("gate1_opt", "crossover_v3") and str(meta.get("mode", "legacy")) != mode:
+        raise ValueError(
+            f"Bundle was precompiled for mode={meta.get('mode')!r}, but --mode={mode!r} was requested; "
+            f"rebuild with `--precompile-only --mode {mode}`"
         )
 
     pkg_stage_rel = str(meta.get("pkg_stage_rel", "pkg"))
@@ -1861,8 +3377,12 @@ def dispatch_modal(
     for gpu in gpus:
         rate = PRICES_USD_PER_S[gpu]
         remaining_usd = max_usd - run_spent
-        # Cap B200 at 540s (~$1.13) and B300 at 90s (~$0.225), always bounded strictly by remaining_usd
-        gpu_ceiling_s = 540 if gpu == "B200" else 90
+        if mode == "gate1_opt":
+            gpu_ceiling_s = 180
+        elif mode == "crossover_v3":
+            gpu_ceiling_s = 900
+        else:
+            gpu_ceiling_s = 540 if gpu == "B200" else 90
         eff_timeout = min(gpu_ceiling_s, int(remaining_usd / rate) - 10)
         if eff_timeout < 35:
             raise RuntimeError(
@@ -1870,11 +3390,84 @@ def dispatch_modal(
                 f"remaining=${remaining_usd:.4f}, max=${max_usd:.2f} (eff_timeout={eff_timeout}s < 35s)"
             )
 
-        app = modal.App(
-            f"sleek-{'r107-v2' if v2_crossover else 'r104'}-looped-hnet-smol-{gpu.lower()}"
+        app_tag = (
+            f"r109-{mode.replace('_', '-')}"
+            if mode in ("gate1_opt", "crossover_v3")
+            else ("r107-v2" if v2_crossover else "r104")
         )
+        app = modal.App(f"sleek-{app_tag}-looped-hnet-smol-{gpu.lower()}")
 
-        if gpu == "B200":
+        if gpu == "B200" and mode == "gate1_opt":
+
+            @app.function(
+                gpu="B200",
+                image=img,
+                timeout=eff_timeout,
+                scaledown_window=2,
+                max_containers=1,
+                serialized=True,
+            )
+            def _remote_run(
+                _seed: int = seed,
+                _dm: str = v3_depth_mode,
+                _ov_json: str = json.dumps(dict(v3_overrides or {})),
+            ) -> dict[str, Any]:
+                import json as _json
+                import sys as _sys
+                from pathlib import Path as _P
+
+                _sys.path.insert(0, "/opt/r104_bundle/exps/looped-hnet-smol")
+                import run_modal as _drv
+
+                return _drv.run_worker_b200_gate1_opt(
+                    _P("/opt/r104_bundle"),
+                    seed=_seed,
+                    v3_depth_mode=_dm,
+                    v3_overrides=_json.loads(_ov_json),
+                )
+
+        elif gpu == "B200" and mode == "crossover_v3":
+
+            @app.function(
+                gpu="B200",
+                image=img,
+                timeout=eff_timeout,
+                scaledown_window=2,
+                max_containers=1,
+                serialized=True,
+            )
+            def _remote_run(
+                _bs: int = batch_size,
+                _tb: int = target_bytes,
+                _seed: int = seed,
+                _dm: str = v3_depth_mode,
+                _ov_json: str = json.dumps(dict(v3_overrides or {})),
+                _mc: float = v3_mcap_ratio,
+                _pdl: bool = enable_pdl,
+                _ag: str = act_grad_dtype,
+                _l2: bool = pin_core_l2,
+            ) -> dict[str, Any]:
+                import json as _json
+                import sys as _sys
+                from pathlib import Path as _P
+
+                _sys.path.insert(0, "/opt/r104_bundle/exps/looped-hnet-smol")
+                import run_modal as _drv
+
+                return _drv.run_worker_b200_crossover_v3(
+                    _P("/opt/r104_bundle"),
+                    batch_size=_bs,
+                    target_bytes=_tb,
+                    seed=_seed,
+                    v3_depth_mode=_dm,
+                    v3_overrides=_json.loads(_ov_json),
+                    v3_mcap_ratio=_mc,
+                    enable_pdl=_pdl,
+                    act_grad_dtype=_ag,
+                    pin_core_l2=_l2,
+                )
+
+        elif gpu == "B200":
 
             @app.function(
                 gpu="B200",
@@ -1938,11 +3531,14 @@ def dispatch_modal(
             cost = round(wall_s * rate, 4)
             cum: float | None = None
             if record_ledger:
-                ledger_tag = (
-                    f"R107-{gpu.lower()}:looped-hnet-v2-crossover-{eff_target}"
-                    if v2_crossover
-                    else f"R104-{gpu.lower()}:looped-hnet-smol-{eff_target}"
-                )
+                if mode == "gate1_opt":
+                    ledger_tag = f"R109-{gpu.lower()}:looped-hnet-gate1-opt-{eff_target}"
+                elif mode == "crossover_v3":
+                    ledger_tag = f"R109-{gpu.lower()}:looped-hnet-v3-crossover-{eff_target}"
+                elif v2_crossover:
+                    ledger_tag = f"R107-{gpu.lower()}:looped-hnet-v2-crossover-{eff_target}"
+                else:
+                    ledger_tag = f"R104-{gpu.lower()}:looped-hnet-smol-{eff_target}"
                 cost, cum = _append_ledger(
                     LEDGER_PATH,
                     tag=ledger_tag,
@@ -1968,13 +3564,20 @@ def dispatch_modal(
             res["usd_per_s"] = rate
             res["modal_est_usd"] = cost
             results_by_gpu[gpu] = res
-            out_name = f"modal_{gpu.lower()}_r107_v2.json" if v2_crossover else f"modal_{gpu.lower()}_r104.json"
+            if mode == "gate1_opt":
+                out_name = f"modal_{gpu.lower()}_r109_gate1_opt.json"
+            elif mode == "crossover_v3":
+                out_name = f"modal_{gpu.lower()}_r109_v3_crossover.json"
+            elif v2_crossover:
+                out_name = f"modal_{gpu.lower()}_r107_v2.json"
+            else:
+                out_name = f"modal_{gpu.lower()}_r104.json"
             out_path = RESULTS_DIR / out_name
             out_path.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
             print(f"Saved {gpu} receipt -> {out_path}", flush=True)
 
-    if v2_crossover:
-        return {"results_by_gpu": results_by_gpu, "run_spent_usd": round(run_spent, 4)}
+    if mode in ("gate1_opt", "crossover_v3") or v2_crossover:
+        return {"mode": mode, "results_by_gpu": results_by_gpu, "run_spent_usd": round(run_spent, 4)}
 
     # Automatic 2-way / 3-way SHA-256 parity check
     parity = verify_cross_card_decode_parity(
@@ -2005,6 +3608,238 @@ def dispatch_modal(
 # ---------------------------------------------------------------------------
 
 
+def _run_dry_run_v3(
+    *,
+    mode: str,
+    gpus: list[str],
+    bundle_dir: Path,
+    max_usd: float,
+    batch_size: int,
+    corpora_dir: Path,
+    train_slice_bytes: int,
+    val_slice_bytes: int,
+    target: str,
+    v3_depth_mode: str,
+    v3_overrides: Mapping[str, Any] | None,
+    v3_mcap_ratio: float,
+    target_bytes: int,
+    enable_pdl: bool,
+    act_grad_dtype: str,
+    pin_core_l2: bool,
+) -> dict[str, Any]:
+    """$0.00 CPU validator for Round 109 v3 ``--mode gate1_opt`` and ``--mode crossover_v3``."""
+    _assert_zero_torch(f"run_dry_run_v3({mode}) start")
+    import decode_2d
+    import model as mdl_mod
+    import sleek.ptx as ptx_rt
+    import sleek_ptx as sleek_ptx_mod
+
+    from sleek import dsl
+
+    if target != "sm_100f":
+        raise ValueError(f"Dry-run expected portable sm_100f target, got {target!r}")
+    if max_usd <= 0.0 or max_usd > HARD_MAX_USD_CEILING:
+        raise ValueError(f"--max-usd ${max_usd:.2f} outside allowed (0, ${HARD_MAX_USD_CEILING:.2f}]")
+
+    # Validate v3 configs, strict causality, Blackwell alignment, param_specs, L2 plan & actual FLOPs
+    variant_rows: list[dict[str, Any]] = []
+    if mode == "gate1_opt":
+        check_specs = [
+            ("looped_hnet1_v3_base", "looped_hnet1_smol_v3", 4, 1.5, False),
+            ("looped_hnet1_v3_mcap125_bs4", "looped_hnet1_smol_v3", 4, 1.25, False),
+            ("looped_hnet1_v3_mcap125_bs16", "looped_hnet1_smol_v3", 16, 1.25, False),
+            ("looped_hnet1_v3_mxfp8_bs16", "looped_hnet1_smol_v3", 16, 1.25, True),
+            ("bpe_smol_v16384_bs16", "bpe_smol", 16, 1.25, False),
+        ]
+        # Verify CLC GEMM plan & MXFP8 plans on sm_100f (CPU-only, $0.00!)
+        gemm_prog = _make_gate1_bf16_gemm_program()
+        p_stat = dsl.make_plan(gemm_prog)
+        p_clc = dsl.make_plan(gemm_prog, {"tcgen05.tile_schedule": "clc"})
+        assert p_clc.get("tcgen05.tile_schedule") == "clc"
+        hr_mb = mdl_mod.load_hnet_repro_modules()["mamba2_block"]
+        mxfp8_progs = hr_mb.mxfp8_linear_programs()
+        for prog in mxfp8_progs.values():
+            assert dsl.make_plan(prog) is not None
+        clc_check = {
+            "static_tile_schedule": str(p_stat.get("tile_schedule")),
+            "clc_tile_schedule": str(p_clc.get("tcgen05.tile_schedule")),
+            "mxfp8_programs_planned": sorted(mxfp8_progs.keys()),
+            "batch_sizes": list(GATE1_OPT_BATCH_SIZES),
+        }
+        eff_train_b = min(int(train_slice_bytes), 4 * 1024 * 1024)
+        eff_val_b = min(int(val_slice_bytes), 256 * 1024)
+        eff_dom_b = 128 * 1024
+        eff_enw_b = 128 * 1024
+        est_wall_range = [75.0, 115.0]
+        receipt_target = str(RESULTS_DIR / "modal_b200_r109_gate1_opt.json")
+        planned_steps_byte = 50
+        planned_steps_bpe = 50
+    else:
+        planned_steps_byte = max(1, round(float(target_bytes) / float(int(batch_size) * 2048)))
+        planned_steps_bpe = max(
+            1,
+            round(float(target_bytes) / float(int(batch_size) * B200_V3_BPE_SEQ_LEN * BPE_V16384_MIXED_BPT)),
+        )
+        check_specs = [
+            ("bpe_smol", "bpe_smol", batch_size, v3_mcap_ratio, False),
+            ("hnet1_smol", "hnet1_smol", batch_size, v3_mcap_ratio, False),
+            ("looped_hnet1_smol_v3", "looped_hnet1_smol_v3", batch_size, v3_mcap_ratio, False),
+        ]
+        clc_check = None
+        eff_train_b = max(int(target_bytes) + 8_000_000, int(train_slice_bytes))
+        eff_val_b = max(B200_V3_EVAL_BYTES, int(val_slice_bytes))
+        eff_dom_b = B200_V3_EVAL_BYTES
+        eff_enw_b = B200_V3_EVAL_BYTES
+        est_wall_range = [650.0, 860.0]
+        receipt_target = str(RESULTS_DIR / "modal_b200_r109_v3_crossover.json")
+
+    for lbl, var_name, bs_i, mc_r, use_mx in check_specs:
+        st_n = planned_steps_bpe if var_name == "bpe_smol" else planned_steps_byte
+        c = _build_b200_v3_config(
+            var_name,
+            batch_size=bs_i,
+            steps=st_n,
+            v3_depth_mode=v3_depth_mode,
+            v3_overrides=v3_overrides,
+            m_cap_ratio=mc_r,
+            use_mxfp8_byte_proj=use_mx,
+        )
+        m = mdl_mod.LoopedHNetSmolModel(c)
+        actual_p = sum(math.prod(sh) for sh, _ in m.param_specs(dtype="bfloat16").values())
+        assert actual_p == c.parameter_count(), f"{lbl}: param_specs {actual_p} != {c.parameter_count()}"
+        l2_plan = decode_2d.plan_training_core_l2_residency(c, dtype="bfloat16")
+        fb = c.flops_per_byte()
+        afb = c.actual_gpu_flops_per_byte()
+        variant_rows.append(
+            {
+                "label": lbl,
+                "variant": var_name,
+                "batch_size": int(bs_i),
+                "steps": int(st_n),
+                "vocab_size": int(c.vocab_size),
+                "seq_len": int(c.seq_len),
+                "main_seq_len": int(c.main_seq_len),
+                "depth_mode": c.depth_mode,
+                "peak_lr": float(c.peak_lr),
+                "unique_params": c.parameter_count(),
+                "unique_params_m": round(c.parameter_count() / 1e6, 3),
+                "theoretical_mflops_per_byte": round(float(fb["mflops_per_byte"]), 3),
+                "actual_gpu_mflops_per_byte": round(float(afb["mflops_per_byte"]), 3),
+                "padding_overhead_ratio": round(float(afb["padding_overhead_ratio"]), 3),
+                "fits_b200_l2": bool(l2_plan["per_device"]["b200"]["fits_entire_core_in_l2"]),
+                "core_l2_mib": float(l2_plan["arena_mib"]),
+                "strictly_causal": True,
+            }
+        )
+
+    # Validate corpora slice plan on r109_corpora_300m
+    corpora_plan = _inspect_slice_plan(
+        corpora_dir,
+        train_slice_bytes=eff_train_b,
+        val_slice_bytes=eff_val_b,
+        domain_val_slice_bytes=eff_dom_b,
+        enwik8_val_slice_bytes=eff_enw_b,
+        tokenizer_file=BPE_V16384_FILE,
+    )
+    corpora_bytes = sum(int(x["slice_bytes"]) for x in corpora_plan)
+
+    exps_bytes = 0
+    exps_count = 0
+    for dirname, filenames in _STAGED_EXP_FILES.items():
+        for fn in filenames:
+            fp = EXP_ROOT / dirname / fn
+            if not fp.is_file():
+                raise FileNotFoundError(f"Missing bundle source: {fp}")
+            exps_bytes += fp.stat().st_size
+            exps_count += 1
+
+    sleek_pkg_bytes = _dir_size_bytes(Path(ptx_rt.__file__).resolve().parent, ignore_names=("__pycache__", "_dev"))
+    sleek_ptx_bytes = _dir_size_bytes(Path(sleek_ptx_mod.__file__).resolve().parent)
+    native_so_p = _find_sleek_native_so()
+    rt_so_p = _find_cutlass_runtime_lib()
+    ledger_cum = _read_ledger_cumulative(LEDGER_PATH)
+    rate = PRICES_USD_PER_S["B200"]
+    est_usd = [round(est_wall_range[0] * rate, 4), round(est_wall_range[1] * rate, 4)]
+
+    _assert_zero_torch(f"run_dry_run_v3({mode}) end")
+    report: dict[str, Any] = {
+        "mode": mode,
+        "dry_run": True,
+        "modal_spend_usd": 0.0,
+        "target": target,
+        "gpus": gpus,
+        "max_usd": round(float(max_usd), 2),
+        "batch_size": int(batch_size),
+        "target_bytes": int(target_bytes),
+        "planned_byte_steps": int(planned_steps_byte),
+        "planned_bpe_steps": int(planned_steps_bpe),
+        "v3_config": {
+            "depth_mode": v3_depth_mode,
+            "overrides": dict(v3_overrides or {}),
+            "m_cap_ratio": float(v3_mcap_ratio),
+            "enable_pdl": bool(enable_pdl),
+            "act_grad_dtype": str(act_grad_dtype),
+            "pin_core_l2": bool(pin_core_l2),
+            "r_test_values": list(B200_V3_R_TEST_VALUES),
+        },
+        "torch_imported": "torch" in sys.modules,
+        "sleek_dsl_block": os.environ.get("SLEEK_DSL_BLOCK", ""),
+        "variants": variant_rows,
+        "clc_and_mxfp8_plan": clc_check,
+        "receipt_target": receipt_target,
+        "bundle_manifest": {
+            "bundle_dir": str(bundle_dir),
+            "corpora_dir": str(corpora_dir),
+            "tokenizer_file": BPE_V16384_FILE,
+            "exps_files_count": exps_count,
+            "exps_kib": round(exps_bytes / 1024.0, 1),
+            "sleek_pkg_mib": round((sleek_pkg_bytes + sleek_ptx_bytes) / float(1 << 20), 2),
+            "native_so": native_so_p.name,
+            "libcute_dsl_runtime_mib": round(rt_so_p.stat().st_size / float(1 << 20), 2),
+            "corpora_slices": corpora_plan,
+            "corpora_total_mib": round(corpora_bytes / float(1 << 20), 2),
+        },
+        "cost_estimate": {
+            "gpu": "B200",
+            "rate_usd_per_s": rate,
+            "est_wall_s_range": est_wall_range,
+            "est_usd_range": est_usd,
+            "ledger_cumulative_usd": round(ledger_cum, 4),
+            "ledger_budget_cap_usd": LEDGER_BUDGET_CAP_USD,
+            "ledger_headroom_usd": round(LEDGER_BUDGET_CAP_USD - ledger_cum, 4),
+        },
+    }
+
+    print("=" * 78)
+    print(f"Round 109 v3 — Modal B200 Air-Gapped Runner (--mode {mode} --dry-run | $0.00)")
+    print("=" * 78)
+    print(
+        f"Target       : {target} | GPUs={gpus} | --max-usd=${max_usd:.2f} | "
+        f"depth={v3_depth_mode} | pdl={enable_pdl} | ag_dt={act_grad_dtype} | l2={pin_core_l2}\n"
+        f"Corpora      : {corpora_dir} ({BPE_V16384_FILE}, {report['bundle_manifest']['corpora_total_mib']} MiB staged)\n"
+        f"Receipt      : {receipt_target}\n"
+        f"Zero-PyTorch : torch_imported={report['torch_imported']} | SLEEK_DSL_BLOCK={report['sleek_dsl_block']!r}"
+    )
+    print(f"\nVariants ({len(variant_rows)} strictly causal, Blackwell-aligned):")
+    print(f"  {'Label':<30s} {'BS':>3s} {'Steps':>5s} {'Params':>7s} {'Theo':>7s} {'ActGPU':>7s} {'L2MiB':>6s}")
+    for row in variant_rows:
+        print(
+            f"  {row['label']:<30s} {row['batch_size']:3d} {row['steps']:5d} {row['unique_params_m']:6.2f}M "
+            f"{row['theoretical_mflops_per_byte']:7.2f} {row['actual_gpu_mflops_per_byte']:7.2f} {row['core_l2_mib']:6.2f}"
+        )
+    if clc_check is not None:
+        print(
+            f"\nCLC + MXFP8 Plan: static={clc_check['static_tile_schedule']} vs "
+            f"clc={clc_check['clc_tile_schedule']} | MXFP8={clc_check['mxfp8_programs_planned']}"
+        )
+    print(
+        f"\nEst. Cost    : ${est_usd[0]:.4f}-${est_usd[1]:.4f} (~{est_wall_range[0]:.0f}-{est_wall_range[1]:.0f}s @ ${rate:.4f}/s) | "
+        f"Ledger cum=${ledger_cum:.4f}/${LEDGER_BUDGET_CAP_USD:.4f}"
+    )
+    print(f"DRY-RUN PASS ({mode}): $0.00 Modal spend.")
+    return report
+
+
 def run_dry_run(
     *,
     gpus: list[str],
@@ -2016,8 +3851,35 @@ def run_dry_run(
     train_slice_bytes: int = DEFAULT_TRAIN_SLICE_BYTES,
     val_slice_bytes: int = DEFAULT_VAL_SLICE_BYTES,
     target: str = DEFAULT_TARGET,
+    mode: str = "legacy",
+    v3_depth_mode: str = "causal_pchunk_depth",
+    v3_overrides: Mapping[str, Any] | None = None,
+    v3_mcap_ratio: float = 1.25,
+    target_bytes: int = B200_V3_TARGET_BYTES,
+    enable_pdl: bool = True,
+    act_grad_dtype: str = "bfloat16",
+    pin_core_l2: bool = True,
 ) -> dict[str, Any]:
     """Validate CLI, Iso-FLOP configs, bundle manifest, precompile plan & cost estimate ($0.00 spend)."""
+    if mode in ("gate1_opt", "crossover_v3"):
+        return _run_dry_run_v3(
+            mode=mode,
+            gpus=gpus,
+            bundle_dir=bundle_dir,
+            max_usd=max_usd,
+            batch_size=batch_size,
+            corpora_dir=corpora_dir,
+            train_slice_bytes=train_slice_bytes,
+            val_slice_bytes=val_slice_bytes,
+            target=target,
+            v3_depth_mode=v3_depth_mode,
+            v3_overrides=v3_overrides,
+            v3_mcap_ratio=v3_mcap_ratio,
+            target_bytes=target_bytes,
+            enable_pdl=enable_pdl,
+            act_grad_dtype=act_grad_dtype,
+            pin_core_l2=pin_core_l2,
+        )
     _assert_zero_torch("run_dry_run start")
     import config as cfg_mod
     import decode_2d
@@ -2274,10 +4136,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Verify 2-way / 3-way decode_2d SHA-256 parity across saved RTX 5070 Ti / B200 / B300 receipts.",
     )
     ap.add_argument(
+        "--mode",
+        type=str,
+        choices=MODAL_MODES,
+        default="legacy",
+        help="Execution mode: legacy (R104/R107), gate1_opt (R109 B200 opt gate), or crossover_v3 (R109 200M-byte).",
+    )
+    ap.add_argument(
         "--gpus",
         nargs="+",
-        default=["b200", "b300"],
-        help="Modal GPU(s) to target: b200, b300, or both (case-insensitive, default: b200 b300).",
+        default=None,
+        help="Modal GPU(s) to target: b200, b300, or both (defaults to b200 for v3 modes, else b200 b300).",
     )
     ap.add_argument(
         "--target",
@@ -2294,8 +4163,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--corpora-dir",
         type=Path,
-        default=DEFAULT_CORPORA_DIR,
-        help=f"Local Round 104 corpora directory (default: {DEFAULT_CORPORA_DIR}).",
+        default=None,
+        help="Local corpora directory (defaults to r109_corpora_300m for v3 modes, else r104_corpora).",
     )
     ap.add_argument(
         "--steps",
@@ -2306,8 +4175,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--batch-size",
         type=int,
-        default=DEFAULT_BATCH_SIZE,
-        help=f"Part A batch size for b200_60m Iso-FLOP confirmation (default: {DEFAULT_BATCH_SIZE}).",
+        default=None,
+        help="Batch size (defaults to 16 for crossover_v3, else 4).",
+    )
+    ap.add_argument(
+        "--target-bytes",
+        type=int,
+        default=B200_V3_TARGET_BYTES,
+        help=f"Exact training bytes per model for --mode crossover_v3 (default: {B200_V3_TARGET_BYTES}).",
+    )
+    ap.add_argument(
+        "--v3-depth-mode",
+        type=str,
+        default="causal_pchunk_depth",
+        help="Strictly causal v3 depth_mode for gate1_opt/crossover_v3 (default: causal_pchunk_depth).",
+    )
+    ap.add_argument(
+        "--v3-overrides",
+        type=str,
+        default=None,
+        help="Optional JSON dict of extra strictly causal v3 config overrides.",
+    )
+    ap.add_argument(
+        "--v3-mcap-ratio",
+        type=float,
+        default=1.25,
+        help="H-Net M_cap headroom multiplier for v3 modes (default: 1.25).",
+    )
+    ap.add_argument(
+        "--enable-pdl",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Blackwell PDL graph edge upgrades in v3 modes (default: True).",
+    )
+    ap.add_argument(
+        "--act-grad-dtype",
+        type=str,
+        choices=("float32", "bfloat16"),
+        default="bfloat16",
+        help="Activation gradient dtype in v3 modes (default: bfloat16).",
+    )
+    ap.add_argument(
+        "--pin-core-l2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Blackwell L2 persistent window on looped core weights in v3 modes (default: True).",
     )
     ap.add_argument(
         "--train-slice-bytes",
@@ -2364,8 +4276,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
-    gpus = _normalize_gpus(args.gpus)
-    eff_max_usd = _default_max_usd_for_gpus(gpus) if args.max_usd is None else float(args.max_usd)
+    eff_mode = str(args.mode)
+    raw_gpus = args.gpus if args.gpus is not None else (["b200"] if eff_mode in ("gate1_opt", "crossover_v3") else ["b200", "b300"])
+    gpus = _normalize_gpus(raw_gpus)
+    if args.max_usd is not None:
+        eff_max_usd = float(args.max_usd)
+    elif eff_mode in DEFAULT_MAX_USD_BY_MODE:
+        eff_max_usd = float(DEFAULT_MAX_USD_BY_MODE[eff_mode])
+    else:
+        eff_max_usd = _default_max_usd_for_gpus(gpus)
+
+    if args.corpora_dir is not None:
+        eff_corpora_dir = Path(args.corpora_dir)
+    elif eff_mode in ("gate1_opt", "crossover_v3"):
+        eff_corpora_dir = DEFAULT_CORPORA_300M_DIR
+    else:
+        eff_corpora_dir = DEFAULT_CORPORA_DIR
+
+    eff_batch_size = (
+        int(args.batch_size)
+        if args.batch_size is not None
+        else (16 if eff_mode == "crossover_v3" else DEFAULT_BATCH_SIZE)
+    )
+    v3_ov: dict[str, Any] = {}
+    if args.v3_overrides:
+        parsed_ov = json.loads(str(args.v3_overrides))
+        if not isinstance(parsed_ov, dict):
+            raise ValueError("--v3-overrides must decode to a JSON object")
+        v3_ov = parsed_ov
 
     v2_recipe = {
         "depth_mode": str(args.v2_depth_mode),
@@ -2384,11 +4322,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             bundle_dir=args.bundle,
             max_usd=eff_max_usd,
             steps=int(args.steps),
-            batch_size=int(args.batch_size),
-            corpora_dir=args.corpora_dir,
+            batch_size=eff_batch_size,
+            corpora_dir=eff_corpora_dir,
             train_slice_bytes=int(args.train_slice_bytes),
             val_slice_bytes=int(args.val_slice_bytes),
             target=str(args.target),
+            mode=eff_mode,
+            v3_depth_mode=str(args.v3_depth_mode),
+            v3_overrides=v3_ov,
+            v3_mcap_ratio=float(args.v3_mcap_ratio),
+            target_bytes=int(args.target_bytes),
+            enable_pdl=bool(args.enable_pdl),
+            act_grad_dtype=str(args.act_grad_dtype),
+            pin_core_l2=bool(args.pin_core_l2),
         )
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2399,13 +4345,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         build_bundle(
             args.bundle,
             target=str(args.target),
-            batch_size=int(args.batch_size),
+            batch_size=eff_batch_size,
             steps=int(args.steps),
-            corpora_dir=args.corpora_dir,
+            corpora_dir=eff_corpora_dir,
             train_slice_bytes=int(args.train_slice_bytes),
             val_slice_bytes=int(args.val_slice_bytes),
             v2_crossover=bool(args.v2_crossover),
             v2_recipe=v2_recipe,
+            mode=eff_mode,
+            v3_depth_mode=str(args.v3_depth_mode),
+            v3_overrides=v3_ov,
+            v3_mcap_ratio=float(args.v3_mcap_ratio),
+            target_bytes=int(args.target_bytes),
+            act_grad_dtype=str(args.act_grad_dtype),
+            enable_pdl=bool(args.enable_pdl),
+            pin_core_l2=bool(args.pin_core_l2),
         )
         return 0
 
@@ -2423,11 +4377,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.bundle,
             max_usd=eff_max_usd,
             steps=int(args.steps),
-            batch_size=int(args.batch_size),
+            batch_size=eff_batch_size,
             seed=int(args.seed),
             record_ledger=bool(args.record_ledger),
             v2_crossover=bool(args.v2_crossover),
             v2_recipe=v2_recipe,
+            mode=eff_mode,
+            v3_depth_mode=str(args.v3_depth_mode),
+            v3_overrides=v3_ov,
+            v3_mcap_ratio=float(args.v3_mcap_ratio),
+            target_bytes=int(args.target_bytes),
+            enable_pdl=bool(args.enable_pdl),
+            act_grad_dtype=str(args.act_grad_dtype),
+            pin_core_l2=bool(args.pin_core_l2),
         )
         return 0
 

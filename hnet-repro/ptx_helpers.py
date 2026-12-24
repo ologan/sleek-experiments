@@ -104,15 +104,128 @@ def _load_kernel(key: tuple[Any, ...], kname: str, ptx_src: str, target: str) ->
 # ---------------------------------------------------------------------------
 
 
-def split_channels_3_ptx(target: str, *, in_dtype: str = "bfloat16", out_dtype: str | None = None) -> tuple[str, str]:
-    """Emit pure-PTX 8.8/9.5 zero-spill ``[M, d0+d1+d2] -> ([M, d0], [M, d1], [M, d2])`` kernel."""
+def _tensor_ptr_aligned(t: Any | None, align_bytes: int) -> bool:
+    if t is None:
+        return True
+    fn = getattr(t, "data_ptr", None)
+    if callable(fn):
+        return (int(fn()) & (align_bytes - 1)) == 0
+    return True
+
+
+def _default_copy_vec(idt: str, odt: str) -> int:
+    if idt == "bfloat16" and odt == "bfloat16":
+        return 8
+    return 4
+
+
+def _choose_copy_vec(
+    idt: str,
+    odt: str,
+    dims: tuple[int, ...],
+    tensors: tuple[Any | None, ...],
+) -> int:
+    if idt == "bfloat16" and odt == "bfloat16":
+        if all((d & 7) == 0 for d in dims) and all(_tensor_ptr_aligned(t, 16) for t in tensors):
+            return 8
+        if all((d & 3) == 0 for d in dims) and all(_tensor_ptr_aligned(t, 8) for t in tensors):
+            return 4
+        return 1
+    if all((d & 3) == 0 for d in dims):
+        ok = True
+        for t in tensors:
+            if t is None:
+                continue
+            need = 16 if dtype_name(t) == "float32" else 8
+            if not _tensor_ptr_aligned(t, need):
+                ok = False
+                break
+        if ok:
+            return 4
+    return 1
+
+
+def _emit_vec_copy_body(idt: str, odt: str, vec: int) -> list[str]:
+    if idt == odt:
+        if (idt == "bfloat16" and vec == 8) or (idt == "float32" and vec == 4):
+            return [
+                "    ld.global.v4.b32 {%r_b0, %r_b1, %r_b2, %r_b3}, [%rd_sptr];",
+                "    st.global.v4.b32 [%rd_dptr], {%r_b0, %r_b1, %r_b2, %r_b3};",
+            ]
+        if idt == "bfloat16" and vec == 4:
+            return [
+                "    ld.global.v2.b32 {%r_b0, %r_b1}, [%rd_sptr];",
+                "    st.global.v2.b32 [%rd_dptr], {%r_b0, %r_b1};",
+            ]
+        if idt == "bfloat16":
+            return [
+                "    ld.global.u16 %h0, [%rd_sptr];",
+                "    st.global.u16 [%rd_dptr], %h0;",
+            ]
+        return [
+            "    ld.global.f32 %f_v0, [%rd_sptr];",
+            "    st.global.f32 [%rd_dptr], %f_v0;",
+        ]
+    if vec == 4 and idt == "float32" and odt == "bfloat16":
+        return [
+            "    ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_sptr];",
+            "    cvt.rn.bf16x2.f32 %r_b0, %f_v1, %f_v0;",
+            "    cvt.rn.bf16x2.f32 %r_b1, %f_v3, %f_v2;",
+            "    st.global.v2.b32 [%rd_dptr], {%r_b0, %r_b1};",
+        ]
+    if vec == 4 and idt == "bfloat16" and odt == "float32":
+        return [
+            "    ld.global.v2.b32 {%r_b0, %r_b1}, [%rd_sptr];",
+            "    mov.b32 {%h0, %h1}, %r_b0;",
+            "    cvt.f32.bf16 %f_v0, %h0;",
+            "    cvt.f32.bf16 %f_v1, %h1;",
+            "    mov.b32 {%h0, %h1}, %r_b1;",
+            "    cvt.f32.bf16 %f_v2, %h0;",
+            "    cvt.f32.bf16 %f_v3, %h1;",
+            "    st.global.v4.f32 [%rd_dptr], {%f_v0, %f_v1, %f_v2, %f_v3};",
+        ]
+    return [
+        *emit_ld_elem(idt, "%f_v0", "%rd_sptr", "%h0"),
+        *emit_st_elem(odt, "%f_v0", "%rd_dptr", "%h0"),
+    ]
+
+
+def _emit_vec_zero_store(odt: str, vec: int) -> list[str]:
+    if (odt == "bfloat16" and vec == 8) or (odt == "float32" and vec == 4):
+        return ["    st.global.v4.b32 [%rd_dptr], {%r_z, %r_z, %r_z, %r_z};"]
+    if odt == "bfloat16" and vec == 4:
+        return ["    st.global.v2.b32 [%rd_dptr], {%r_z, %r_z};"]
+    if odt == "bfloat16":
+        return ["    st.global.u16 [%rd_dptr], %h_z;"]
+    return ["    st.global.b32 [%rd_dptr], %r_z;"]
+
+
+def split_channels_3_ptx(
+    target: str,
+    *,
+    in_dtype: str = "bfloat16",
+    out_dtype: str | None = None,
+    vec: int | None = None,
+) -> tuple[str, str]:
+    """Emit vectorized PDL zero-spill ``[M, d0+d1+d2] -> ([M, d0], [M, d1], [M, d2])`` kernel."""
     tgt = str(target).strip()
     ver = _ptx_version(tgt)
     idt = _check_dt(in_dtype, "in_dtype")
     odt = _check_dt(in_dtype if out_dtype is None else out_dtype, "out_dtype")
-    ish, osh = _elem_shift(idt), _elem_shift(odt)
-    need_h16 = "bfloat16" in (idt, odt)
-    kname = f"hnet_split3_{idt}_{odt}"
+    def_vec = _default_copy_vec(idt, odt)
+    v = def_vec if vec is None else int(vec)
+    in_vbytes = v * (4 if idt == "float32" else 2)
+    out_vbytes = v * (4 if odt == "float32" else 2)
+    in_vsh = in_vbytes.bit_length() - 1
+    out_vsh = out_vbytes.bit_length() - 1
+    in_stride = 32 * in_vbytes
+    out_stride = 32 * out_vbytes
+    suffix = "" if v == def_vec else f"_v{v}"
+    kname = f"hnet_split3_{idt}_{odt}{suffix}"
+    copy_body = _emit_vec_copy_body(idt, odt, v)
+    need_rvec = (idt == odt and v >= 4) or (idt != odt and v == 4)
+    need_fvec = (idt != odt) or (idt == "float32" and v == 1)
+    need_h16 = "bfloat16" in (idt, odt) and (v == 1 or idt != odt)
     lines = [
         f".version {ver}",
         f".target {tgt}",
@@ -123,73 +236,104 @@ def split_channels_3_ptx(target: str, *, in_dtype: str = "bfloat16", out_dtype: 
         "    .param .u64 p_o0,",
         "    .param .u64 p_o1,",
         "    .param .u64 p_o2,",
-        "    .param .u32 p_d0,",
-        "    .param .u32 p_d1,",
-        "    .param .u32 p_d2",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_v0,",
+        "    .param .u32 p_v1,",
+        "    .param .u32 p_v2",
         ")",
         ".maxntid 256, 1, 1",
         "{",
-        "    .reg .pred %p_oob, %p_s0, %p_s1;",
-        "    .reg .u32 %r_row, %r_bx, %r_tid, %r_col, %r_d0, %r_d1, %r_d2, %r_d01, %r_dtot, %r_loc;",
-        "    .reg .u64 %rd_src, %rd_dst, %rd_off, %rd_col, %rd_sptr, %rd_dptr;",
-        "    .reg .f32 %f_v;",
-        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "    .reg .pred %p_oob, %p_lp;",
+        "    .reg .u32 %r_bx, %r_tid, %r_warp, %r_lane, %r_row, %r_M, %r_v0, %r_v1, %r_v2, %r_v01, %r_vtot, %r_k;",
+        "    .reg .u64 %rd_src, %rd_dst, %rd_srow, %rd_sptr, %rd_dptr, %rd_off, %rd_lane_in, %rd_lane_out;",
+        *(["    .reg .b32 %r_b0, %r_b1, %r_b2, %r_b3;"] if need_rvec else []),
+        *(["    .reg .f32 %f_v0, %f_v1, %f_v2, %f_v3;"] if need_fvec else []),
+        *(["    .reg .b16 %h0, %h1;"] if need_h16 else []),
         "",
-        "    mov.u32 %r_row, %ctaid.x;",
-        "    mov.u32 %r_bx, %ctaid.y;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_v0, [p_v0];",
+        "    ld.param.u32 %r_v1, [p_v1];",
+        "    ld.param.u32 %r_v2, [p_v2];",
+        "    ld.param.u64 %rd_src, [p_src];",
+        "    mov.u32 %r_bx, %ctaid.x;",
         "    mov.u32 %r_tid, %tid.x;",
-        "    mad.lo.u32 %r_col, %r_bx, 256, %r_tid;",
-        "    ld.param.u32 %r_d0, [p_d0];",
-        "    ld.param.u32 %r_d1, [p_d1];",
-        "    ld.param.u32 %r_d2, [p_d2];",
-        "    add.u32 %r_d01, %r_d0, %r_d1;",
-        "    add.u32 %r_dtot, %r_d01, %r_d2;",
-        "    setp.ge.u32 %p_oob, %r_col, %r_dtot;",
+        "    shr.u32 %r_warp, %r_tid, 5;",
+        "    and.b32 %r_lane, %r_tid, 31;",
+        "    mad.lo.u32 %r_row, %r_bx, 8, %r_warp;",
+        "    griddepcontrol.wait;",
+        "    setp.ge.u32 %p_oob, %r_row, %r_M;",
         "    @%p_oob bra DONE;",
         "",
-        "    cvt.u64.u32 %rd_col, %r_col;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_dtot;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {ish};",
-        "    ld.param.u64 %rd_src, [p_src];",
-        "    add.u64 %rd_sptr, %rd_src, %rd_off;",
-        *emit_ld_elem(idt, "%f_v", "%rd_sptr", "%h0"),
+        "    add.u32 %r_v01, %r_v0, %r_v1;",
+        "    add.u32 %r_vtot, %r_v01, %r_v2;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_vtot;",
+        f"    shl.b64 %rd_off, %rd_off, {in_vsh};",
+        "    add.u64 %rd_srow, %rd_src, %rd_off;",
+        "    cvt.u64.u32 %rd_lane_in, %r_lane;",
+        f"    shl.b64 %rd_lane_in, %rd_lane_in, {in_vsh};",
+        "    cvt.u64.u32 %rd_lane_out, %r_lane;",
+        f"    shl.b64 %rd_lane_out, %rd_lane_out, {out_vsh};",
         "",
-        "    setp.lt.u32 %p_s0, %r_col, %r_d0;",
-        "    @%p_s0 bra WRITE_0;",
-        "    setp.lt.u32 %p_s1, %r_col, %r_d01;",
-        "    @%p_s1 bra WRITE_1;",
-        "",
-        "    sub.u32 %r_loc, %r_col, %r_d01;",
-        "    cvt.u64.u32 %rd_col, %r_loc;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_d2;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {osh};",
-        "    ld.param.u64 %rd_dst, [p_o2];",
-        "    add.u64 %rd_dptr, %rd_dst, %rd_off;",
-        *emit_st_elem(odt, "%f_v", "%rd_dptr", "%h0"),
-        "    bra DONE;",
-        "",
-        "WRITE_0:",
-        "    cvt.u64.u32 %rd_col, %r_col;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_d0;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {osh};",
+        "    // Slice 0: src[row, 0:v0] -> o0",
+        "    add.u64 %rd_sptr, %rd_srow, %rd_lane_in;",
         "    ld.param.u64 %rd_dst, [p_o0];",
+        "    mul.wide.u32 %rd_off, %r_row, %r_v0;",
+        f"    shl.b64 %rd_off, %rd_off, {out_vsh};",
         "    add.u64 %rd_dptr, %rd_dst, %rd_off;",
-        *emit_st_elem(odt, "%f_v", "%rd_dptr", "%h0"),
-        "    bra DONE;",
+        "    add.u64 %rd_dptr, %rd_dptr, %rd_lane_out;",
+        "    mov.u32 %r_k, %r_lane;",
+        "LOOP_0:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v0;",
+        "    @!%p_lp bra PART_1;",
+        *copy_body,
+        f"    add.u64 %rd_sptr, %rd_sptr, {in_stride};",
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra LOOP_0;",
         "",
-        "WRITE_1:",
-        "    sub.u32 %r_loc, %r_col, %r_d0;",
-        "    cvt.u64.u32 %rd_col, %r_loc;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_d1;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {osh};",
+        "PART_1:",
+        "    // Slice 1: src[row, v0:v0+v1] -> o1",
+        "    cvt.u64.u32 %rd_off, %r_v0;",
+        f"    shl.b64 %rd_off, %rd_off, {in_vsh};",
+        "    add.u64 %rd_sptr, %rd_srow, %rd_off;",
+        "    add.u64 %rd_sptr, %rd_sptr, %rd_lane_in;",
         "    ld.param.u64 %rd_dst, [p_o1];",
+        "    mul.wide.u32 %rd_off, %r_row, %r_v1;",
+        f"    shl.b64 %rd_off, %rd_off, {out_vsh};",
         "    add.u64 %rd_dptr, %rd_dst, %rd_off;",
-        *emit_st_elem(odt, "%f_v", "%rd_dptr", "%h0"),
+        "    add.u64 %rd_dptr, %rd_dptr, %rd_lane_out;",
+        "    mov.u32 %r_k, %r_lane;",
+        "LOOP_1:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v1;",
+        "    @!%p_lp bra PART_2;",
+        *copy_body,
+        f"    add.u64 %rd_sptr, %rd_sptr, {in_stride};",
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra LOOP_1;",
+        "",
+        "PART_2:",
+        "    // Slice 2: src[row, v0+v1:vtot] -> o2",
+        "    cvt.u64.u32 %rd_off, %r_v01;",
+        f"    shl.b64 %rd_off, %rd_off, {in_vsh};",
+        "    add.u64 %rd_sptr, %rd_srow, %rd_off;",
+        "    add.u64 %rd_sptr, %rd_sptr, %rd_lane_in;",
+        "    ld.param.u64 %rd_dst, [p_o2];",
+        "    mul.wide.u32 %rd_off, %r_row, %r_v2;",
+        f"    shl.b64 %rd_off, %rd_off, {out_vsh};",
+        "    add.u64 %rd_dptr, %rd_dst, %rd_off;",
+        "    add.u64 %rd_dptr, %rd_dptr, %rd_lane_out;",
+        "    mov.u32 %r_k, %r_lane;",
+        "LOOP_2:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v2;",
+        "    @!%p_lp bra DONE;",
+        *copy_body,
+        f"    add.u64 %rd_sptr, %rd_sptr, {in_stride};",
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra LOOP_2;",
         "DONE:",
+        "    griddepcontrol.launch_dependents;",
         "    ret;",
         "}",
         "",
@@ -197,15 +341,34 @@ def split_channels_3_ptx(target: str, *, in_dtype: str = "bfloat16", out_dtype: 
     return kname, "\n".join(lines)
 
 
-def concat_channels_3_ptx(target: str, *, in_dtype: str = "float32", out_dtype: str | None = None) -> tuple[str, str]:
-    """Emit pure-PTX 8.8/9.5 zero-spill backward adjoint ``([M, d0], [M, d1], [M, d2]) -> [M, d0+d1+d2]``."""
+def concat_channels_3_ptx(
+    target: str,
+    *,
+    in_dtype: str = "float32",
+    out_dtype: str | None = None,
+    vec: int | None = None,
+) -> tuple[str, str]:
+    """Emit vectorized PDL zero-spill backward adjoint ``([M, d0], [M, d1], [M, d2]) -> [M, d0+d1+d2]``."""
     tgt = str(target).strip()
     ver = _ptx_version(tgt)
     idt = _check_dt(in_dtype, "in_dtype")
     odt = _check_dt(in_dtype if out_dtype is None else out_dtype, "out_dtype")
-    ish, osh = _elem_shift(idt), _elem_shift(odt)
-    need_h16 = "bfloat16" in (idt, odt)
-    kname = f"hnet_concat3_{idt}_{odt}"
+    def_vec = _default_copy_vec(idt, odt)
+    v = def_vec if vec is None else int(vec)
+    in_vbytes = v * (4 if idt == "float32" else 2)
+    out_vbytes = v * (4 if odt == "float32" else 2)
+    in_vsh = in_vbytes.bit_length() - 1
+    out_vsh = out_vbytes.bit_length() - 1
+    in_stride = 32 * in_vbytes
+    out_stride = 32 * out_vbytes
+    suffix = "" if v == def_vec else f"_v{v}"
+    kname = f"hnet_concat3_{idt}_{odt}{suffix}"
+    copy_body = _emit_vec_copy_body(idt, odt, v)
+    zero_body = _emit_vec_zero_store(odt, v)
+    need_rvec = (idt == odt and v >= 4) or (idt != odt and v == 4)
+    need_fvec = (idt != odt) or (idt == "float32" and v == 1)
+    need_h16 = "bfloat16" in (idt, odt) and (v == 1 or idt != odt)
+    need_hz = odt == "bfloat16" and v == 1
     lines = [
         f".version {ver}",
         f".target {tgt}",
@@ -216,81 +379,135 @@ def concat_channels_3_ptx(target: str, *, in_dtype: str = "float32", out_dtype: 
         "    .param .u64 p_i1,",
         "    .param .u64 p_i2,",
         "    .param .u64 p_dst,",
-        "    .param .u32 p_d0,",
-        "    .param .u32 p_d1,",
-        "    .param .u32 p_d2",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_v0,",
+        "    .param .u32 p_v1,",
+        "    .param .u32 p_v2",
         ")",
         ".maxntid 256, 1, 1",
         "{",
-        "    .reg .pred %p_oob, %p_s0, %p_s1, %p_null;",
-        "    .reg .u32 %r_row, %r_bx, %r_tid, %r_col, %r_d0, %r_d1, %r_d2, %r_d01, %r_dtot, %r_loc;",
-        "    .reg .u64 %rd_src, %rd_dst, %rd_off, %rd_col, %rd_sptr, %rd_dptr;",
-        "    .reg .f32 %f_v;",
-        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "    .reg .pred %p_oob, %p_lp, %p_null;",
+        "    .reg .u32 %r_bx, %r_tid, %r_warp, %r_lane, %r_row, %r_M, %r_v0, %r_v1, %r_v2, %r_v01, %r_vtot, %r_k;",
+        "    .reg .b32 %r_z;",
+        "    .reg .u64 %rd_src, %rd_dst, %rd_drow, %rd_sptr, %rd_dptr, %rd_off, %rd_lane_in, %rd_lane_out;",
+        *(["    .reg .b32 %r_b0, %r_b1, %r_b2, %r_b3;"] if need_rvec else []),
+        *(["    .reg .f32 %f_v0, %f_v1, %f_v2, %f_v3;"] if need_fvec else []),
+        *(["    .reg .b16 %h0, %h1;"] if need_h16 else []),
+        *(["    .reg .b16 %h_z;"] if need_hz else []),
         "",
-        "    mov.u32 %r_row, %ctaid.x;",
-        "    mov.u32 %r_bx, %ctaid.y;",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_v0, [p_v0];",
+        "    ld.param.u32 %r_v1, [p_v1];",
+        "    ld.param.u32 %r_v2, [p_v2];",
+        "    ld.param.u64 %rd_dst, [p_dst];",
+        "    mov.u32 %r_bx, %ctaid.x;",
         "    mov.u32 %r_tid, %tid.x;",
-        "    mad.lo.u32 %r_col, %r_bx, 256, %r_tid;",
-        "    ld.param.u32 %r_d0, [p_d0];",
-        "    ld.param.u32 %r_d1, [p_d1];",
-        "    ld.param.u32 %r_d2, [p_d2];",
-        "    add.u32 %r_d01, %r_d0, %r_d1;",
-        "    add.u32 %r_dtot, %r_d01, %r_d2;",
-        "    setp.ge.u32 %p_oob, %r_col, %r_dtot;",
+        "    shr.u32 %r_warp, %r_tid, 5;",
+        "    and.b32 %r_lane, %r_tid, 31;",
+        "    mad.lo.u32 %r_row, %r_bx, 8, %r_warp;",
+        "    mov.b32 %r_z, 0;",
+        *(["    mov.b16 %h_z, 0;"] if need_hz else []),
+        "    griddepcontrol.wait;",
+        "    setp.ge.u32 %p_oob, %r_row, %r_M;",
         "    @%p_oob bra DONE;",
         "",
-        "    mov.f32 %f_v, 0f00000000;",
-        "    setp.lt.u32 %p_s0, %r_col, %r_d0;",
-        "    @%p_s0 bra READ_0;",
-        "    setp.lt.u32 %p_s1, %r_col, %r_d01;",
-        "    @%p_s1 bra READ_1;",
+        "    add.u32 %r_v01, %r_v0, %r_v1;",
+        "    add.u32 %r_vtot, %r_v01, %r_v2;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_vtot;",
+        f"    shl.b64 %rd_off, %rd_off, {out_vsh};",
+        "    add.u64 %rd_drow, %rd_dst, %rd_off;",
+        "    cvt.u64.u32 %rd_lane_in, %r_lane;",
+        f"    shl.b64 %rd_lane_in, %rd_lane_in, {in_vsh};",
+        "    cvt.u64.u32 %rd_lane_out, %r_lane;",
+        f"    shl.b64 %rd_lane_out, %rd_lane_out, {out_vsh};",
         "",
-        "    ld.param.u64 %rd_src, [p_i2];",
-        "    setp.eq.u64 %p_null, %rd_src, 0;",
-        "    @%p_null bra STORE_DST;",
-        "    sub.u32 %r_loc, %r_col, %r_d01;",
-        "    cvt.u64.u32 %rd_col, %r_loc;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_d2;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {ish};",
-        "    add.u64 %rd_sptr, %rd_src, %rd_off;",
-        *emit_ld_elem(idt, "%f_v", "%rd_sptr", "%h0"),
-        "    bra STORE_DST;",
-        "",
-        "READ_0:",
+        "    // Slice 0: i0 -> dst[row, 0:v0]",
+        "    add.u64 %rd_dptr, %rd_drow, %rd_lane_out;",
+        "    mov.u32 %r_k, %r_lane;",
         "    ld.param.u64 %rd_src, [p_i0];",
         "    setp.eq.u64 %p_null, %rd_src, 0;",
-        "    @%p_null bra STORE_DST;",
-        "    cvt.u64.u32 %rd_col, %r_col;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_d0;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {ish};",
+        "    @%p_null bra ZERO_0;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_v0;",
+        f"    shl.b64 %rd_off, %rd_off, {in_vsh};",
         "    add.u64 %rd_sptr, %rd_src, %rd_off;",
-        *emit_ld_elem(idt, "%f_v", "%rd_sptr", "%h0"),
-        "    bra STORE_DST;",
+        "    add.u64 %rd_sptr, %rd_sptr, %rd_lane_in;",
+        "LOOP_0:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v0;",
+        "    @!%p_lp bra PART_1;",
+        *copy_body,
+        f"    add.u64 %rd_sptr, %rd_sptr, {in_stride};",
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra LOOP_0;",
+        "ZERO_0:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v0;",
+        "    @!%p_lp bra PART_1;",
+        *zero_body,
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra ZERO_0;",
         "",
-        "READ_1:",
+        "PART_1:",
+        "    // Slice 1: i1 -> dst[row, v0:v0+v1]",
+        "    cvt.u64.u32 %rd_off, %r_v0;",
+        f"    shl.b64 %rd_off, %rd_off, {out_vsh};",
+        "    add.u64 %rd_dptr, %rd_drow, %rd_off;",
+        "    add.u64 %rd_dptr, %rd_dptr, %rd_lane_out;",
+        "    mov.u32 %r_k, %r_lane;",
         "    ld.param.u64 %rd_src, [p_i1];",
         "    setp.eq.u64 %p_null, %rd_src, 0;",
-        "    @%p_null bra STORE_DST;",
-        "    sub.u32 %r_loc, %r_col, %r_d0;",
-        "    cvt.u64.u32 %rd_col, %r_loc;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_d1;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {ish};",
+        "    @%p_null bra ZERO_1;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_v1;",
+        f"    shl.b64 %rd_off, %rd_off, {in_vsh};",
         "    add.u64 %rd_sptr, %rd_src, %rd_off;",
-        *emit_ld_elem(idt, "%f_v", "%rd_sptr", "%h0"),
+        "    add.u64 %rd_sptr, %rd_sptr, %rd_lane_in;",
+        "LOOP_1:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v1;",
+        "    @!%p_lp bra PART_2;",
+        *copy_body,
+        f"    add.u64 %rd_sptr, %rd_sptr, {in_stride};",
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra LOOP_1;",
+        "ZERO_1:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v1;",
+        "    @!%p_lp bra PART_2;",
+        *zero_body,
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra ZERO_1;",
         "",
-        "STORE_DST:",
-        "    cvt.u64.u32 %rd_col, %r_col;",
-        "    mul.wide.u32 %rd_off, %r_row, %r_dtot;",
-        "    add.u64 %rd_off, %rd_off, %rd_col;",
-        f"    shl.b64 %rd_off, %rd_off, {osh};",
-        "    ld.param.u64 %rd_dst, [p_dst];",
-        "    add.u64 %rd_dptr, %rd_dst, %rd_off;",
-        *emit_st_elem(odt, "%f_v", "%rd_dptr", "%h0"),
+        "PART_2:",
+        "    // Slice 2: i2 -> dst[row, v0+v1:vtot]",
+        "    cvt.u64.u32 %rd_off, %r_v01;",
+        f"    shl.b64 %rd_off, %rd_off, {out_vsh};",
+        "    add.u64 %rd_dptr, %rd_drow, %rd_off;",
+        "    add.u64 %rd_dptr, %rd_dptr, %rd_lane_out;",
+        "    mov.u32 %r_k, %r_lane;",
+        "    ld.param.u64 %rd_src, [p_i2];",
+        "    setp.eq.u64 %p_null, %rd_src, 0;",
+        "    @%p_null bra ZERO_2;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_v2;",
+        f"    shl.b64 %rd_off, %rd_off, {in_vsh};",
+        "    add.u64 %rd_sptr, %rd_src, %rd_off;",
+        "    add.u64 %rd_sptr, %rd_sptr, %rd_lane_in;",
+        "LOOP_2:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v2;",
+        "    @!%p_lp bra DONE;",
+        *copy_body,
+        f"    add.u64 %rd_sptr, %rd_sptr, {in_stride};",
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra LOOP_2;",
+        "ZERO_2:",
+        "    setp.lt.u32 %p_lp, %r_k, %r_v2;",
+        "    @!%p_lp bra DONE;",
+        *zero_body,
+        f"    add.u64 %rd_dptr, %rd_dptr, {out_stride};",
+        "    add.u32 %r_k, %r_k, 32;",
+        "    bra ZERO_2;",
         "DONE:",
+        "    griddepcontrol.launch_dependents;",
         "    ret;",
         "}",
         "",
@@ -310,18 +527,22 @@ def split_channels_3_gpu(
     stream: Any = None,
     target: str | None = None,
 ) -> None:
+    rows = int(src.shape[0])
+    if rows <= 0:
+        return
     tgt = str(resolve_target(target))
     idt = _check_dt(src, "src")
     odt = _check_dt(o0, "o0")
-    kname, ptx = split_channels_3_ptx(tgt, in_dtype=idt, out_dtype=odt)
-    nk = _load_kernel(("split3", idt, odt), kname, ptx, tgt)
-    rows = int(src.shape[0])
-    dtot = int(d0) + int(d1) + int(d2)
+    c0, c1, c2 = int(d0), int(d1), int(d2)
+    vec = _choose_copy_vec(idt, odt, (c0, c1, c2), (src, o0, o1, o2))
+    kname, ptx = split_channels_3_ptx(tgt, in_dtype=idt, out_dtype=odt, vec=vec)
+    nk = _load_kernel(("split3_v2", idt, odt, vec), kname, ptx, tgt)
     nk.launch(
-        grid=(rows, (dtot + 255) // 256, 1),
+        grid=((rows + 7) // 8, 1, 1),
         block=(256, 1, 1),
-        args=[src, o0, o1, o2, ("u32", d0), ("u32", d1), ("u32", d2)],
+        args=[src, o0, o1, o2, ("u32", rows), ("u32", c0 // vec), ("u32", c1 // vec), ("u32", c2 // vec)],
         stream=resolve_stream(ref=src, stream=stream),
+        pdl=True,
     )
 
 
@@ -337,28 +558,33 @@ def concat_channels_3_gpu(
     stream: Any = None,
     target: str | None = None,
 ) -> None:
+    rows = int(dst.shape[0])
+    if rows <= 0:
+        return
     tgt = str(resolve_target(target))
     ref_in = i0 if i0 is not None else (i1 if i1 is not None else (i2 if i2 is not None else dst))
     idt = _check_dt(ref_in, "in")
     odt = _check_dt(dst, "dst")
-    kname, ptx = concat_channels_3_ptx(tgt, in_dtype=idt, out_dtype=odt)
-    nk = _load_kernel(("concat3", idt, odt), kname, ptx, tgt)
-    rows = int(dst.shape[0])
-    dtot = int(d0) + int(d1) + int(d2)
+    c0, c1, c2 = int(d0), int(d1), int(d2)
+    vec = _choose_copy_vec(idt, odt, (c0, c1, c2), (i0, i1, i2, dst))
+    kname, ptx = concat_channels_3_ptx(tgt, in_dtype=idt, out_dtype=odt, vec=vec)
+    nk = _load_kernel(("concat3_v2", idt, odt, vec), kname, ptx, tgt)
     null = ("u64", 0)
     nk.launch(
-        grid=(rows, (dtot + 255) // 256, 1),
+        grid=((rows + 7) // 8, 1, 1),
         block=(256, 1, 1),
         args=[
             i0 if i0 is not None else null,
             i1 if i1 is not None else null,
             i2 if i2 is not None else null,
             dst,
-            ("u32", d0),
-            ("u32", d1),
-            ("u32", d2),
+            ("u32", rows),
+            ("u32", c0 // vec),
+            ("u32", c1 // vec),
+            ("u32", c2 // vec),
         ],
         stream=resolve_stream(ref=dst, stream=stream),
+        pdl=True,
     )
 
 
@@ -1933,9 +2159,17 @@ def compile_all_hnet_ptx_helpers(
         tgt_rep: dict[str, dict[str, int]] = {}
         emitters: list[tuple[str, str]] = [
             split_channels_3_ptx(tgt, in_dtype="bfloat16", out_dtype="bfloat16"),
+            split_channels_3_ptx(tgt, in_dtype="bfloat16", out_dtype="bfloat16", vec=4),
+            split_channels_3_ptx(tgt, in_dtype="bfloat16", out_dtype="bfloat16", vec=1),
             split_channels_3_ptx(tgt, in_dtype="float32", out_dtype="float32"),
+            split_channels_3_ptx(tgt, in_dtype="float32", out_dtype="float32", vec=1),
             concat_channels_3_ptx(tgt, in_dtype="float32", out_dtype="float32"),
+            concat_channels_3_ptx(tgt, in_dtype="float32", out_dtype="float32", vec=1),
             concat_channels_3_ptx(tgt, in_dtype="bfloat16", out_dtype="bfloat16"),
+            concat_channels_3_ptx(tgt, in_dtype="bfloat16", out_dtype="bfloat16", vec=4),
+            concat_channels_3_ptx(tgt, in_dtype="bfloat16", out_dtype="bfloat16", vec=1),
+            concat_channels_3_ptx(tgt, in_dtype="float32", out_dtype="bfloat16"),
+            concat_channels_3_ptx(tgt, in_dtype="bfloat16", out_dtype="float32"),
             doc_id_to_masks_ptx(tgt),
             router_prob_fwd_ptx(tgt, cos_dtype="bfloat16"),
             router_prob_fwd_ptx(tgt, cos_dtype="float32"),

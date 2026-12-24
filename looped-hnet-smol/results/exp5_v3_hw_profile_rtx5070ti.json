@@ -1,0 +1,713 @@
+{
+  "experiment": "hw_prof_v3",
+  "title": "Round 109 v3 Hardware Ablation & Roofline Table (RTX 5070 Ti)",
+  "device": "cuda",
+  "scale": "rtx_20m",
+  "nsys_target": null,
+  "n_warm": 10,
+  "n_timed": 40,
+  "arms": [
+    "bpe_smol_v4096_base",
+    "bpe_smol_v4096_opt",
+    "bpe_smol_v16384_base",
+    "bpe_smol_v16384_opt",
+    "looped_hnet1_v3_base",
+    "looped_hnet1_v3_pdl",
+    "looped_hnet1_v3_bf16_actgrad",
+    "looped_hnet1_v3_l2_persist",
+    "looped_hnet1_v3_mcap125",
+    "looped_hnet1_v3_mxfp8",
+    "hnet1_smol_v3_opt"
+  ],
+  "profiles": {
+    "bpe_smol_v4096_base": {
+      "variant": "bpe_smol",
+      "vocab_size": 4096,
+      "seq_len": 384,
+      "main_seq_len": 384,
+      "params_total": 19932672,
+      "theoretical_mflops_per_byte": 45.39609587835698,
+      "actual_gpu_mflops_per_byte": 45.39609587835698,
+      "padding_overhead_ratio": 1.0,
+      "enable_pdl": false,
+      "act_grad_dtype": "float32",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 18.223,
+      "reset_weights_ms": 105.161,
+      "prepare_batch_ms": 0.3,
+      "ms_per_step": 13.486,
+      "step_ms": 13.486,
+      "eval_step_ms": 3.957,
+      "bytes_per_sec": 714286.44,
+      "slab_mib": 391.149,
+      "slab_peak_mib": 391.149,
+      "total_vram_mib": 733.477,
+      "vram_mib": 733.477,
+      "graph_nodes": 704,
+      "pdl_edges": 192,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 611,
+        "eager_total_ms": 53.9313,
+        "graph_replay_ms": 12.1505,
+        "graph_speedup_x": 4.44,
+        "launch_overhead_saved_ms": 41.7808,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 17.5363,
+            "pct": 32.6
+          },
+          {
+            "name": "bwd",
+            "ms": 36.3301,
+            "pct": 67.4
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "fixed",
+        "reset_ssd_on_doc": false,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 1.383633,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "bpe_smol_v4096_opt": {
+      "variant": "bpe_smol",
+      "vocab_size": 4096,
+      "seq_len": 384,
+      "main_seq_len": 384,
+      "params_total": 19932672,
+      "theoretical_mflops_per_byte": 45.39609587835698,
+      "actual_gpu_mflops_per_byte": 45.39609587835698,
+      "padding_overhead_ratio": 1.0,
+      "enable_pdl": true,
+      "act_grad_dtype": "bfloat16",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 3.853,
+      "reset_weights_ms": 88.819,
+      "prepare_batch_ms": 0.332,
+      "ms_per_step": 12.589,
+      "step_ms": 12.589,
+      "eval_step_ms": 4.189,
+      "bytes_per_sec": 765208.76,
+      "slab_mib": 388.149,
+      "slab_peak_mib": 388.149,
+      "total_vram_mib": 730.477,
+      "vram_mib": 730.477,
+      "graph_nodes": 616,
+      "pdl_edges": 192,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 523,
+        "eager_total_ms": 47.7672,
+        "graph_replay_ms": 11.6964,
+        "graph_speedup_x": 4.08,
+        "launch_overhead_saved_ms": 36.0707,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 17.4505,
+            "pct": 36.6
+          },
+          {
+            "name": "bwd",
+            "ms": 30.2445,
+            "pct": 63.4
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "fixed",
+        "reset_ssd_on_doc": false,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 1.383633,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "bpe_smol_v16384_base": {
+      "variant": "bpe_smol",
+      "vocab_size": 16384,
+      "seq_len": 288,
+      "main_seq_len": 288,
+      "params_total": 26224128,
+      "theoretical_mflops_per_byte": 46.736888080072795,
+      "actual_gpu_mflops_per_byte": 46.736888080072795,
+      "padding_overhead_ratio": 1.0,
+      "enable_pdl": false,
+      "act_grad_dtype": "float32",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 1.785,
+      "reset_weights_ms": 136.484,
+      "prepare_batch_ms": 0.294,
+      "ms_per_step": 13.753,
+      "step_ms": 13.753,
+      "eval_step_ms": 4.145,
+      "bytes_per_sec": 610476.04,
+      "slab_mib": 339.362,
+      "slab_peak_mib": 339.362,
+      "total_vram_mib": 789.701,
+      "vram_mib": 789.701,
+      "graph_nodes": 710,
+      "pdl_edges": 192,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 617,
+        "eager_total_ms": 54.21,
+        "graph_replay_ms": 11.8816,
+        "graph_speedup_x": 4.56,
+        "launch_overhead_saved_ms": 42.3283,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 17.4299,
+            "pct": 32.2
+          },
+          {
+            "name": "bwd",
+            "ms": 36.7602,
+            "pct": 67.8
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "fixed",
+        "reset_ssd_on_doc": false,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 1.383633,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "bpe_smol_v16384_opt": {
+      "variant": "bpe_smol",
+      "vocab_size": 16384,
+      "seq_len": 288,
+      "main_seq_len": 288,
+      "params_total": 26224128,
+      "theoretical_mflops_per_byte": 46.736888080072795,
+      "actual_gpu_mflops_per_byte": 46.736888080072795,
+      "padding_overhead_ratio": 1.0,
+      "enable_pdl": true,
+      "act_grad_dtype": "bfloat16",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 0.874,
+      "reset_weights_ms": 139.414,
+      "prepare_batch_ms": 0.266,
+      "ms_per_step": 12.824,
+      "step_ms": 12.824,
+      "eval_step_ms": 4.173,
+      "bytes_per_sec": 654713.55,
+      "slab_mib": 337.112,
+      "slab_peak_mib": 337.112,
+      "total_vram_mib": 787.451,
+      "vram_mib": 787.451,
+      "graph_nodes": 622,
+      "pdl_edges": 192,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 529,
+        "eager_total_ms": 48.2822,
+        "graph_replay_ms": 12.2551,
+        "graph_speedup_x": 3.94,
+        "launch_overhead_saved_ms": 36.027,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 16.9544,
+            "pct": 35.1
+          },
+          {
+            "name": "bwd",
+            "ms": 31.3135,
+            "pct": 64.9
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "fixed",
+        "reset_ssd_on_doc": false,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 1.383633,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "looped_hnet1_v3_base": {
+      "variant": "looped_hnet1_smol",
+      "vocab_size": 256,
+      "seq_len": 1024,
+      "main_seq_len": 256,
+      "params_total": 11252672,
+      "theoretical_mflops_per_byte": 54.97173333333333,
+      "actual_gpu_mflops_per_byte": 72.185856,
+      "padding_overhead_ratio": 1.3131449860291835,
+      "enable_pdl": false,
+      "act_grad_dtype": "float32",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 12.981,
+      "reset_weights_ms": 56.727,
+      "prepare_batch_ms": 0.428,
+      "ms_per_step": 30.122,
+      "step_ms": 30.122,
+      "eval_step_ms": 8.495,
+      "bytes_per_sec": 271795.41,
+      "slab_mib": 1016.245,
+      "slab_peak_mib": 1016.245,
+      "total_vram_mib": 1209.723,
+      "vram_mib": 1209.723,
+      "graph_nodes": 2039,
+      "pdl_edges": 591,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 1913,
+        "eager_total_ms": 176.2917,
+        "graph_replay_ms": 28.5974,
+        "graph_speedup_x": 6.16,
+        "launch_overhead_saved_ms": 147.6943,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 48.8958,
+            "pct": 27.8
+          },
+          {
+            "name": "bwd",
+            "ms": 127.2231,
+            "pct": 72.2
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "causal_pchunk_depth",
+        "reset_ssd_on_doc": true,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 0.363606,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "looped_hnet1_v3_pdl": {
+      "variant": "looped_hnet1_smol",
+      "vocab_size": 256,
+      "seq_len": 1024,
+      "main_seq_len": 256,
+      "params_total": 11252672,
+      "theoretical_mflops_per_byte": 54.97173333333333,
+      "actual_gpu_mflops_per_byte": 72.185856,
+      "padding_overhead_ratio": 1.3131449860291835,
+      "enable_pdl": true,
+      "act_grad_dtype": "float32",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 1.667,
+      "reset_weights_ms": 61.452,
+      "prepare_batch_ms": 0.423,
+      "ms_per_step": 29.257,
+      "step_ms": 29.257,
+      "eval_step_ms": 9.03,
+      "bytes_per_sec": 279832.62,
+      "slab_mib": 1016.245,
+      "slab_peak_mib": 1016.245,
+      "total_vram_mib": 1209.723,
+      "vram_mib": 1209.723,
+      "graph_nodes": 2039,
+      "pdl_edges": 591,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 1913,
+        "eager_total_ms": 178.0529,
+        "graph_replay_ms": 29.4346,
+        "graph_speedup_x": 6.05,
+        "launch_overhead_saved_ms": 148.6183,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 50.0531,
+            "pct": 28.1
+          },
+          {
+            "name": "bwd",
+            "ms": 127.8279,
+            "pct": 71.9
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "causal_pchunk_depth",
+        "reset_ssd_on_doc": true,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 0.363606,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "looped_hnet1_v3_bf16_actgrad": {
+      "variant": "looped_hnet1_smol",
+      "vocab_size": 256,
+      "seq_len": 1024,
+      "main_seq_len": 256,
+      "params_total": 11252672,
+      "theoretical_mflops_per_byte": 54.97173333333333,
+      "actual_gpu_mflops_per_byte": 72.185856,
+      "padding_overhead_ratio": 1.3131449860291835,
+      "enable_pdl": true,
+      "act_grad_dtype": "bfloat16",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 4.411,
+      "reset_weights_ms": 55.342,
+      "prepare_batch_ms": 0.426,
+      "ms_per_step": 25.473,
+      "step_ms": 25.473,
+      "eval_step_ms": 8.406,
+      "bytes_per_sec": 321395.51,
+      "slab_mib": 963.245,
+      "slab_peak_mib": 963.245,
+      "total_vram_mib": 1156.723,
+      "vram_mib": 1156.723,
+      "graph_nodes": 1797,
+      "pdl_edges": 579,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 1671,
+        "eager_total_ms": 158.2669,
+        "graph_replay_ms": 24.883,
+        "graph_speedup_x": 6.36,
+        "launch_overhead_saved_ms": 133.3839,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 48.6565,
+            "pct": 30.8
+          },
+          {
+            "name": "bwd",
+            "ms": 109.4174,
+            "pct": 69.2
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "causal_pchunk_depth",
+        "reset_ssd_on_doc": true,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 0.363606,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "looped_hnet1_v3_l2_persist": {
+      "variant": "looped_hnet1_smol",
+      "vocab_size": 256,
+      "seq_len": 1024,
+      "main_seq_len": 256,
+      "params_total": 11252672,
+      "theoretical_mflops_per_byte": 54.97173333333333,
+      "actual_gpu_mflops_per_byte": 72.185856,
+      "padding_overhead_ratio": 1.3131449860291835,
+      "enable_pdl": true,
+      "act_grad_dtype": "bfloat16",
+      "l2_persist": {
+        "enabled": true,
+        "pinned": true,
+        "arena_ptr": 15015245824,
+        "arena_bytes": 15476736,
+        "arena_mib": 14.76
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.5,
+      "make_trainer_s": 1.51,
+      "reset_weights_ms": 54.966,
+      "prepare_batch_ms": 0.416,
+      "ms_per_step": 25.39,
+      "step_ms": 25.39,
+      "eval_step_ms": 8.468,
+      "bytes_per_sec": 322443.62,
+      "slab_mib": 963.245,
+      "slab_peak_mib": 963.245,
+      "total_vram_mib": 1156.723,
+      "vram_mib": 1156.723,
+      "graph_nodes": 1797,
+      "pdl_edges": 579,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 1671,
+        "eager_total_ms": 156.7074,
+        "graph_replay_ms": 25.0367,
+        "graph_speedup_x": 6.26,
+        "launch_overhead_saved_ms": 131.6707,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 48.3079,
+            "pct": 30.9
+          },
+          {
+            "name": "bwd",
+            "ms": 108.1958,
+            "pct": 69.1
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "causal_pchunk_depth",
+        "reset_ssd_on_doc": true,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 0.363606,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "looped_hnet1_v3_mcap125": {
+      "variant": "looped_hnet1_smol",
+      "vocab_size": 256,
+      "seq_len": 1024,
+      "main_seq_len": 224,
+      "params_total": 11252672,
+      "theoretical_mflops_per_byte": 54.97173333333333,
+      "actual_gpu_mflops_per_byte": 65.64864,
+      "padding_overhead_ratio": 1.1942253958398013,
+      "enable_pdl": true,
+      "act_grad_dtype": "bfloat16",
+      "l2_persist": {
+        "enabled": true,
+        "pinned": true,
+        "arena_ptr": 13444298752,
+        "arena_bytes": 15476736,
+        "arena_mib": 14.76
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.25,
+      "make_trainer_s": 1.508,
+      "reset_weights_ms": 60.424,
+      "prepare_batch_ms": 0.427,
+      "ms_per_step": 24.498,
+      "step_ms": 24.498,
+      "eval_step_ms": 8.396,
+      "bytes_per_sec": 334188.86,
+      "slab_mib": 907.801,
+      "slab_peak_mib": 907.801,
+      "total_vram_mib": 1101.264,
+      "vram_mib": 1101.264,
+      "graph_nodes": 1797,
+      "pdl_edges": 579,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 1671,
+        "eager_total_ms": 157.1095,
+        "graph_replay_ms": 24.0936,
+        "graph_speedup_x": 6.52,
+        "launch_overhead_saved_ms": 133.0159,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 48.4022,
+            "pct": 30.8
+          },
+          {
+            "name": "bwd",
+            "ms": 108.5343,
+            "pct": 69.2
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "causal_pchunk_depth",
+        "reset_ssd_on_doc": true,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 0.363606,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "looped_hnet1_v3_mxfp8": {
+      "variant": "looped_hnet1_smol",
+      "vocab_size": 256,
+      "seq_len": 1024,
+      "main_seq_len": 224,
+      "params_total": 11252672,
+      "theoretical_mflops_per_byte": 54.97173333333333,
+      "actual_gpu_mflops_per_byte": 65.64864,
+      "padding_overhead_ratio": 1.1942253958398013,
+      "enable_pdl": true,
+      "act_grad_dtype": "bfloat16",
+      "l2_persist": {
+        "enabled": true,
+        "pinned": true,
+        "arena_ptr": 14791097856,
+        "arena_bytes": 15476736,
+        "arena_mib": 14.76
+      },
+      "use_mxfp8_byte_proj": true,
+      "m_cap_ratio": 1.25,
+      "make_trainer_s": 6.253,
+      "reset_weights_ms": 54.903,
+      "prepare_batch_ms": 0.427,
+      "ms_per_step": 22.128,
+      "step_ms": 22.128,
+      "eval_step_ms": 8.291,
+      "bytes_per_sec": 369985.38,
+      "slab_mib": 907.801,
+      "slab_peak_mib": 907.801,
+      "total_vram_mib": 1101.264,
+      "vram_mib": 1101.264,
+      "graph_nodes": 1877,
+      "pdl_edges": 579,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 1751,
+        "eager_total_ms": 167.1906,
+        "graph_replay_ms": 21.6884,
+        "graph_speedup_x": 7.71,
+        "launch_overhead_saved_ms": 145.5021,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 52.2491,
+            "pct": 31.3
+          },
+          {
+            "name": "bwd",
+            "ms": 114.7559,
+            "pct": 68.7
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "causal_pchunk_depth",
+        "reset_ssd_on_doc": true,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 0.551926,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    },
+    "hnet1_smol_v3_opt": {
+      "variant": "hnet1_smol",
+      "vocab_size": 256,
+      "seq_len": 1024,
+      "main_seq_len": 224,
+      "params_total": 26728384,
+      "theoretical_mflops_per_byte": 46.88896,
+      "actual_gpu_mflops_per_byte": 54.89664,
+      "padding_overhead_ratio": 1.1707796462109632,
+      "enable_pdl": true,
+      "act_grad_dtype": "bfloat16",
+      "l2_persist": {
+        "enabled": false,
+        "pinned": false,
+        "arena_bytes": 0
+      },
+      "use_mxfp8_byte_proj": false,
+      "m_cap_ratio": 1.25,
+      "make_trainer_s": 1.487,
+      "reset_weights_ms": 131.532,
+      "prepare_batch_ms": 0.419,
+      "ms_per_step": 21.58,
+      "step_ms": 21.58,
+      "eval_step_ms": 7.072,
+      "bytes_per_sec": 379379.3,
+      "slab_mib": 810.32,
+      "slab_peak_mib": 810.32,
+      "total_vram_mib": 1269.416,
+      "vram_mib": 1269.416,
+      "graph_nodes": 1445,
+      "pdl_edges": 631,
+      "region_profile": {
+        "iters": 5,
+        "graph_nodes": 1231,
+        "eager_total_ms": 114.9899,
+        "graph_replay_ms": 20.4908,
+        "graph_speedup_x": 5.61,
+        "launch_overhead_saved_ms": 94.4992,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 40.0431,
+            "pct": 34.9
+          },
+          {
+            "name": "bwd",
+            "ms": 74.82,
+            "pct": 65.1
+          }
+        ]
+      },
+      "causality_guard": {
+        "strictly_causal": true,
+        "probe_executed": true,
+        "depth_mode": "fixed",
+        "reset_ssd_on_doc": true,
+        "max_prefix_diff": 0.0,
+        "max_suffix_diff": 0.560998,
+        "doc1_to_doc0_diff": 0.0,
+        "doc0_to_doc1_diff": 0.0
+      }
+    }
+  },
+  "updated_utc": "2026-12-23T17:22:20Z"
+}

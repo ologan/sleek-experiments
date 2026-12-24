@@ -1,0 +1,723 @@
+{
+  "schema": "r109-modal-b200-gate1-opt-v3",
+  "mode": "gate1_opt",
+  "gpu": "NVIDIA B200",
+  "sm": "sm_100",
+  "vram_gib": 178.36,
+  "driver": "13.5",
+  "bundle_target": "sm_100f",
+  "bundle_kernel_cache_sha256": "3bdbb727aac29b50c17df73c165d5ba4fd44b8ae013c2047aaa87bc7b57cbd53",
+  "airgap": {
+    "target": "sm_100f",
+    "sleek_ptx_offline": "1",
+    "sleek_aot_offline": "1",
+    "sleek_precompiled_only": "1",
+    "sleek_dsl_block": "torch",
+    "torch_imported": false,
+    "ptxas_in_path": false,
+    "nvcc_in_path": false,
+    "ptxas_invocations": 0,
+    "cute_runtime_preloaded": true,
+    "kernel_cache_root": "/tmp/r104_cache_3bdbb727aac2"
+  },
+  "profiler_tools": {
+    "ncu_available": false,
+    "nsys_available": false,
+    "profile_regions_captured": true
+  },
+  "worker_elapsed_s": 23.74,
+  "benchmarks": {
+    "bs4": {
+      "batch_size": 4,
+      "arms": {
+        "base": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 4,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": false,
+          "act_grad_dtype": "float32",
+          "pdl_edges": 555,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 14.13,
+          "eval_step_ms": 3.856,
+          "bytes_per_sec": 579696.3,
+          "graph_nodes": 1687,
+          "slab_peak_mib": 1259.54,
+          "total_accounted_mib": 1814.4,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1561
+          }
+        },
+        "+pdl": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 4,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": true,
+          "act_grad_dtype": "float32",
+          "pdl_edges": 555,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 14.126,
+          "eval_step_ms": 3.855,
+          "bytes_per_sec": 579855.8,
+          "graph_nodes": 1687,
+          "slab_peak_mib": 1259.54,
+          "total_accounted_mib": 1814.4,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1561
+          }
+        },
+        "+bf16_actgrad": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 4,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 12.96,
+          "eval_step_ms": 3.86,
+          "bytes_per_sec": 632015.4,
+          "graph_nodes": 1486,
+          "slab_peak_mib": 1205.64,
+          "total_accounted_mib": 1760.5,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1360
+          }
+        },
+        "+l2_persist": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 4,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": true,
+            "pinned": true,
+            "arena_ptr": 13486377472,
+            "arena_bytes": 57425408,
+            "arena_mib": 54.765
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 13.078,
+          "eval_step_ms": 3.891,
+          "bytes_per_sec": 626329.0,
+          "graph_nodes": 1486,
+          "slab_peak_mib": 1205.64,
+          "total_accounted_mib": 1760.5,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1360
+          }
+        },
+        "+mcap125": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 4,
+          "seq_len": 2048,
+          "main_seq_len": 432,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 138.714,
+          "padding_overhead_ratio": 1.217,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": true,
+            "pinned": true,
+            "arena_ptr": 13486377472,
+            "arena_bytes": 57425408,
+            "arena_mib": 54.765
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.25,
+          "ms_per_step": 12.555,
+          "eval_step_ms": 3.719,
+          "bytes_per_sec": 652413.6,
+          "graph_nodes": 1486,
+          "slab_peak_mib": 1100.18,
+          "total_accounted_mib": 1654.98,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1360
+          }
+        },
+        "bpe_smol_v16384": {
+          "variant": "bpe_smol",
+          "batch_size": 4,
+          "seq_len": 576,
+          "main_seq_len": 576,
+          "params_total": 62929664,
+          "theoretical_mflops_per_byte": 113.376,
+          "actual_gpu_mflops_per_byte": 113.376,
+          "padding_overhead_ratio": 1.0,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 200,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 5.683,
+          "eval_step_ms": 1.609,
+          "bytes_per_sec": 1320986.7,
+          "graph_nodes": 622,
+          "slab_peak_mib": 533.85,
+          "total_accounted_mib": 1614.49,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 529
+          }
+        },
+        "+mxfp8_byte_proj": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 4,
+          "seq_len": 2048,
+          "main_seq_len": 432,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 138.714,
+          "padding_overhead_ratio": 1.217,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": true,
+            "pinned": true,
+            "arena_ptr": 13486377472,
+            "arena_bytes": 57425408,
+            "arena_mib": 54.765
+          },
+          "use_mxfp8_byte_proj": true,
+          "m_cap_ratio": 1.25,
+          "ms_per_step": 12.419,
+          "eval_step_ms": 3.783,
+          "bytes_per_sec": 659551.9,
+          "graph_nodes": 1566,
+          "slab_peak_mib": 1100.18,
+          "total_accounted_mib": 1654.98,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1440
+          }
+        }
+      },
+      "clc_gemm_ab": {
+        "batch_size": 4,
+        "shapes": [
+          {
+            "shape": "byte_in_proj_zxbc",
+            "M": 8192,
+            "N": 1088,
+            "K": 256,
+            "static_us": 10.02,
+            "clc_us": 9.64,
+            "speedup_x": 1.0397,
+            "delta_pct": -3.82,
+            "static_tflops": 455.32,
+            "clc_tflops": 473.4
+          },
+          {
+            "shape": "byte_out_proj",
+            "M": 8192,
+            "N": 256,
+            "K": 512,
+            "static_us": 7.6,
+            "clc_us": 7.48,
+            "speedup_x": 1.0157,
+            "delta_pct": -1.55,
+            "static_tflops": 282.59,
+            "clc_tflops": 287.04
+          },
+          {
+            "shape": "core_qkv",
+            "M": 1728,
+            "N": 768,
+            "K": 768,
+            "static_us": 8.66,
+            "clc_us": 8.5,
+            "speedup_x": 1.019,
+            "delta_pct": -1.86,
+            "static_tflops": 235.34,
+            "clc_tflops": 239.8
+          },
+          {
+            "shape": "core_mlp_up",
+            "M": 1728,
+            "N": 2432,
+            "K": 768,
+            "static_us": 9.08,
+            "clc_us": 8.97,
+            "speedup_x": 1.0126,
+            "delta_pct": -1.24,
+            "static_tflops": 710.98,
+            "clc_tflops": 719.91
+          },
+          {
+            "shape": "core_mlp_down",
+            "M": 1728,
+            "N": 768,
+            "K": 2432,
+            "static_us": 15.89,
+            "clc_us": 15.76,
+            "speedup_x": 1.0082,
+            "delta_pct": -0.81,
+            "static_tflops": 406.2,
+            "clc_tflops": 409.53
+          },
+          {
+            "shape": "bpe_mlp_up",
+            "M": 2304,
+            "N": 2048,
+            "K": 768,
+            "static_us": 9.09,
+            "clc_us": 8.92,
+            "speedup_x": 1.0191,
+            "delta_pct": -1.87,
+            "static_tflops": 797.06,
+            "clc_tflops": 812.27
+          }
+        ],
+        "total_static_us": 60.35,
+        "total_clc_us": 59.27,
+        "aggregate_speedup_x": 1.0181,
+        "aggregate_delta_pct": -1.78
+      },
+      "profile_regions_mcap125": {
+        "iters": 10,
+        "graph_nodes": 1360,
+        "eager_total_ms": 34.2819,
+        "graph_replay_ms": 11.9567,
+        "graph_speedup_x": 2.87,
+        "launch_overhead_saved_ms": 22.3252,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 10.5571,
+            "pct": 30.8
+          },
+          {
+            "name": "bwd",
+            "ms": 23.7115,
+            "pct": 69.2
+          }
+        ]
+      }
+    },
+    "bs16": {
+      "batch_size": 16,
+      "arms": {
+        "base": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 16,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": false,
+          "act_grad_dtype": "float32",
+          "pdl_edges": 555,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 34.107,
+          "eval_step_ms": 7.84,
+          "bytes_per_sec": 960601.7,
+          "graph_nodes": 1687,
+          "slab_peak_mib": 5038.16,
+          "total_accounted_mib": 5593.72,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1561
+          }
+        },
+        "+pdl": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 16,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": true,
+          "act_grad_dtype": "float32",
+          "pdl_edges": 555,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 34.165,
+          "eval_step_ms": 7.771,
+          "bytes_per_sec": 958961.7,
+          "graph_nodes": 1687,
+          "slab_peak_mib": 5038.16,
+          "total_accounted_mib": 5593.72,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1561
+          }
+        },
+        "+bf16_actgrad": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 16,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 29.294,
+          "eval_step_ms": 7.677,
+          "bytes_per_sec": 1118411.2,
+          "graph_nodes": 1486,
+          "slab_peak_mib": 4822.16,
+          "total_accounted_mib": 5377.72,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1360
+          }
+        },
+        "+l2_persist": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 16,
+          "seq_len": 2048,
+          "main_seq_len": 512,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 160.936,
+          "padding_overhead_ratio": 1.412,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": true,
+            "pinned": true,
+            "arena_ptr": 13486377472,
+            "arena_bytes": 57425408,
+            "arena_mib": 54.765
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 29.543,
+          "eval_step_ms": 7.667,
+          "bytes_per_sec": 1109006.6,
+          "graph_nodes": 1486,
+          "slab_peak_mib": 4822.16,
+          "total_accounted_mib": 5377.72,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1360
+          }
+        },
+        "+mcap125": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 16,
+          "seq_len": 2048,
+          "main_seq_len": 432,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 138.714,
+          "padding_overhead_ratio": 1.217,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": true,
+            "pinned": true,
+            "arena_ptr": 13486377472,
+            "arena_bytes": 57425408,
+            "arena_mib": 54.765
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.25,
+          "ms_per_step": 28.333,
+          "eval_step_ms": 7.36,
+          "bytes_per_sec": 1156348.1,
+          "graph_nodes": 1486,
+          "slab_peak_mib": 4400.29,
+          "total_accounted_mib": 4955.78,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1360
+          }
+        },
+        "bpe_smol_v16384": {
+          "variant": "bpe_smol",
+          "batch_size": 16,
+          "seq_len": 576,
+          "main_seq_len": 576,
+          "params_total": 62929664,
+          "theoretical_mflops_per_byte": 113.376,
+          "actual_gpu_mflops_per_byte": 113.376,
+          "padding_overhead_ratio": 1.0,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 200,
+          "l2_persist": {
+            "enabled": false,
+            "pinned": false,
+            "arena_bytes": 0
+          },
+          "use_mxfp8_byte_proj": false,
+          "m_cap_ratio": 1.5,
+          "ms_per_step": 11.361,
+          "eval_step_ms": 2.934,
+          "bytes_per_sec": 2754805.6,
+          "graph_nodes": 640,
+          "slab_peak_mib": 1952.31,
+          "total_accounted_mib": 3033.06,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 547
+          }
+        },
+        "+mxfp8_byte_proj": {
+          "variant": "looped_hnet1_smol_v3",
+          "batch_size": 16,
+          "seq_len": 2048,
+          "main_seq_len": 432,
+          "params_total": 32293824,
+          "theoretical_mflops_per_byte": 113.947,
+          "actual_gpu_mflops_per_byte": 138.714,
+          "padding_overhead_ratio": 1.217,
+          "enable_pdl": true,
+          "act_grad_dtype": "bfloat16",
+          "pdl_edges": 547,
+          "l2_persist": {
+            "enabled": true,
+            "pinned": true,
+            "arena_ptr": 13486377472,
+            "arena_bytes": 57425408,
+            "arena_mib": 54.765
+          },
+          "use_mxfp8_byte_proj": true,
+          "m_cap_ratio": 1.25,
+          "ms_per_step": 27.433,
+          "eval_step_ms": 7.521,
+          "bytes_per_sec": 1194306.2,
+          "graph_nodes": 1566,
+          "slab_peak_mib": 4400.29,
+          "total_accounted_mib": 4955.78,
+          "graph_parity": {
+            "passed": true,
+            "loss_bit_exact": true,
+            "mismatched_grads": [],
+            "max_abs_diff": 0.0,
+            "nodes": 1440
+          }
+        }
+      },
+      "clc_gemm_ab": {
+        "batch_size": 16,
+        "shapes": [
+          {
+            "shape": "byte_in_proj_zxbc",
+            "M": 32768,
+            "N": 1088,
+            "K": 256,
+            "static_us": 27.5,
+            "clc_us": 26.94,
+            "speedup_x": 1.0209,
+            "delta_pct": -2.05,
+            "static_tflops": 663.66,
+            "clc_tflops": 677.53
+          },
+          {
+            "shape": "byte_out_proj",
+            "M": 32768,
+            "N": 256,
+            "K": 512,
+            "static_us": 10.1,
+            "clc_us": 9.84,
+            "speedup_x": 1.0264,
+            "delta_pct": -2.57,
+            "static_tflops": 850.34,
+            "clc_tflops": 872.79
+          },
+          {
+            "shape": "core_qkv",
+            "M": 6912,
+            "N": 768,
+            "K": 768,
+            "static_us": 12.19,
+            "clc_us": 11.87,
+            "speedup_x": 1.0274,
+            "delta_pct": -2.67,
+            "static_tflops": 668.78,
+            "clc_tflops": 687.1
+          },
+          {
+            "shape": "core_mlp_up",
+            "M": 6912,
+            "N": 2432,
+            "K": 768,
+            "static_us": 19.42,
+            "clc_us": 19.09,
+            "speedup_x": 1.0175,
+            "delta_pct": -1.72,
+            "static_tflops": 1329.38,
+            "clc_tflops": 1352.64
+          },
+          {
+            "shape": "core_mlp_down",
+            "M": 6912,
+            "N": 768,
+            "K": 2432,
+            "static_us": 26.71,
+            "clc_us": 26.43,
+            "speedup_x": 1.0107,
+            "delta_pct": -1.06,
+            "static_tflops": 966.65,
+            "clc_tflops": 976.99
+          },
+          {
+            "shape": "bpe_mlp_up",
+            "M": 9216,
+            "N": 2048,
+            "K": 768,
+            "static_us": 19.57,
+            "clc_us": 19.08,
+            "speedup_x": 1.0254,
+            "delta_pct": -2.47,
+            "static_tflops": 1481.6,
+            "clc_tflops": 1519.17
+          }
+        ],
+        "total_static_us": 115.5,
+        "total_clc_us": 113.25,
+        "aggregate_speedup_x": 1.0199,
+        "aggregate_delta_pct": -1.95
+      },
+      "profile_regions_mcap125": {
+        "iters": 10,
+        "graph_nodes": 1360,
+        "eager_total_ms": 31.8338,
+        "graph_replay_ms": 27.546,
+        "graph_speedup_x": 1.16,
+        "launch_overhead_saved_ms": 4.2878,
+        "regions": [
+          {
+            "name": "fwd",
+            "ms": 7.79,
+            "pct": 24.5
+          },
+          {
+            "name": "bwd",
+            "ms": 24.0353,
+            "pct": 75.5
+          }
+        ]
+      }
+    }
+  },
+  "pass": true,
+  "git_sha_sleek": "48eaf3558e75",
+  "git_sha_experiments": "cafc9873da50",
+  "modal_wall_s": 39.22,
+  "usd_per_s": 0.0021,
+  "modal_est_usd": 0.0824
+}

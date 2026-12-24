@@ -1,24 +1,34 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Clean-room Blackwell ``v4_ext`` PTX 8.8 kernels for ``ZipSRAdamW`` Round 108 extensions.
+"""Clean-room Blackwell ``v4_ext`` PTX 8.8 kernels for ``ZipSRAdamW`` Round 108/109 extensions.
 
-Provides three 0-spill, ``fence_lint``/``pdl_lint``-clean multi-tensor PTX 8.8 kernels built
+Provides four 0-spill, ``<=64``-register, ``fence_lint``/``pdl_lint``-clean PTX 8.8 kernels built
 strictly on public Sleek primitives (``sleek.compile_ptx_to_cubin``, ``sleek.quant``):
 
-1. ``generate_zipsr_v4_ext_ptx``:
-   Fused multi-tensor 4-bit ZipSR-AdamW kernel (``B=128``, 1 warp/block, ``.f32x2`` vector SIMD,
-   ``redux.sync.max.u32``, PDL ``griddepcontrol.wait`` / ``launch_dependents``) supporting:
+1. ``generate_zipsr_cautious_count_ptx``:
+   Lightweight fused PDL Pass-1 kernel (single-tensor and multi-tensor) that computes exact
+   per-tensor Cautious active counts ``c_cnt[slot] = sum_{i=0..N-1} I(m_i * g_i > 0)`` across all
+   Cautious-enabled tensors (both ZipSR NF4-m tensors and FP32-master tensors) via Blackwell
+   ``redux.sync.add.u32`` + CTA-level shared-memory merge + 1 deterministic ``atom.global.add.u32``
+   per interior CTA, emitting ``griddepcontrol.launch_dependents``.
+2. ``generate_zipsr_v4_ext_ptx``:
+   Fused single-tensor / multi-tensor 4-bit ZipSR-AdamW kernel (``B=128``, 1 warp/block,
+   ``.f32x2`` vector SIMD, ``redux.sync.max.u32``, PDL ``griddepcontrol.wait`` /
+   ``launch_dependents``) supporting:
+     - Both ``scalar_abi="sleek"`` (with mutable device ``p_seed_u32`` pointer for zero-recapture
+       multi-seed CUDA graphs) and ``scalar_abi="plugin_0d"`` (``ZipSRKernelBackend`` ABI),
      - Per-tensor ``lr_scale`` and ``wd_scale`` inside a 16-byte-aligned 96-byte descriptor,
-     - Optional blockwise cautious masking (``1[m_i * g_i > 0]`` rescaled by ``N_valid / count``
-       via 1-instruction Blackwell ``redux.sync.add.u32``) gated per tensor via descriptor bit 0,
-     - Optional clean-room blockwise signed ``int8`` Kahan weight residual compensation
-       (``weight_mode="bf16_int8_kahan"``, ``+1.03125 B/param``, deterministic RN BF16 store).
-2. ``generate_fp32_master_adamw_mt_ptx``:
-   Fused multi-tensor FP32-master AdamW PDL kernel (1 warp/128 elems, 64-byte descriptor) for
-   selectively protected parameters (H-Net routers, norms, embeddings, SSM scalars, exit gates)
-   with per-tensor ``lr_scale``/``wd_scale``, optional per-tensor cautious masking, and exact
-   deterministic ``cvt.rn.bf16.f32`` writeback (zero SR jitter on H-Net boundary routers).
-3. ``generate_cast_bf16_to_f32_ptx``:
+     - Exact per-tensor Cautious masking (Liang et al., 2024; reads Pass-1 ``c_cnt[slot]``) as
+       well as ``cautious_mode="blockwise_clamped"`` (``min(n_valid / max(1, cnt_128), 4.0)``),
+     - Exact per-element ULP-relative signed ``int8`` Kahan weight residual compensation
+       (``weight_mode="bf16_int8_kahan"``, ``+1.00 B/param``, ZERO ``s_c`` scale tensor,
+       exact ``2.0625 B/param`` total state, deterministic RN BF16 store),
+     - Hardened PCG-LCG PRNG with ``x ^ (x >> 16)`` output permutation on all 4 ``v`` draws.
+3. ``generate_fp32_master_adamw_mt_ptx``:
+   Fused multi-tensor FP32-master AdamW PDL kernel (64-byte descriptor) for selectively protected
+   parameters (routers, norms, embeddings, SSM scalars) with per-tensor ``lr_scale``/``wd_scale``,
+   exact per-tensor or clamped-blockwise Cautious masking, and exact RN BF16 writeback.
+4. ``generate_cast_bf16_to_f32_ptx``:
    Minimal GPU-side BF16 -> FP32 master-weight initializer for zero-host-sync ``reset_state()``.
 """
 from __future__ import annotations
@@ -35,7 +45,9 @@ from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
 ZIPSR_BLOCK_SIZE = 128
 ZIPSR_V4_EXT_BLOCKS_PER_WARP = 4
 ZIPSR_V4_EXT_DESC_BYTES = 96
+CAUTIOUS_COUNT_DESC_BYTES = 48
 FP32_MT_DESC_BYTES = 64
+CAUTIOUS_BLOCKWISE_SCALE_CAP = 4.0
 
 _ZIPSR_V_CODEBOOK: tuple[float, ...] = (
     0.0,
@@ -59,12 +71,58 @@ _NF4_F32 = np.asarray(sq.NF4_CODEBOOK, dtype=np.float32)
 _ZIP_V_F32 = np.asarray(_ZIPSR_V_CODEBOOK, dtype=np.float32)
 
 
+def _validate_cautious_mode(cautious_mode: str) -> str:
+    mode = str(cautious_mode)
+    if mode not in ("per_tensor", "blockwise_clamped"):
+        raise ValueError(
+            f"Unsupported cautious_mode {cautious_mode!r}; expected 'per_tensor' or 'blockwise_clamped'"
+        )
+    return mode
+
+
+def _validate_scalar_abi(scalar_abi: str) -> str:
+    abi = str(scalar_abi)
+    if abi not in ("sleek", "plugin_0d"):
+        raise ValueError(f"Unsupported scalar_abi {scalar_abi!r}; expected 'sleek' or 'plugin_0d'")
+    return abi
+
+
 def _f32_const_init(vals: Any) -> str:
     return ", ".join(sq.f32_hex(float(v)) for v in vals)
 
 
 def _u32_init(vals: list[int]) -> str:
     return ", ".join(str(int(v)) for v in vals)
+
+
+def bf16_half_ulp_f32_np(w_u16: np.ndarray) -> np.ndarray:
+    """Exact FP32 half-ULP for every finite BF16 bit pattern (normal, subnormal, zero); 0 for Inf/NaN."""
+    u16 = np.asarray(w_u16, dtype=np.uint16)
+    exp = ((u16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint32)
+    e_eff = np.maximum(exp, np.uint32(1))
+    norm_bits = ((exp - np.uint32(8)) << np.uint32(23)).astype(np.uint32)
+    sub_bits = (np.uint32(1) << (np.uint32(14) + e_eff)).astype(np.uint32)
+    hu_bits = np.where(exp < np.uint32(255), np.where(exp < np.uint32(9), sub_bits, norm_bits), np.uint32(0))
+    return hu_bits.astype(np.uint32).view(np.float32)
+
+
+def encode_ulp_kahan_i8_np(p_new: np.ndarray, w_u16: np.ndarray) -> np.ndarray:
+    """Exact per-element ULP-relative signed ``int8`` Kahan encoder (``[-127, 127]``, zero scale tensor)."""
+    p_f32 = np.asarray(p_new, dtype=np.float32)
+    u16 = np.asarray(w_u16, dtype=np.uint16)
+    w_f32 = bf16_u16_to_f32(u16).astype(np.float32)
+    with np.errstate(invalid="ignore"):
+        r = (p_f32 - w_f32).astype(np.float32)
+    exp = ((u16 >> np.uint16(7)) & np.uint16(0xFF)).astype(np.uint32)
+    e_eff = np.maximum(exp, np.uint32(1))
+    fin = exp < np.uint32(255)
+    is_small = exp < np.uint32(8)
+    s1 = np.where(is_small, np.float32(65536.0), np.float32(1.0))
+    s2_exp = np.where(is_small, np.uint32(246) - e_eff, np.uint32(262) - exp)
+    s2 = np.where(fin, (s2_exp << np.uint32(23)).astype(np.uint32), np.uint32(0)).view(np.float32)
+    q = ((r * s1) * s2) * np.float32(127.0)
+    q = np.where(fin, q, np.float32(0.0))
+    return np.rint(np.clip(q, np.float32(-127.0), np.float32(127.0))).astype(np.int8)
 
 
 @functools.lru_cache(maxsize=2)
@@ -132,6 +190,20 @@ def _emit_v4_pcg_lcg_step(lines: list[str], state_reg: str) -> None:
     lines.append(f"    mad.lo.u32 {state_reg}, {state_reg}, 747796405, 2891336453;")
 
 
+def _emit_v4_pcg_lcg_u12(lines: list[str], state_reg: str, tmp_u: str, out_f32: str) -> None:
+    """Advance PCG-LCG, apply ``x ^ (x >> 16)`` permutation, and map top 23 bits to FP32 in ``[1, 2)``."""
+    _emit_v4_pcg_lcg_step(lines, state_reg)
+    lines.extend(
+        [
+            f"    shr.u32 {tmp_u}, {state_reg}, 16;",
+            f"    xor.b32 {tmp_u}, {state_reg}, {tmp_u};",
+            f"    shr.u32 {tmp_u}, {tmp_u}, 9;",
+            f"    or.b32  {tmp_u}, {tmp_u}, 0x3F800000;",
+            f"    mov.b32 {out_f32}, {tmp_u};",
+        ]
+    )
+
+
 def _emit_bf16x2_pack(
     lines: list[str],
     lo_f32: str,
@@ -180,17 +252,476 @@ def _emit_bf16x2_pack(
     )
 
 
+def _emit_per_tensor_cautious_scale(lines: list[str], rd_ccnt: str, numel_reg: str) -> None:
+    """Compute exact per-tensor ``c_scale = float(N) / max(1.0, float(c_cnt))`` (0 if ``c_cnt == 0``)."""
+    lines.extend(
+        [
+            f"    ld.global.u32 %c_cnt, [{rd_ccnt}];",
+            "    setp.gt.u32 %p_b0, %c_cnt, 0;",
+            "    max.u32 %tmp_u1, %c_cnt, 1;",
+            f"    cvt.rn.f32.u32 %f_nvalid, {numel_reg};",
+            "    cvt.rn.f32.u32 %tmp_f0, %tmp_u1;",
+            "    rcp.approx.ftz.f32 %tmp_f1, %tmp_f0;",
+            "    mul.f32 %tmp_f2, %tmp_f0, %tmp_f1;",
+            "    sub.f32 %tmp_f2, 0f40000000, %tmp_f2;",
+            "    mul.f32 %tmp_f1, %tmp_f1, %tmp_f2;",
+            "    mul.f32 %tmp_f0, %f_nvalid, %tmp_f1;",
+            "    selp.f32 %c_scale, %tmp_f0, 0f00000000, %p_b0;",
+        ]
+    )
+
+
+def generate_zipsr_cautious_count_ptx(
+    *,
+    target: str,
+    multi_tensor: bool = True,
+    blocks_per_warp: int = ZIPSR_V4_EXT_BLOCKS_PER_WARP,
+    use_pdl: bool = True,
+    scalar_abi: str = "sleek",
+) -> tuple[str, str]:
+    """Generate lightweight fused PDL Pass-1 kernel for exact per-tensor Cautious active counts.
+
+    Computes ``c_cnt[slot] = sum_{i=0..N-1} I(m_new_i * g_i > 0)`` across all Cautious-enabled
+    tensors (both ZipSR NF4-m and FP32-master tensors) using ``redux.sync.add.u32`` + CTA-level
+    shared-memory merge + 1 deterministic ``atom.global.add.u32`` per interior CTA.
+
+    Descriptor layout for ``multi_tensor=True`` (``<4Q4I``, 48 bytes, 16-byte aligned):
+      +0 : g_ptr (u64, BF16 if flags&2 == 0 else FP32)
+      +8 : m_ptr (u64, NF4 packed m_q if flags&1 == 0 else FP32 m)
+      +16: sm_ptr (u64, per-block s_m if flags&1 == 0 else unused)
+      +24: pad64 (u64)
+      +32: t_blk_start (u32), +36: numel (u32), +40: flags (u32: bit0=is_fp32_m, bit1=g_is_f32),
+      +44: cnt_slot (u32: index into ``p_c_cnt`` uint32 array)
+    """
+    abi = _validate_scalar_abi(scalar_abi)
+    is_plug = abi == "plugin_0d"
+    tables = _build_v4_o1_tables()
+    mt_tag = "mt" if multi_tensor else "s1"
+    abi_tag = "plug0d" if is_plug else "sleek"
+    kname = f"sleek_zipsr_cautious_count_{mt_tag}_k{int(blocks_per_warp)}_pdl{int(use_pdl)}_{abi_tag}"
+
+    lines: list[str] = [
+        ".version 8.8",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".const .align 16 .f32 c_nf4[16] = {{{_f32_const_init(tables['nf4'])}}};",
+        "",
+        f".visible .entry {kname}(",
+    ]
+    if multi_tensor:
+        lines.extend(
+            [
+                "    .param .u64 p_desc,",
+                "    .param .u64 p_blk_ends,",
+                "    .param .u64 p_c_cnt,",
+                "    .param .u32 p_num_tensors,",
+                "    .param .u32 p_total_blocks,",
+            ]
+        )
+        if not is_plug:
+            lines.append("    .param .u64 p_clip_scale,")
+        lines.append("    .param .f32 p_b1")
+    else:
+        lines.extend(
+            [
+                "    .param .u64 p_grad,",
+                "    .param .u64 p_m,",
+                "    .param .u64 p_sm,",
+                "    .param .u64 p_c_cnt,",
+            ]
+        )
+        if not is_plug:
+            lines.append("    .param .u64 p_clip_scale,")
+        lines.extend(
+            [
+                "    .param .u32 p_numel,",
+                "    .param .u32 p_flags,",
+                "    .param .f32 p_b1",
+            ]
+        )
+
+    lines.extend(
+        [
+            ") {",
+            "    .shared .align 16 .f32 sm_nf4[16];",
+            "    .shared .align 16 .u32 sm_slot[4];",
+            "    .shared .align 16 .u32 sm_acc[4];",
+            "    .reg .pred %p_l0, %p_loop, %p_full, %p_align, %p_fp32m, %p_gf32, %p_valid<4>, %p_ca<4>, %p_eq, %p_pos;",
+            "    .reg .b16 %tmp_h0, %mq_u16;",
+            "    .reg .b32 %g01, %g23;",
+            "    .reg .u32 %r_tid, %r_ctaid, %lane, %warp_local, %blk_start, %blk_end_w, %g_blk, %blk_id, %base, %idx0, %numel;",
+            "    .reg .u32 %ntensors, %tot_blks, %bs_lo, %bs_hi, %bs_mid, %bs_val, %t_blk_start, %cur_t_end, %t_idx, %t_flags, %cnt_slot;",
+            "    .reg .u32 %mq_raw, %nib<4>, %c_cnt, %w_slot, %w_acc, %sm_addr, %tmp_u<4>;",
+            "    .reg .u32 %cs<4>, %ca<4>;",
+            "    .reg .u64 %rd_desc, %rd_ends, %rd_ccnt, %rd_g, %rd_m, %rd_sm, %rd_c, %rd_g_l, %rd_m_l, %tmp_rd0;",
+            "    .reg .b64 %v_g01, %v_g23, %v_mold01, %v_mold23, %v_m01, %v_m23, %v_k0, %v_k1;",
+            "    .reg .f32 %lut_nf4, %b1, %clip_s, %one_m_b1_c, %sm_old, %b1_sm;",
+            "    .reg .f32 %g<4>, %mold<4>, %tmp_f<4>;",
+            "",
+            "    mov.u32 %r_tid, %tid.x;",
+            "    mov.u32 %r_ctaid, %ctaid.x;",
+            "    and.b32 %lane, %r_tid, 31;",
+            "    shr.u32 %warp_local, %r_tid, 5;",
+            "    setp.lt.u32 %p_l0, %r_tid, 16;",
+            "    @!%p_l0 bra SKIP_NF4_INIT;",
+            "    shl.b32 %tmp_u0, %r_tid, 2;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    mov.u64 %rd_c, c_nf4; add.u64 %rd_c, %rd_c, %tmp_rd0; ld.const.f32 %lut_nf4, [%rd_c];",
+            "    mov.u32 %sm_addr, sm_nf4; add.u32 %sm_addr, %sm_addr, %tmp_u0; st.shared.f32 [%sm_addr], %lut_nf4;",
+            "SKIP_NF4_INIT:",
+            "    bar.sync 0;",
+            "    and.b32 %tmp_u0, %lane, 15;",
+            "    shl.b32 %tmp_u0, %tmp_u0, 2;",
+            "    mov.u32 %sm_addr, sm_nf4; add.u32 %sm_addr, %sm_addr, %tmp_u0; ld.shared.f32 %lut_nf4, [%sm_addr];",
+            "    shl.b32 %tmp_u0, %r_ctaid, 2;",
+            "    add.u32 %tmp_u0, %tmp_u0, %warp_local;",
+            f"    mul.lo.u32 %blk_start, %tmp_u0, {int(blocks_per_warp)};"
+            if int(blocks_per_warp) > 1
+            else "    mov.u32 %blk_start, %tmp_u0;",
+            f"    add.u32 %blk_end_w, %blk_start, {int(blocks_per_warp)};",
+            "    ld.param.f32 %b1, [p_b1];",
+            "    ld.param.u64 %rd_ccnt, [p_c_cnt];",
+        ]
+    )
+    if multi_tensor:
+        lines.append("    ld.param.u32 %tot_blks, [p_total_blocks];")
+    else:
+        lines.extend(
+            [
+                "    ld.param.u32 %numel, [p_numel];",
+                "    add.u32 %tmp_u0, %numel, 127;",
+                "    shr.u32 %tot_blks, %tmp_u0, 7;",
+            ]
+        )
+
+    if use_pdl:
+        lines.append("    griddepcontrol.wait;")
+
+    if is_plug:
+        lines.append("    sub.f32 %one_m_b1_c, 0f3F800000, %b1;")
+    else:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_c, [p_clip_scale];",
+                "    ld.global.f32 %clip_s, [%rd_c];",
+                "    sub.f32 %tmp_f0, 0f3F800000, %b1;",
+                "    mul.f32 %one_m_b1_c, %tmp_f0, %clip_s;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    mov.u32 %w_slot, 0xFFFFFFFF;",
+            "    mov.u32 %w_acc, 0;",
+            "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
+            "    @%p_l0 bra.uni WARP_DONE;",
+            "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
+        ]
+    )
+
+    if multi_tensor:
+        lines.extend(
+            [
+                "    mov.u32 %g_blk, %blk_start;",
+                "    mov.u32 %cur_t_end, 0;",
+                "",
+                "BLK_LOOP:",
+                "    setp.lt.u32 %p_l0, %g_blk, %cur_t_end;",
+                "    @%p_l0 bra.uni SAME_TENSOR;",
+                "    ld.param.u64 %rd_ends, [p_blk_ends];",
+                "    ld.param.u32 %ntensors, [p_num_tensors];",
+                "    mov.u32 %bs_lo, 0;",
+                "    mov.u32 %bs_hi, %ntensors;",
+                "BS_LOOP:",
+                "    setp.ge.u32 %p_l0, %bs_lo, %bs_hi;",
+                "    @%p_l0 bra.uni BS_DONE;",
+                "    add.u32 %bs_mid, %bs_lo, %bs_hi;",
+                "    shr.u32 %bs_mid, %bs_mid, 1;",
+                "    mul.wide.u32 %tmp_rd0, %bs_mid, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.nc.u32 %bs_val, [%rd_c];",
+                "    setp.le.u32 %p_l0, %bs_val, %g_blk;",
+                "    add.u32 %tmp_u0, %bs_mid, 1;",
+                "    selp.u32 %bs_lo, %tmp_u0, %bs_lo, %p_l0;",
+                "    selp.u32 %bs_hi, %bs_hi, %bs_mid, %p_l0;",
+                "    bra.uni BS_LOOP;",
+                "BS_DONE:",
+                "    mov.u32 %t_idx, %bs_lo;",
+                "    mul.wide.u32 %tmp_rd0, %t_idx, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.nc.u32 %cur_t_end, [%rd_c];",
+                "SAME_TENSOR:",
+                "    ld.param.u64 %rd_desc, [p_desc];",
+                f"    mul.wide.u32 %tmp_rd0, %t_idx, {CAUTIOUS_COUNT_DESC_BYTES};",
+                "    add.u64 %rd_c, %rd_desc, %tmp_rd0;",
+                "    ld.global.nc.v2.u64 {%rd_g, %rd_m}, [%rd_c + 0];",
+                "    ld.global.nc.u64 %rd_sm, [%rd_c + 16];",
+                "    ld.global.nc.v4.u32 {%t_blk_start, %numel, %t_flags, %cnt_slot}, [%rd_c + 32];",
+                "    and.b32 %tmp_u0, %t_flags, 1; setp.ne.u32 %p_fp32m, %tmp_u0, 0;",
+                "    and.b32 %tmp_u0, %t_flags, 2; setp.ne.u32 %p_gf32, %tmp_u0, 0;",
+                "    sub.u32 %blk_id, %g_blk, %t_blk_start;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_g, [p_grad];",
+                "    ld.param.u64 %rd_m, [p_m];",
+                "    ld.param.u64 %rd_sm, [p_sm];",
+                "    ld.param.u32 %t_flags, [p_flags];",
+                "    and.b32 %tmp_u0, %t_flags, 1; setp.ne.u32 %p_fp32m, %tmp_u0, 0;",
+                "    and.b32 %tmp_u0, %t_flags, 2; setp.ne.u32 %p_gf32, %tmp_u0, 0;",
+                "    mov.u32 %cnt_slot, 0;",
+                "    mov.u32 %blk_id, %blk_start;",
+                "",
+                "BLK_LOOP:",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    shl.b32 %base, %blk_id, 7;",
+            "    shl.b32 %tmp_u0, %lane, 2;",
+            "    add.u32 %idx0, %base, %tmp_u0;",
+            "    @%p_gf32 bra.uni CC_G_F32_OFF;",
+            "    mul.wide.u32 %tmp_rd0, %idx0, 2;",
+            "    add.u64 %rd_g_l, %rd_g, %tmp_rd0;",
+            "    bra.uni CC_G_OFF_DONE;",
+            "CC_G_F32_OFF:",
+            "    mul.wide.u32 %tmp_rd0, %idx0, 4;",
+            "    add.u64 %rd_g_l, %rd_g, %tmp_rd0;",
+            "CC_G_OFF_DONE:",
+            "    cvt.u32.u64 %tmp_u1, %rd_g;",
+            "    selp.u32 %tmp_u2, 15, 7, %p_gf32;",
+            "    and.b32 %tmp_u1, %tmp_u1, %tmp_u2;",
+            "    setp.eq.u32 %p_align, %tmp_u1, 0;",
+            "    add.u32 %tmp_u0, %base, 128;",
+            "    setp.le.u32 %p_full, %tmp_u0, %numel;",
+            "    and.pred %p_full, %p_full, %p_align;",
+            "    @!%p_full bra.uni CC_G_TAIL;",
+            "    @%p_gf32 bra.uni CC_G_F32_FAST;",
+            "    ld.global.v2.u32 {%g01, %g23}, [%rd_g_l];",
+            "    shl.b32 %tmp_u0, %g01, 16;          mov.b32 %g0, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g01, 0xFFFF0000;  mov.b32 %g1, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %g23, 16;          mov.b32 %g2, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g23, 0xFFFF0000;  mov.b32 %g3, %tmp_u0;",
+            "    bra.uni CC_G_DONE;",
+            "CC_G_F32_FAST:",
+            "    ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%rd_g_l];",
+            "    bra.uni CC_G_DONE;",
+            "CC_G_TAIL:",
+        ]
+    )
+    for k in range(4):
+        lines.extend(
+            [
+                f"    add.u32 %tmp_u0, %idx0, {k};",
+                f"    setp.lt.u32 %p_valid{k}, %tmp_u0, %numel;",
+                f"    mov.f32 %g{k}, 0f00000000;",
+                f"    @!%p_valid{k} bra CC_G_SKIP_{k};",
+                f"    @%p_gf32 bra CC_G_F32_T_{k};",
+                f"    ld.global.u16 %tmp_h0, [%rd_g_l + {2 * k}];",
+                f"    cvt.f32.bf16 %g{k}, %tmp_h0;",
+                f"    bra CC_G_SKIP_{k};",
+                f"CC_G_F32_T_{k}:",
+                f"    ld.global.f32 %g{k}, [%rd_g_l + {4 * k}];",
+                f"CC_G_SKIP_{k}:",
+            ]
+        )
+
+    lines.extend(
+        [
+            "CC_G_DONE:",
+            "    mov.b64 %v_g01, {%g0, %g1};",
+            "    mov.b64 %v_g23, {%g2, %g3};",
+            "    @%p_fp32m bra.uni CC_M_FP32;",
+            "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
+            "    add.u64 %rd_c, %rd_sm, %tmp_rd0; ld.global.f32 %sm_old, [%rd_c];",
+            "    mul.f32 %b1_sm, %b1, %sm_old;",
+            "    shl.b32 %tmp_u0, %blk_id, 6;",
+            "    shl.b32 %tmp_u1, %lane, 1;",
+            "    add.u32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            "    cvt.u64.u32 %tmp_rd0, %tmp_u0;",
+            "    add.u64 %rd_c, %rd_m, %tmp_rd0; ld.global.u16 %mq_u16, [%rd_c]; cvt.u32.u16 %mq_raw, %mq_u16;",
+            "    and.b32 %nib0, %mq_raw, 15;",
+            "    bfe.u32 %nib1, %mq_raw, 4, 4;",
+            "    bfe.u32 %nib2, %mq_raw, 8, 4;",
+            "    shr.u32 %nib3, %mq_raw, 12;",
+            "    shfl.sync.idx.b32 %mold0, %lut_nf4, %nib0, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold1, %lut_nf4, %nib1, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold2, %lut_nf4, %nib2, 31, 0xffffffff;",
+            "    shfl.sync.idx.b32 %mold3, %lut_nf4, %nib3, 31, 0xffffffff;",
+            "    bra.uni CC_M_COMP;",
+            "CC_M_FP32:",
+            "    mov.f32 %b1_sm, %b1;",
+            "    mul.wide.u32 %tmp_rd0, %idx0, 4;",
+            "    add.u64 %rd_m_l, %rd_m, %tmp_rd0;",
+            "    mov.f32 %mold0, 0f00000000; mov.f32 %mold1, 0f00000000;",
+            "    mov.f32 %mold2, 0f00000000; mov.f32 %mold3, 0f00000000;",
+            "    add.u32 %tmp_u0, %idx0, 0; setp.lt.u32 %p_valid0, %tmp_u0, %numel;",
+            "    add.u32 %tmp_u0, %idx0, 1; setp.lt.u32 %p_valid1, %tmp_u0, %numel;",
+            "    add.u32 %tmp_u0, %idx0, 2; setp.lt.u32 %p_valid2, %tmp_u0, %numel;",
+            "    add.u32 %tmp_u0, %idx0, 3; setp.lt.u32 %p_valid3, %tmp_u0, %numel;",
+            "    @%p_valid0 ld.global.f32 %mold0, [%rd_m_l + 0];",
+            "    @%p_valid1 ld.global.f32 %mold1, [%rd_m_l + 4];",
+            "    @%p_valid2 ld.global.f32 %mold2, [%rd_m_l + 8];",
+            "    @%p_valid3 ld.global.f32 %mold3, [%rd_m_l + 12];",
+            "CC_M_COMP:",
+            "    mov.b64 %v_mold01, {%mold0, %mold1};",
+            "    mov.b64 %v_mold23, {%mold2, %mold3};",
+            "    mov.b64 %v_k0, {%b1_sm, %b1_sm};",
+            "    mov.b64 %v_k1, {%one_m_b1_c, %one_m_b1_c};",
+            "    mul.rn.f32x2 %v_m01, %v_k0, %v_mold01;",
+            "    mul.rn.f32x2 %v_m23, %v_k0, %v_mold23;",
+            "    fma.rn.f32x2 %v_m01, %v_k1, %v_g01, %v_m01;",
+            "    fma.rn.f32x2 %v_m23, %v_k1, %v_g23, %v_m23;",
+            "    mul.rn.f32x2 %v_k0, %v_m01, %v_g01;",
+            "    mul.rn.f32x2 %v_k1, %v_m23, %v_g23;",
+            "    mov.b64 {%tmp_f0, %tmp_f1}, %v_k0;",
+            "    mov.b64 {%tmp_f2, %tmp_f3}, %v_k1;",
+            "    setp.gt.f32 %p_ca0, %tmp_f0, 0f00000000;",
+            "    setp.gt.f32 %p_ca1, %tmp_f1, 0f00000000;",
+            "    setp.gt.f32 %p_ca2, %tmp_f2, 0f00000000;",
+            "    setp.gt.f32 %p_ca3, %tmp_f3, 0f00000000;",
+            "    selp.u32 %c_cnt, 1, 0, %p_ca0;",
+            "    selp.u32 %tmp_u0, 1, 0, %p_ca1; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+            "    selp.u32 %tmp_u0, 1, 0, %p_ca2; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+            "    selp.u32 %tmp_u0, 1, 0, %p_ca3; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+            "    redux.sync.add.u32 %c_cnt, %c_cnt, 0xffffffff;",
+        ]
+    )
+
+    if multi_tensor:
+        lines.extend(
+            [
+                "    setp.eq.u32 %p_l0, %w_slot, 0xFFFFFFFF;",
+                "    setp.eq.u32 %p_eq, %w_slot, %cnt_slot;",
+                "    or.pred %p_l0, %p_l0, %p_eq;",
+                "    @%p_l0 bra.uni CC_NO_FLUSH;",
+                "    setp.eq.u32 %p_l0, %lane, 0;",
+                "    setp.gt.u32 %p_pos, %w_acc, 0;",
+                "    and.pred %p_l0, %p_l0, %p_pos;",
+                "    @!%p_l0 bra.uni CC_FLUSH_ZERO;",
+                "    mul.wide.u32 %tmp_rd0, %w_slot, 4;",
+                "    add.u64 %rd_c, %rd_ccnt, %tmp_rd0;",
+                "    atom.global.add.u32 %tmp_u0, [%rd_c], %w_acc;",
+                "CC_FLUSH_ZERO:",
+                "    mov.u32 %w_acc, 0;",
+                "CC_NO_FLUSH:",
+                "    mov.u32 %w_slot, %cnt_slot;",
+                "    add.u32 %w_acc, %w_acc, %c_cnt;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    mov.u32 %w_slot, 0;",
+                "    add.u32 %w_acc, %w_acc, %c_cnt;",
+            ]
+        )
+
+    if int(blocks_per_warp) > 1:
+        idx_reg = "%g_blk" if multi_tensor else "%blk_id"
+        lines.extend(
+            [
+                f"    add.u32 {idx_reg}, {idx_reg}, 1;",
+                f"    setp.lt.u32 %p_loop, {idx_reg}, %blk_end_w;",
+                "    @%p_loop bra.uni BLK_LOOP;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "WARP_DONE:",
+            "    setp.eq.u32 %p_l0, %lane, 0;",
+            "    @!%p_l0 bra.uni AFTER_SM_PUT;",
+            "    shl.b32 %tmp_u0, %warp_local, 2;",
+            "    mov.u32 %sm_addr, sm_slot; add.u32 %sm_addr, %sm_addr, %tmp_u0; st.shared.u32 [%sm_addr], %w_slot;",
+            "    mov.u32 %sm_addr, sm_acc;  add.u32 %sm_addr, %sm_addr, %tmp_u0; st.shared.u32 [%sm_addr], %w_acc;",
+            "AFTER_SM_PUT:",
+            "    bar.sync 0;",
+            "    setp.eq.u32 %p_l0, %r_tid, 0;",
+            "    @!%p_l0 bra.uni AFTER_CTA_ATOM;",
+            "    mov.u32 %sm_addr, sm_acc;",
+            "    ld.shared.v4.u32 {%ca0, %ca1, %ca2, %ca3}, [%sm_addr];",
+        ]
+    )
+    if multi_tensor:
+        lines.extend(
+            [
+                "    mov.u32 %sm_addr, sm_slot;",
+                "    ld.shared.v4.u32 {%cs0, %cs1, %cs2, %cs3}, [%sm_addr];",
+            ]
+        )
+        # Merge matching slots across the 4 warps -> 1 single atom.global.add.u32 per interior CTA!
+        for i in range(3):
+            for j in range(i + 1, 4):
+                lines.extend(
+                    [
+                        f"    setp.ne.u32 %p_l0, %cs{i}, 0xFFFFFFFF;",
+                        f"    setp.eq.u32 %p_eq, %cs{i}, %cs{j};",
+                        "    and.pred %p_l0, %p_l0, %p_eq;",
+                        f"    add.u32 %tmp_u0, %ca{i}, %ca{j};",
+                        f"    selp.u32 %ca{i}, %tmp_u0, %ca{i}, %p_l0;",
+                        f"    selp.u32 %cs{j}, 0xFFFFFFFF, %cs{j}, %p_l0;",
+                    ]
+                )
+        for i in range(4):
+            lines.extend(
+                [
+                    f"    setp.ne.u32 %p_l0, %cs{i}, 0xFFFFFFFF;",
+                    f"    setp.gt.u32 %p_pos, %ca{i}, 0;",
+                    "    and.pred %p_l0, %p_l0, %p_pos;",
+                    f"    @!%p_l0 bra CTA_ATOM_SKIP_{i};",
+                    f"    mul.wide.u32 %tmp_rd0, %cs{i}, 4;",
+                    "    add.u64 %rd_c, %rd_ccnt, %tmp_rd0;",
+                    f"    atom.global.add.u32 %tmp_u0, [%rd_c], %ca{i};",
+                    f"CTA_ATOM_SKIP_{i}:",
+                ]
+            )
+    else:
+        lines.extend(
+            [
+                "    add.u32 %ca0, %ca0, %ca1;",
+                "    add.u32 %ca2, %ca2, %ca3;",
+                "    add.u32 %ca0, %ca0, %ca2;",
+                "    setp.gt.u32 %p_pos, %ca0, 0;",
+                "    @%p_pos atom.global.add.u32 %tmp_u0, [%rd_ccnt], %ca0;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "AFTER_CTA_ATOM:",
+            "    bar.sync 0;",
+        ]
+    )
+    if use_pdl:
+        lines.append("    griddepcontrol.launch_dependents;")
+    lines.extend(["    ret;", "}", ""])
+    return kname, "\n".join(lines)
+
+
 def generate_zipsr_v4_ext_ptx(
     *,
     target: str,
     stochastic_rounding: bool = True,
     use_hw_cvt_rs: bool | None = None,
+    multi_tensor: bool = True,
     blocks_per_warp: int = ZIPSR_V4_EXT_BLOCKS_PER_WARP,
     use_pdl: bool = True,
     use_kahan: bool = False,
     use_cautious: bool = False,
+    cautious_mode: str = "per_tensor",
+    scalar_abi: str = "sleek",
 ) -> tuple[str, str]:
-    """Generate clean-room fused multi-tensor ``v4_ext`` PTX 8.8 (per-tensor LR/WD, cautious, Kahan)."""
+    """Generate clean-room ``v4_ext`` PTX 8.8 (single/multi-tensor, ULP Kahan, exact/clamped Cautious)."""
+    c_mode = _validate_cautious_mode(cautious_mode)
+    abi = _validate_scalar_abi(scalar_abi)
+    is_plug = abi == "plugin_0d"
+    is_caut_pt = bool(use_cautious) and (c_mode == "per_tensor")
+    is_caut_blk = bool(use_cautious) and (c_mode == "blockwise_clamped")
     eff_sr = bool(stochastic_rounding) and (not use_kahan)
     hw_rs = sq.supports_hw_bf16_sr(target) if use_hw_cvt_rs is None else bool(use_hw_cvt_rs)
     if hw_rs and not sq.supports_hw_bf16_sr(target):
@@ -202,10 +733,14 @@ def generate_zipsr_v4_ext_ptx(
     inv_127_hex = sq.f32_hex(1.0 / 127.0)
     c127_hex = sq.f32_hex(127.0)
     neg127_hex = sq.f32_hex(-127.0)
+    cap4_hex = sq.f32_hex(CAUTIOUS_BLOCKWISE_SCALE_CAP)
 
+    mt_tag = "mt" if multi_tensor else "s1"
+    abi_tag = "plug0d" if is_plug else "sleek"
+    ca_tag = ("pt" if is_caut_pt else "bc") if use_cautious else "0"
     kname = (
-        f"sleek_zipsr_v4ext_k{int(blocks_per_warp)}_pdl{int(use_pdl)}"
-        f"_kh{int(use_kahan)}_ca{int(use_cautious)}_srw{int(eff_sr)}_hw{int(hw_rs)}"
+        f"sleek_zipsr_v4ext_{mt_tag}_k{int(blocks_per_warp)}_pdl{int(use_pdl)}"
+        f"_kh{int(use_kahan)}_ca{ca_tag}_{abi_tag}_srw{int(eff_sr)}_hw{int(hw_rs)}"
     )
 
     lines: list[str] = [
@@ -223,32 +758,82 @@ def generate_zipsr_v4_ext_ptx(
         f".const .align 16 .f32 c_v_s2[32]    = {{{_f32_const_init(tables['v_s2'])}}};",
         "",
         f".visible .entry {kname}(",
-        "    .param .u64 p_desc,",
-        "    .param .u64 p_blk_ends,",
-        "    .param .u32 p_num_tensors,",
-        "    .param .u32 p_total_blocks,",
-        "    .param .u64 p_lr,",
-        "    .param .u64 p_inv_bc1,",
-        "    .param .u64 p_inv_bc2,",
-        "    .param .u64 p_inv_bc2_next,",
-        "    .param .u64 p_clip_scale,",
-        "    .param .u64 p_step_u32,",
-        "    .param .u32 p_seed,",
-        "    .param .f32 p_wd,",
-        "    .param .f32 p_b1,",
-        "    .param .f32 p_b2,",
-        "    .param .f32 p_eps",
-        ") {",
-        "    .shared .align 16 .u32 sm_m[64];",
-        "    .shared .align 16 .u32 sm_v[128];",
-        "    .shared .align 16 .f32 sm_nf4[16];",
-        "    .shared .align 16 .f32 sm_v_deq[16];",
-        "    .reg .pred %p_full, %p_align, %p_gf32, %p_valid<4>, %p_b0, %p_fin, %p_up, %p_mpos, %p_spos, %p_l0, %p_loop;",
     ]
+    scalar_params = (
+        [
+            "    .param .u64 p_lr,",
+            "    .param .u64 p_inv_bc1,",
+            "    .param .u64 p_inv_bc2,",
+            "    .param .u64 p_step_f32,",
+        ]
+        if is_plug
+        else [
+            "    .param .u64 p_lr,",
+            "    .param .u64 p_inv_bc1,",
+            "    .param .u64 p_inv_bc2,",
+            "    .param .u64 p_inv_bc2_next,",
+            "    .param .u64 p_clip_scale,",
+            "    .param .u64 p_step_u32,",
+        ]
+    )
+    seed_param = "    .param .u32 p_seed," if is_plug else "    .param .u64 p_seed_u32,"
+
+    if multi_tensor:
+        lines.extend(
+            [
+                "    .param .u64 p_desc,",
+                "    .param .u64 p_blk_ends,",
+                "    .param .u32 p_num_tensors,",
+                "    .param .u32 p_total_blocks,",
+                *scalar_params,
+                seed_param,
+                "    .param .f32 p_wd,",
+                "    .param .f32 p_b1,",
+                "    .param .f32 p_b2,",
+                "    .param .f32 p_eps",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    .param .u64 p_param,",
+                "    .param .u64 p_grad,",
+                "    .param .u64 p_mq,",
+                "    .param .u64 p_vq,",
+                "    .param .u64 p_sm,",
+                "    .param .u64 p_sv,",
+            ]
+        )
+        if use_kahan:
+            lines.append("    .param .u64 p_cq,")
+        if is_caut_pt:
+            lines.append("    .param .u64 p_c_cnt,")
+        lines.extend(
+            [
+                *scalar_params,
+                "    .param .u32 p_numel,",
+                seed_param,
+                "    .param .u32 p_param_id,",
+                "    .param .u32 p_flags,",
+                "    .param .f32 p_wd,",
+                "    .param .f32 p_b1,",
+                "    .param .f32 p_b2,",
+                "    .param .f32 p_eps",
+            ]
+        )
+
+    lines.extend(
+        [
+            ") {",
+            "    .shared .align 16 .u32 sm_m[64];",
+            "    .shared .align 16 .u32 sm_v[128];",
+            "    .shared .align 16 .f32 sm_nf4[16];",
+            "    .shared .align 16 .f32 sm_v_deq[16];",
+            "    .reg .pred %p_full, %p_align, %p_gf32, %p_valid<4>, %p_b0, %p_fin, %p_up, %p_mpos, %p_spos, %p_l0, %p_loop;",
+        ]
+    )
     if use_cautious:
         lines.append("    .reg .pred %p_caut, %p_ca<4>;")
-    if use_kahan:
-        lines.append("    .reg .pred %p_rpos;")
     lines.extend(
         [
             "    .reg .b16 %sr_h0, %sr_h1, %rn_h0, %tmp_h0, %mq_u16, %vq_u16;",
@@ -277,13 +862,14 @@ def generate_zipsr_v4_ext_ptx(
                 "    .reg .f32 %f_nvalid, %c_scale;",
             ]
         )
+    if is_caut_pt:
+        lines.append("    .reg .u64 %rd_ccnt;")
     if use_kahan:
         lines.extend(
             [
-                "    .reg .u64 %rd_cq, %rd_sc_k, %rd_cq_lane;",
+                "    .reg .u64 %rd_cq, %rd_cq_lane;",
                 "    .reg .u32 %cq_raw, %cq_pack;",
                 "    .reg .s32 %tmp_s0;",
-                "    .reg .f32 %sc_old, %sc_new, %r_max, %inv_sc, %ar_lane;",
             ]
         )
 
@@ -337,11 +923,33 @@ def generate_zipsr_v4_ext_ptx(
             "    shl.b32 %tmp_u0, %tmp_u0, 2;",
             "    mov.u32 %sm_addr, sm_nf4;   add.u32 %sm_addr, %sm_addr, %tmp_u0; ld.shared.f32 %lut_nf4, [%sm_addr];",
             "    mov.u32 %sm_addr, sm_v_deq; add.u32 %sm_addr, %sm_addr, %tmp_u0; ld.shared.f32 %lut_v,   [%sm_addr];",
-            "    ld.param.u32 %tot_blks, [p_total_blocks];",
-            "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
-            "    @%p_l0 bra.uni EARLY_EXIT;",
-            "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
-            "    ld.param.u32 %seed, [p_seed];",
+        ]
+    )
+    if multi_tensor:
+        lines.extend(
+            [
+                "    ld.param.u32 %tot_blks, [p_total_blocks];",
+                "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
+                "    @%p_l0 bra.uni EARLY_EXIT;",
+                "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u32 %numel, [p_numel];",
+                "    add.u32 %tmp_u0, %numel, 127;",
+                "    shr.u32 %tot_blks, %tmp_u0, 7;",
+                "    setp.ge.u32 %p_l0, %blk_start, %tot_blks;",
+                "    @%p_l0 bra.uni EARLY_EXIT;",
+                "    min.u32 %blk_end_w, %blk_end_w, %tot_blks;",
+            ]
+        )
+
+    if is_plug:
+        lines.append("    ld.param.u32 %seed, [p_seed];")
+    lines.extend(
+        [
             "    ld.param.f32 %wd, [p_wd];",
             "    ld.param.f32 %b1, [p_b1];",
             "    ld.param.f32 %b2, [p_b2];",
@@ -351,101 +959,227 @@ def generate_zipsr_v4_ext_ptx(
     if use_pdl:
         lines.append("    griddepcontrol.wait;")
 
+    if is_plug:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_sc, [p_lr];       ld.global.f32 %lr, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc1];  ld.global.f32 %inv_bc1, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc2];  ld.global.f32 %s_inv_bc2, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_step_f32]; ld.global.f32 %tmp_f0, [%rd_sc];",
+                "    cvt.rni.u32.f32 %step, %tmp_f0;",
+                "    add.u32 %step, %step, 1;",
+                "    sub.f32 %one_m_b1_c, 0f3F800000, %b1;",
+                "    sub.f32 %one_m_b2_c2, 0f3F800000, %b2;",
+                "    mul.f32 %tmp_f0, %s_inv_bc2, %s_inv_bc2;",
+                "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                "    sub.f32 %tmp_f0, 0f3F800000, %tmp_f0;",
+                "    mul.f32 %tmp_f0, %tmp_f0, %b2;",
+                "    sub.f32 %tmp_f0, 0f3F800000, %tmp_f0;",
+                "    max.f32 %tmp_f0, %tmp_f0, 0f0D800000;",
+                "    sqrt.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                "    mul.f32 %eps_over_sbc2n, %eps, %tmp_f0;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_sc, [p_lr];           ld.global.f32 %lr, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc1];      ld.global.f32 %inv_bc1, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc2];      ld.global.f32 %inv_bc2, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_inv_bc2_next]; ld.global.f32 %inv_bc2_n, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_clip_scale];   ld.global.f32 %clip_s, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_step_u32];     ld.global.u32 %step, [%rd_sc];",
+                "    ld.param.u64 %rd_sc, [p_seed_u32];     ld.global.u32 %seed, [%rd_sc];",
+                "    sub.f32 %tmp_f0, 0f3F800000, %b1;",
+                "    mul.f32 %one_m_b1_c, %tmp_f0, %clip_s;",
+                "    sub.f32 %tmp_f0, 0f3F800000, %b2;",
+                "    mul.f32 %tmp_f1, %clip_s, %clip_s;",
+                "    mul.f32 %one_m_b2_c2, %tmp_f0, %tmp_f1;",
+                "    sqrt.approx.ftz.f32 %s_inv_bc2, %inv_bc2;",
+                "    sqrt.approx.ftz.f32 %tmp_f0, %inv_bc2_n;",
+                "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                "    mul.f32 %eps_over_sbc2n, %eps, %tmp_f0;",
+            ]
+        )
+
     lines.extend(
         [
-            "    ld.param.u64 %rd_sc, [p_lr];           ld.global.f32 %lr, [%rd_sc];",
-            "    ld.param.u64 %rd_sc, [p_inv_bc1];      ld.global.f32 %inv_bc1, [%rd_sc];",
-            "    ld.param.u64 %rd_sc, [p_inv_bc2];      ld.global.f32 %inv_bc2, [%rd_sc];",
-            "    ld.param.u64 %rd_sc, [p_inv_bc2_next]; ld.global.f32 %inv_bc2_n, [%rd_sc];",
-            "    ld.param.u64 %rd_sc, [p_clip_scale];   ld.global.f32 %clip_s, [%rd_sc];",
-            "    ld.param.u64 %rd_sc, [p_step_u32];     ld.global.u32 %step, [%rd_sc];",
-            "    sub.f32 %tmp_f0, 0f3F800000, %b1;",
-            "    mul.f32 %one_m_b1_c, %tmp_f0, %clip_s;",
-            "    sub.f32 %tmp_f0, 0f3F800000, %b2;",
-            "    mul.f32 %tmp_f1, %clip_s, %clip_s;",
-            "    mul.f32 %one_m_b2_c2, %tmp_f0, %tmp_f1;",
-            "    sqrt.approx.ftz.f32 %s_inv_bc2, %inv_bc2;",
-            "    sqrt.approx.ftz.f32 %tmp_f0, %inv_bc2_n;",
-            "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
-            "    mul.f32 %eps_over_sbc2n, %eps, %tmp_f0;",
             "    mul.lo.u32 %tmp_u0, %step, 0x9E3779B1;",
             "    xor.b32 %rng_step, %seed, %tmp_u0;",
             "    mov.f32 %tmp_f0, 0f41800000;",
             "    mov.b64 %v_c16, {%tmp_f0, %tmp_f0};",
             "    mov.f32 %tmp_f1, 0f3F800000;",
             "    mov.b64 %v_c1, {%tmp_f1, %tmp_f1};",
-            "    mov.u32 %g_blk, %blk_start;",
-            "    mov.u32 %cur_t_end, 0;",
-            "",
-            "BLK_LOOP:",
-            "    setp.lt.u32 %p_l0, %g_blk, %cur_t_end;",
-            "    @%p_l0 bra.uni SAME_TENSOR;",
-            "    ld.param.u64 %rd_ends, [p_blk_ends];",
-            "    ld.param.u32 %ntensors, [p_num_tensors];",
-            "    mov.u32 %bs_lo, 0;",
-            "    mov.u32 %bs_hi, %ntensors;",
-            "BS_LOOP:",
-            "    setp.ge.u32 %p_l0, %bs_lo, %bs_hi;",
-            "    @%p_l0 bra.uni BS_DONE;",
-            "    add.u32 %bs_mid, %bs_lo, %bs_hi;",
-            "    shr.u32 %bs_mid, %bs_mid, 1;",
-            "    mul.wide.u32 %tmp_rd0, %bs_mid, 4;",
-            "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
-            "    ld.global.nc.u32 %bs_val, [%rd_c];",
-            "    setp.le.u32 %p_l0, %bs_val, %g_blk;",
-            "    add.u32 %tmp_u0, %bs_mid, 1;",
-            "    selp.u32 %bs_lo, %tmp_u0, %bs_lo, %p_l0;",
-            "    selp.u32 %bs_hi, %bs_hi, %bs_mid, %p_l0;",
-            "    bra.uni BS_LOOP;",
-            "BS_DONE:",
-            "    mov.u32 %t_idx, %bs_lo;",
-            "    mul.wide.u32 %tmp_rd0, %t_idx, 4;",
-            "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
-            "    ld.global.nc.u32 %cur_t_end, [%rd_c];",
-            "SAME_TENSOR:",
-            "    ld.param.u64 %rd_desc, [p_desc];",
-            f"    mul.wide.u32 %tmp_rd0, %t_idx, {ZIPSR_V4_EXT_DESC_BYTES};",
-            "    add.u64 %rd_c, %rd_desc, %tmp_rd0;",
-            "    ld.global.nc.v2.u64 {%rd_p, %rd_g}, [%rd_c + 0];",
-            "    ld.global.nc.v2.u64 {%rd_mq, %rd_vq}, [%rd_c + 16];",
-            "    ld.global.nc.v2.u64 {%rd_sm, %rd_sv}, [%rd_c + 32];",
         ]
     )
-    if use_kahan:
-        lines.append("    ld.global.nc.v2.u64 {%rd_cq, %rd_sc_k}, [%rd_c + 48];")
+
+    if multi_tensor:
+        lines.extend(
+            [
+                "    mov.u32 %g_blk, %blk_start;",
+                "    mov.u32 %cur_t_end, 0;",
+                "",
+                "BLK_LOOP:",
+                "    setp.lt.u32 %p_l0, %g_blk, %cur_t_end;",
+                "    @%p_l0 bra.uni SAME_TENSOR;",
+                "    ld.param.u64 %rd_ends, [p_blk_ends];",
+                "    ld.param.u32 %ntensors, [p_num_tensors];",
+                "    mov.u32 %bs_lo, 0;",
+                "    mov.u32 %bs_hi, %ntensors;",
+                "BS_LOOP:",
+                "    setp.ge.u32 %p_l0, %bs_lo, %bs_hi;",
+                "    @%p_l0 bra.uni BS_DONE;",
+                "    add.u32 %bs_mid, %bs_lo, %bs_hi;",
+                "    shr.u32 %bs_mid, %bs_mid, 1;",
+                "    mul.wide.u32 %tmp_rd0, %bs_mid, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.nc.u32 %bs_val, [%rd_c];",
+                "    setp.le.u32 %p_l0, %bs_val, %g_blk;",
+                "    add.u32 %tmp_u0, %bs_mid, 1;",
+                "    selp.u32 %bs_lo, %tmp_u0, %bs_lo, %p_l0;",
+                "    selp.u32 %bs_hi, %bs_hi, %bs_mid, %p_l0;",
+                "    bra.uni BS_LOOP;",
+                "BS_DONE:",
+                "    mov.u32 %t_idx, %bs_lo;",
+                "    mul.wide.u32 %tmp_rd0, %t_idx, 4;",
+                "    add.u64 %rd_c, %rd_ends, %tmp_rd0;",
+                "    ld.global.nc.u32 %cur_t_end, [%rd_c];",
+                "SAME_TENSOR:",
+                "    ld.param.u64 %rd_desc, [p_desc];",
+                f"    mul.wide.u32 %tmp_rd0, %t_idx, {ZIPSR_V4_EXT_DESC_BYTES};",
+                "    add.u64 %rd_c, %rd_desc, %tmp_rd0;",
+                "    ld.global.nc.v2.u64 {%rd_p, %rd_g}, [%rd_c + 0];",
+                "    ld.global.nc.v2.u64 {%rd_mq, %rd_vq}, [%rd_c + 16];",
+                "    ld.global.nc.v2.u64 {%rd_sm, %rd_sv}, [%rd_c + 32];",
+            ]
+        )
+        if use_kahan and is_caut_pt:
+            lines.append("    ld.global.nc.v2.u64 {%rd_cq, %rd_ccnt}, [%rd_c + 48];")
+        elif use_kahan:
+            lines.append("    ld.global.nc.u64 %rd_cq, [%rd_c + 48];")
+        elif is_caut_pt:
+            lines.append("    ld.global.nc.u64 %rd_ccnt, [%rd_c + 56];")
+        lines.extend(
+            [
+                "    ld.global.nc.v4.u32 {%t_blk_start, %numel, %pid, %t_flags}, [%rd_c + 64];",
+                "    ld.global.nc.v2.f32 {%lr_scale, %wd_scale}, [%rd_c + 80];",
+                "    mul.f32 %lr_eff, %lr, %lr_scale;",
+                "    mul.f32 %wd_eff, %wd, %wd_scale;",
+                "    mul.f32 %tmp_f0, %lr_eff, %wd_eff;",
+                "    sub.f32 %decay, 0f3F800000, %tmp_f0;",
+                "    mul.f32 %neg_lr_inv_bc1, %lr_eff, %inv_bc1;",
+                "    neg.f32 %neg_lr_inv_bc1, %neg_lr_inv_bc1;",
+                "    and.b32 %tmp_u0, %t_flags, 2;",
+                "    setp.ne.u32 %p_gf32, %tmp_u0, 0;",
+                "    cvt.u32.u64 %tmp_u0, %rd_p;",
+                "    and.b32 %tmp_u0, %tmp_u0, 7;",
+                "    cvt.u32.u64 %tmp_u1, %rd_g;",
+                "    selp.u32 %tmp_u2, 15, 7, %p_gf32;",
+                "    and.b32 %tmp_u1, %tmp_u1, %tmp_u2;",
+                "    or.b32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            ]
+        )
+        if use_kahan:
+            lines.extend(
+                [
+                    "    cvt.u32.u64 %tmp_u1, %rd_cq;",
+                    "    and.b32 %tmp_u1, %tmp_u1, 3;",
+                    "    or.b32 %tmp_u0, %tmp_u0, %tmp_u1;",
+                ]
+            )
+        lines.extend(
+            [
+                "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+                "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
+                "    xor.b32 %rng_base, %rng_step, %tmp_u1;",
+                "    sub.u32 %blk_id, %g_blk, %t_blk_start;",
+            ]
+        )
+        if is_caut_pt:
+            lines.extend(
+                [
+                    "    and.b32 %tmp_u0, %t_flags, 1;",
+                    "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
+                    "    mov.f32 %c_scale, 0f3F800000;",
+                    "    @!%p_caut bra.uni CAUT_SCALE_DONE;",
+                ]
+            )
+            _emit_per_tensor_cautious_scale(lines, "%rd_ccnt", "%numel")
+            lines.append("CAUT_SCALE_DONE:")
+    else:
+        lines.extend(
+            [
+                "    ld.param.u64 %rd_p, [p_param];",
+                "    ld.param.u64 %rd_g, [p_grad];",
+                "    ld.param.u64 %rd_mq, [p_mq];",
+                "    ld.param.u64 %rd_vq, [p_vq];",
+                "    ld.param.u64 %rd_sm, [p_sm];",
+                "    ld.param.u64 %rd_sv, [p_sv];",
+            ]
+        )
+        if use_kahan:
+            lines.append("    ld.param.u64 %rd_cq, [p_cq];")
+        if is_caut_pt:
+            lines.append("    ld.param.u64 %rd_ccnt, [p_c_cnt];")
+        lines.extend(
+            [
+                "    ld.param.u32 %pid, [p_param_id];",
+                "    ld.param.u32 %t_flags, [p_flags];",
+                "    mul.f32 %tmp_f0, %lr, %wd;",
+                "    sub.f32 %decay, 0f3F800000, %tmp_f0;",
+                "    mul.f32 %neg_lr_inv_bc1, %lr, %inv_bc1;",
+                "    neg.f32 %neg_lr_inv_bc1, %neg_lr_inv_bc1;",
+                "    and.b32 %tmp_u0, %t_flags, 2;",
+                "    setp.ne.u32 %p_gf32, %tmp_u0, 0;",
+                "    cvt.u32.u64 %tmp_u0, %rd_p;",
+                "    and.b32 %tmp_u0, %tmp_u0, 7;",
+                "    cvt.u32.u64 %tmp_u1, %rd_g;",
+                "    selp.u32 %tmp_u2, 15, 7, %p_gf32;",
+                "    and.b32 %tmp_u1, %tmp_u1, %tmp_u2;",
+                "    or.b32 %tmp_u0, %tmp_u0, %tmp_u1;",
+            ]
+        )
+        if use_kahan:
+            lines.extend(
+                [
+                    "    cvt.u32.u64 %tmp_u1, %rd_cq;",
+                    "    and.b32 %tmp_u1, %tmp_u1, 3;",
+                    "    or.b32 %tmp_u0, %tmp_u0, %tmp_u1;",
+                ]
+            )
+        lines.extend(
+            [
+                "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+                "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
+                "    xor.b32 %rng_base, %rng_step, %tmp_u1;",
+            ]
+        )
+        if is_caut_pt:
+            lines.extend(
+                [
+                    "    and.b32 %tmp_u0, %t_flags, 1;",
+                    "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
+                    "    mov.f32 %c_scale, 0f3F800000;",
+                    "    @!%p_caut bra.uni CAUT_SCALE_DONE;",
+                ]
+            )
+            _emit_per_tensor_cautious_scale(lines, "%rd_ccnt", "%numel")
+            lines.append("CAUT_SCALE_DONE:")
+        lines.extend(
+            [
+                "    mov.u32 %blk_id, %blk_start;",
+                "",
+                "BLK_LOOP:",
+            ]
+        )
+
     lines.extend(
         [
-            "    ld.global.nc.v4.u32 {%t_blk_start, %numel, %pid, %t_flags}, [%rd_c + 64];",
-            "    ld.global.nc.v2.f32 {%lr_scale, %wd_scale}, [%rd_c + 80];",
-            "    mul.f32 %lr_eff, %lr, %lr_scale;",
-            "    mul.f32 %wd_eff, %wd, %wd_scale;",
-            "    mul.f32 %tmp_f0, %lr_eff, %wd_eff;",
-            "    sub.f32 %decay, 0f3F800000, %tmp_f0;",
-            "    mul.f32 %neg_lr_inv_bc1, %lr_eff, %inv_bc1;",
-            "    neg.f32 %neg_lr_inv_bc1, %neg_lr_inv_bc1;",
-            "    and.b32 %tmp_u0, %t_flags, 2;",
-            "    setp.ne.u32 %p_gf32, %tmp_u0, 0;",
-            "    cvt.u32.u64 %tmp_u0, %rd_p;",
-            "    and.b32 %tmp_u0, %tmp_u0, 7;",
-            "    cvt.u32.u64 %tmp_u1, %rd_g;",
-            "    selp.u32 %tmp_u2, 15, 7, %p_gf32;",
-            "    and.b32 %tmp_u1, %tmp_u1, %tmp_u2;",
-            "    or.b32 %tmp_u0, %tmp_u0, %tmp_u1;",
-            "    setp.eq.u32 %p_align, %tmp_u0, 0;",
-            "    mul.lo.u32 %tmp_u1, %pid, 0x85EBCA77;",
-            "    xor.b32 %rng_base, %rng_step, %tmp_u1;",
-            "    sub.u32 %blk_id, %g_blk, %t_blk_start;",
             "",
             "    shl.b32 %base, %blk_id, 7;",
             "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
             "    add.u64 %rd_c, %rd_sm, %tmp_rd0; ld.global.f32 %sm_old, [%rd_c];",
             "    add.u64 %rd_c, %rd_sv, %tmp_rd0; ld.global.f32 %sv_old, [%rd_c];",
-        ]
-    )
-    if use_kahan:
-        lines.append("    add.u64 %rd_c, %rd_sc_k, %tmp_rd0; ld.global.f32 %sc_old, [%rd_c];")
-    lines.extend(
-        [
             "    mul.f32 %b1_sm, %b1, %sm_old;",
             "    mul.f32 %b2_sv, %b2, %sv_old;",
             "    shl.b32 %tmp_u0, %blk_id, 6;",
@@ -473,9 +1207,9 @@ def generate_zipsr_v4_ext_ptx(
             [
                 "    cvt.u64.u32 %tmp_rd0, %idx0;",
                 "    add.u64 %rd_cq_lane, %rd_cq, %tmp_rd0;",
-                "    ld.global.u32 %cq_raw, [%rd_cq_lane];",
             ]
         )
+
     lines.extend(
         [
             "",
@@ -488,6 +1222,12 @@ def generate_zipsr_v4_ext_ptx(
             "    and.b32 %tmp_u0, %p01, 0xFFFF0000;  mov.b32 %p1, %tmp_u0;",
             "    shl.b32 %tmp_u0, %p23, 16;          mov.b32 %p2, %tmp_u0;",
             "    and.b32 %tmp_u0, %p23, 0xFFFF0000;  mov.b32 %p3, %tmp_u0;",
+        ]
+    )
+    if use_kahan:
+        lines.append("    ld.global.u32 %cq_raw, [%rd_cq_lane];")
+    lines.extend(
+        [
             "    @%p_gf32 bra.uni LOAD_GF32_FAST;",
             "    ld.global.v2.u32 {%g01, %g23}, [%rd_g_lane];",
             "    shl.b32 %tmp_u0, %g01, 16;          mov.b32 %g0, %tmp_u0;",
@@ -501,6 +1241,8 @@ def generate_zipsr_v4_ext_ptx(
             "TAIL_LOAD:",
         ]
     )
+    if use_kahan:
+        lines.append("    mov.u32 %cq_raw, 0;")
     for k in range(4):
         lines.extend(
             [
@@ -511,6 +1253,19 @@ def generate_zipsr_v4_ext_ptx(
                 "    mov.u16 %tmp_h0, 0;",
                 f"    @%p_valid{k} ld.global.u16 %tmp_h0, [%rd_p_lane + {2 * k}];",
                 f"    @%p_valid{k} cvt.f32.bf16 %p{k}, %tmp_h0;",
+            ]
+        )
+        if use_kahan:
+            lines.extend(
+                [
+                    "    mov.u32 %tmp_u0, 0;",
+                    f"    @%p_valid{k} ld.global.u8 %tmp_u0, [%rd_cq_lane + {k}];",
+                    f"    shl.b32 %tmp_u0, %tmp_u0, {8 * k};" if k > 0 else "    // byte 0",
+                    "    or.b32 %cq_raw, %cq_raw, %tmp_u0;",
+                ]
+            )
+        lines.extend(
+            [
                 f"    @!%p_valid{k} bra SKIP_G_TAIL_{k};",
                 f"    @%p_gf32 bra LOAD_GF32_TAIL_{k};",
                 f"    ld.global.u16 %tmp_h0, [%rd_g_lane + {2 * k}];",
@@ -547,7 +1302,6 @@ def generate_zipsr_v4_ext_ptx(
     )
     if use_cautious:
         # Compute sign-alignment predicates m_k * g_k > 0 BEFORE squaring v_g01/v_g23.
-        # Out-of-bounds tail elements have g_k == 0.0 -> product == 0.0 -> predicate False.
         lines.extend(
             [
                 "    mul.rn.f32x2 %v_k0, %v_m01, %v_g01;",
@@ -558,24 +1312,30 @@ def generate_zipsr_v4_ext_ptx(
                 "    setp.gt.f32 %p_ca1, %tmp_f1, 0f00000000;",
                 "    setp.gt.f32 %p_ca2, %tmp_f2, 0f00000000;",
                 "    setp.gt.f32 %p_ca3, %tmp_f3, 0f00000000;",
-                "    selp.u32 %c_cnt, 1, 0, %p_ca0;",
-                "    selp.u32 %tmp_u0, 1, 0, %p_ca1; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
-                "    selp.u32 %tmp_u0, 1, 0, %p_ca2; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
-                "    selp.u32 %tmp_u0, 1, 0, %p_ca3; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
-                "    redux.sync.add.u32 %c_cnt, %c_cnt, 0xffffffff;",
-                "    sub.u32 %tmp_u0, %numel, %base;",
-                "    min.u32 %tmp_u0, %tmp_u0, 128;",
-                "    cvt.rn.f32.u32 %f_nvalid, %tmp_u0;",
-                "    setp.gt.u32 %p_b0, %c_cnt, 0;",
-                "    max.u32 %tmp_u1, %c_cnt, 1;",
-                "    cvt.rn.f32.u32 %tmp_f0, %tmp_u1;",
-                "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
-                "    mul.f32 %tmp_f0, %f_nvalid, %tmp_f0;",
-                "    selp.f32 %c_scale, %tmp_f0, 0f00000000, %p_b0;",
-                "    and.b32 %tmp_u0, %t_flags, 1;",
-                "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
             ]
         )
+        if is_caut_blk:
+            lines.extend(
+                [
+                    "    selp.u32 %c_cnt, 1, 0, %p_ca0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca1; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca2; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca3; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    redux.sync.add.u32 %c_cnt, %c_cnt, 0xffffffff;",
+                    "    sub.u32 %tmp_u0, %numel, %base;",
+                    "    min.u32 %tmp_u0, %tmp_u0, 128;",
+                    "    cvt.rn.f32.u32 %f_nvalid, %tmp_u0;",
+                    "    setp.gt.u32 %p_b0, %c_cnt, 0;",
+                    "    max.u32 %tmp_u1, %c_cnt, 1;",
+                    "    cvt.rn.f32.u32 %tmp_f0, %tmp_u1;",
+                    "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                    "    mul.f32 %tmp_f0, %f_nvalid, %tmp_f0;",
+                    f"    min.f32 %tmp_f0, %tmp_f0, {cap4_hex};",
+                    "    selp.f32 %c_scale, %tmp_f0, 0f00000000, %p_b0;",
+                    "    and.b32 %tmp_u0, %t_flags, 1;",
+                    "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
+                ]
+            )
 
     lines.extend(
         [
@@ -646,30 +1406,36 @@ def generate_zipsr_v4_ext_ptx(
             ]
         )
 
+    if use_kahan:
+        # Exact per-element ULP-relative Kahan decode:
+        #   p_eff = f32(w_old) + (f32(int8(c_old)) * (1/127)) * half_ulp(w_old)
+        # ZERO s_c scale tensor, exact across ALL 65,536 BF16 bit patterns (normal, subnormal, zero, Inf/NaN).
+        for k in range(4):
+            lines.extend(
+                [
+                    f"    bfe.s32 %tmp_s0, %cq_raw, {8 * k}, 8;",
+                    "    cvt.rn.f32.s32 %tmp_f0, %tmp_s0;",
+                    f"    mul.f32 %tmp_f0, %tmp_f0, {inv_127_hex};",
+                    f"    mov.b32 %tmp_u0, %p{k};",
+                    "    bfe.u32 %tmp_u0, %tmp_u0, 23, 8;",
+                    "    setp.lt.u32 %p_b0, %tmp_u0, 9;",
+                    "    setp.lt.u32 %p_fin, %tmp_u0, 255;",
+                    "    sub.u32 %tmp_u1, %tmp_u0, 8;",
+                    "    shl.b32 %tmp_u1, %tmp_u1, 23;",
+                    "    max.u32 %tmp_u2, %tmp_u0, 1;",
+                    "    add.u32 %tmp_u2, %tmp_u2, 14;",
+                    "    shl.b32 %tmp_u2, 1, %tmp_u2;",
+                    "    selp.u32 %tmp_u1, %tmp_u2, %tmp_u1, %p_b0;",
+                    "    selp.u32 %tmp_u1, %tmp_u1, 0, %p_fin;",
+                    "    mov.b32 %tmp_f1, %tmp_u1;",
+                    f"    fma.rn.f32 %p{k}, %tmp_f0, %tmp_f1, %p{k};",
+                ]
+            )
+
     lines.extend(
         [
             "    mov.b64 %v_p01, {%p0, %p1};",
             "    mov.b64 %v_p23, {%p2, %p3};",
-        ]
-    )
-    if use_kahan:
-        # Reconstruct w_full = p_bf16 + int8(c_q) * sc_old
-        lines.extend(
-            [
-                "    bfe.s32 %tmp_s0, %cq_raw, 0,  8; cvt.rn.f32.s32 %tmp_f0, %tmp_s0;",
-                "    bfe.s32 %tmp_s0, %cq_raw, 8,  8; cvt.rn.f32.s32 %tmp_f1, %tmp_s0;",
-                "    bfe.s32 %tmp_s0, %cq_raw, 16, 8; cvt.rn.f32.s32 %tmp_f2, %tmp_s0;",
-                "    bfe.s32 %tmp_s0, %cq_raw, 24, 8; cvt.rn.f32.s32 %tmp_f3, %tmp_s0;",
-                "    mov.b64 %v_k0, {%sc_old, %sc_old};",
-                "    mov.b64 %v_k1, {%tmp_f0, %tmp_f1};",
-                "    fma.rn.f32x2 %v_p01, %v_k1, %v_k0, %v_p01;",
-                "    mov.b64 %v_k1, {%tmp_f2, %tmp_f3};",
-                "    fma.rn.f32x2 %v_p23, %v_k1, %v_k0, %v_p23;",
-            ]
-        )
-
-    lines.extend(
-        [
             "    mov.b64 %v_k0, {%decay, %decay};",
             "    mov.b64 %v_k1, {%neg_lr_inv_bc1, %neg_lr_inv_bc1};",
             "    mul.rn.f32x2 %v_pnew01, %v_p01, %v_k0;",
@@ -717,43 +1483,38 @@ def generate_zipsr_v4_ext_ptx(
     )
 
     if use_kahan:
-        # Compute exact rounding residual r_k = pnew_k - f32(bf16_rn(pnew_k)),
-        # warp-max via redux.sync.max.u32, quantize to signed int8 [-127, 127], and store.
+        # Exact per-element ULP-relative Kahan encode:
+        #   r_new = p_new - f32(w_new)
+        #   c_new = clamp(round_rn((r_new / half_ulp(w_new)) * 127.0), -127, 127)
+        # Division-free exact power-of-2 bit math; ZERO warp reduction, ZERO s_c writes!
         lines.extend(
             [
                 "    shl.b32 %tmp_u0, %o01, 16;          mov.b32 %p0, %tmp_u0;",
                 "    and.b32 %tmp_u0, %o01, 0xFFFF0000;  mov.b32 %p1, %tmp_u0;",
                 "    shl.b32 %tmp_u0, %o23, 16;          mov.b32 %p2, %tmp_u0;",
                 "    and.b32 %tmp_u0, %o23, 0xFFFF0000;  mov.b32 %p3, %tmp_u0;",
-                "    sub.f32 %p0, %pnew0, %p0;",
-                "    sub.f32 %p1, %pnew1, %p1;",
-                "    sub.f32 %p2, %pnew2, %p2;",
-                "    sub.f32 %p3, %pnew3, %p3;",
-                "    @%p_full bra.uni KH_VALID_DONE;",
-                "    selp.f32 %p0, %p0, 0f00000000, %p_valid0;",
-                "    selp.f32 %p1, %p1, 0f00000000, %p_valid1;",
-                "    selp.f32 %p2, %p2, 0f00000000, %p_valid2;",
-                "    selp.f32 %p3, %p3, 0f00000000, %p_valid3;",
-                "KH_VALID_DONE:",
-                "    abs.f32 %tmp_f0, %p0; abs.f32 %tmp_f1, %p1; max.f32 %ar_lane, %tmp_f0, %tmp_f1;",
-                "    abs.f32 %tmp_f2, %p2; abs.f32 %tmp_f3, %p3; max.f32 %tmp_f2, %tmp_f2, %tmp_f3;",
-                "    max.f32 %ar_lane, %ar_lane, %tmp_f2;",
-                "    mov.b32 %tmp_u0, %ar_lane;",
-                "    redux.sync.max.u32 %tmp_u0, %tmp_u0, 0xffffffff;",
-                "    mov.b32 %r_max, %tmp_u0;",
-                f"    mul.f32 %sc_new, %r_max, {inv_127_hex};",
-                "    setp.gt.f32 %p_rpos, %r_max, 0f04000000;",
-                "    max.f32 %tmp_f1, %r_max, 0f04000000;",
-                "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f1;",
-                f"    mul.f32 %tmp_f0, %tmp_f0, {c127_hex};",
-                "    selp.f32 %inv_sc, %tmp_f0, 0f00000000, %p_rpos;",
                 "    mov.u32 %cq_pack, 0;",
             ]
         )
         for k in range(4):
             lines.extend(
                 [
-                    f"    mul.f32 %tmp_f0, %p{k}, %inv_sc;",
+                    f"    mov.b32 %tmp_u0, %p{k};",
+                    f"    sub.f32 %tmp_f0, %pnew{k}, %p{k};",
+                    "    bfe.u32 %tmp_u0, %tmp_u0, 23, 8;",
+                    "    setp.lt.u32 %p_b0, %tmp_u0, 8;",
+                    "    setp.lt.u32 %p_fin, %tmp_u0, 255;",
+                    "    selp.f32 %tmp_f1, 0f47800000, 0f3F800000, %p_b0;",
+                    "    mul.f32 %tmp_f0, %tmp_f0, %tmp_f1;",
+                    "    max.u32 %tmp_u1, %tmp_u0, 1;",
+                    "    sub.u32 %tmp_u2, 246, %tmp_u1;",
+                    "    sub.u32 %tmp_u1, 262, %tmp_u0;",
+                    "    selp.u32 %tmp_u1, %tmp_u2, %tmp_u1, %p_b0;",
+                    "    shl.b32 %tmp_u1, %tmp_u1, 23;",
+                    "    mov.b32 %tmp_f1, %tmp_u1;",
+                    "    mul.f32 %tmp_f0, %tmp_f0, %tmp_f1;",
+                    f"    mul.f32 %tmp_f0, %tmp_f0, {c127_hex};",
+                    "    selp.f32 %tmp_f0, %tmp_f0, 0f00000000, %p_fin;",
                     f"    max.f32 %tmp_f0, %tmp_f0, {neg127_hex};",
                     f"    min.f32 %tmp_f0, %tmp_f0, {c127_hex};",
                     "    cvt.rni.s32.f32 %tmp_s0, %tmp_f0;",
@@ -764,10 +1525,19 @@ def generate_zipsr_v4_ext_ptx(
             )
         lines.extend(
             [
+                "    @!%p_full bra.uni TAIL_CQ_STORE;",
                 "    st.global.u32 [%rd_cq_lane], %cq_pack;",
-                "    setp.eq.u32 %p_l0, %lane, 0;",
-                "    mul.wide.u32 %tmp_rd0, %blk_id, 4;",
-                "    add.u64 %rd_c, %rd_sc_k, %tmp_rd0; @%p_l0 st.global.f32 [%rd_c], %sc_new;",
+                "    bra.uni AFTER_CQ_STORE;",
+                "TAIL_CQ_STORE:",
+                "    and.b32 %tmp_u0, %cq_pack, 0xFF;",
+                "    @%p_valid0 st.global.u8 [%rd_cq_lane + 0], %tmp_u0;",
+                "    bfe.u32 %tmp_u0, %cq_pack, 8, 8;",
+                "    @%p_valid1 st.global.u8 [%rd_cq_lane + 1], %tmp_u0;",
+                "    bfe.u32 %tmp_u0, %cq_pack, 16, 8;",
+                "    @%p_valid2 st.global.u8 [%rd_cq_lane + 2], %tmp_u0;",
+                "    shr.u32 %tmp_u0, %cq_pack, 24;",
+                "    @%p_valid3 st.global.u8 [%rd_cq_lane + 3], %tmp_u0;",
+                "AFTER_CQ_STORE:",
             ]
         )
 
@@ -791,7 +1561,7 @@ def generate_zipsr_v4_ext_ptx(
             "    max.f32 %tmp_f1, %s_max, 0f04000000;",
             "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f1;",
             "    selp.f32 %inv_s_max, %tmp_f0, 0f00000000, %p_spos;",
-            "    mul.f32 %eps_hat, %eps_over_sbc2n, %tmp_f0;",
+            "    mul.f32 %eps_hat, %eps_over_sbc2n, %inv_s_max;",
             "",
             "    mov.b64 %v_k0, {%inv_sm16, %inv_sm16};",
             "    fma.rn.f32x2 %v_m01, %v_m01, %v_k0, %v_c16;",
@@ -868,20 +1638,10 @@ def generate_zipsr_v4_ext_ptx(
                     f"    selp.f32 %qhi{loc}, %sc{loc}, %sb{loc}, %p_b0;",
                 ]
             )
-        _emit_v4_pcg_lcg_step(lines, "%rng_s")
+        _emit_v4_pcg_lcg_u12(lines, "%rng_s", "%tmp_u0", "%u_12")
+        _emit_v4_pcg_lcg_u12(lines, "%rng_s", "%tmp_u1", "%u_12b")
         lines.extend(
             [
-                "    shr.u32 %tmp_u0, %rng_s, 9;",
-                "    or.b32  %tmp_u0, %tmp_u0, 0x3F800000;",
-                "    mov.b32 %u_12, %tmp_u0;",
-            ]
-        )
-        _emit_v4_pcg_lcg_step(lines, "%rng_s")
-        lines.extend(
-            [
-                "    shr.u32 %tmp_u1, %rng_s, 9;",
-                "    or.b32  %tmp_u1, %tmp_u1, 0x3F800000;",
-                "    mov.b32 %u_12b, %tmp_u1;",
                 f"    mov.b64 %v_un, {{%s{k0}, %s{k1}}};",
                 "    mov.b64 %v_qlo, {%qlo0, %qlo1};",
                 "    mov.b64 %v_qhi, {%qhi0, %qhi1};",
@@ -928,10 +1688,11 @@ def generate_zipsr_v4_ext_ptx(
         ]
     )
     if int(blocks_per_warp) > 1:
+        idx_reg = "%g_blk" if multi_tensor else "%blk_id"
         lines.extend(
             [
-                "    add.u32 %g_blk, %g_blk, 1;",
-                "    setp.lt.u32 %p_loop, %g_blk, %blk_end_w;",
+                f"    add.u32 {idx_reg}, {idx_reg}, 1;",
+                f"    setp.lt.u32 %p_loop, {idx_reg}, %blk_end_w;",
                 "    @%p_loop bra.uni BLK_LOOP;",
             ]
         )
@@ -956,6 +1717,7 @@ def generate_fp32_master_adamw_mt_ptx(
     blocks_per_warp: int = ZIPSR_V4_EXT_BLOCKS_PER_WARP,
     use_pdl: bool = True,
     use_cautious: bool = False,
+    cautious_mode: str = "per_tensor",
 ) -> tuple[str, str]:
     """Generate fused multi-tensor FP32-master AdamW PDL PTX 8.8 (64-byte descriptor).
 
@@ -966,10 +1728,16 @@ def generate_fp32_master_adamw_mt_ptx(
       +24: m (u64, FP32 first-moment pointer)
       +32: v (u64, FP32 second-moment pointer)
       +40: t_blk_start (u32), +44: numel (u32)
-      +48: flags (u32: bit0=cautious, bit1=p_is_bf16, bit2=g_is_bf16), +52: pad0 (u32)
+      +48: flags (u32: bit0=cautious, bit1=p_is_bf16, bit2=g_is_bf16), +52: cnt_slot (u32)
       +56: lr_scale (f32), +60: wd_scale (f32)
     """
-    kname = f"sleek_fp32_master_adamw_mt_k{int(blocks_per_warp)}_pdl{int(use_pdl)}_ca{int(use_cautious)}"
+    c_mode = _validate_cautious_mode(cautious_mode)
+    is_caut_pt = bool(use_cautious) and (c_mode == "per_tensor")
+    is_caut_blk = bool(use_cautious) and (c_mode == "blockwise_clamped")
+    cap4_hex = sq.f32_hex(CAUTIOUS_BLOCKWISE_SCALE_CAP)
+    ca_tag = ("pt" if is_caut_pt else "bc") if use_cautious else "0"
+    kname = f"sleek_fp32_master_adamw_mt_k{int(blocks_per_warp)}_pdl{int(use_pdl)}_ca{ca_tag}"
+
     lines: list[str] = [
         ".version 8.8",
         f".target {target}",
@@ -978,19 +1746,25 @@ def generate_fp32_master_adamw_mt_ptx(
         f".visible .entry {kname}(",
         "    .param .u64 p_desc,",
         "    .param .u64 p_blk_ends,",
-        "    .param .u32 p_num_tensors,",
-        "    .param .u32 p_total_blocks,",
-        "    .param .u64 p_lr,",
-        "    .param .u64 p_inv_bc1,",
-        "    .param .u64 p_inv_bc2,",
-        "    .param .u64 p_clip_scale,",
-        "    .param .f32 p_wd,",
-        "    .param .f32 p_b1,",
-        "    .param .f32 p_b2,",
-        "    .param .f32 p_eps",
-        ") {",
-        "    .reg .pred %p_l0, %p_loop, %p_valid<4>, %p_pbf16, %p_gbf16;",
     ]
+    if is_caut_pt:
+        lines.append("    .param .u64 p_c_cnt,")
+    lines.extend(
+        [
+            "    .param .u32 p_num_tensors,",
+            "    .param .u32 p_total_blocks,",
+            "    .param .u64 p_lr,",
+            "    .param .u64 p_inv_bc1,",
+            "    .param .u64 p_inv_bc2,",
+            "    .param .u64 p_clip_scale,",
+            "    .param .f32 p_wd,",
+            "    .param .f32 p_b1,",
+            "    .param .f32 p_b2,",
+            "    .param .f32 p_eps",
+            ") {",
+            "    .reg .pred %p_l0, %p_loop, %p_valid<4>, %p_pbf16, %p_gbf16;",
+        ]
+    )
     if use_cautious:
         lines.append("    .reg .pred %p_caut, %p_ca<4>, %p_b0;")
     lines.extend(
@@ -1010,6 +1784,13 @@ def generate_fp32_master_adamw_mt_ptx(
             [
                 "    .reg .u32 %c_cnt;",
                 "    .reg .f32 %f_nvalid, %c_scale;",
+            ]
+        )
+    if is_caut_pt:
+        lines.extend(
+            [
+                "    .reg .u32 %cnt_slot;",
+                "    .reg .u64 %rd_ccnt;",
             ]
         )
 
@@ -1036,6 +1817,8 @@ def generate_fp32_master_adamw_mt_ptx(
             "    ld.param.f32 %eps, [p_eps];",
         ]
     )
+    if is_caut_pt:
+        lines.append("    ld.param.u64 %rd_ccnt, [p_c_cnt];")
     if use_pdl:
         lines.append("    griddepcontrol.wait;")
 
@@ -1090,8 +1873,27 @@ def generate_fp32_master_adamw_mt_ptx(
             "    ld.global.nc.v4.u32 {%t_flags, %tmp_u0, %tmp_u1, %tmp_u2}, [%rd_c + 48];",
             "    mov.b32 %lr_scale, %tmp_u1;",
             "    mov.b32 %wd_scale, %tmp_u2;",
-            "    and.b32 %tmp_u0, %t_flags, 2; setp.ne.u32 %p_pbf16, %tmp_u0, 0;",
-            "    and.b32 %tmp_u0, %t_flags, 4; setp.ne.u32 %p_gbf16, %tmp_u0, 0;",
+            "    and.b32 %tmp_u1, %t_flags, 2; setp.ne.u32 %p_pbf16, %tmp_u1, 0;",
+            "    and.b32 %tmp_u1, %t_flags, 4; setp.ne.u32 %p_gbf16, %tmp_u1, 0;",
+        ]
+    )
+    if is_caut_pt:
+        lines.extend(
+            [
+                "    mov.u32 %cnt_slot, %tmp_u0;",
+                "    and.b32 %tmp_u0, %t_flags, 1;",
+                "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
+                "    mov.f32 %c_scale, 0f3F800000;",
+                "    @!%p_caut bra.uni FP32_CAUT_SCALE_DONE;",
+                "    mul.wide.u32 %tmp_rd0, %cnt_slot, 4;",
+                "    add.u64 %rd_c, %rd_ccnt, %tmp_rd0;",
+            ]
+        )
+        _emit_per_tensor_cautious_scale(lines, "%rd_c", "%numel")
+        lines.append("FP32_CAUT_SCALE_DONE:")
+
+    lines.extend(
+        [
             "    mul.f32 %lr_eff, %lr, %lr_scale;",
             "    mul.f32 %wd_eff, %wd, %wd_scale;",
             "    mul.f32 %tmp_f0, %lr_eff, %wd_eff;",
@@ -1159,24 +1961,30 @@ def generate_fp32_master_adamw_mt_ptx(
                 "    mul.f32 %tmp_f1, %m1, %g1; setp.gt.f32 %p_ca1, %tmp_f1, 0f00000000;",
                 "    mul.f32 %tmp_f2, %m2, %g2; setp.gt.f32 %p_ca2, %tmp_f2, 0f00000000;",
                 "    mul.f32 %tmp_f3, %m3, %g3; setp.gt.f32 %p_ca3, %tmp_f3, 0f00000000;",
-                "    selp.u32 %c_cnt, 1, 0, %p_ca0;",
-                "    selp.u32 %tmp_u0, 1, 0, %p_ca1; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
-                "    selp.u32 %tmp_u0, 1, 0, %p_ca2; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
-                "    selp.u32 %tmp_u0, 1, 0, %p_ca3; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
-                "    redux.sync.add.u32 %c_cnt, %c_cnt, 0xffffffff;",
-                "    sub.u32 %tmp_u0, %numel, %base;",
-                "    min.u32 %tmp_u0, %tmp_u0, 128;",
-                "    cvt.rn.f32.u32 %f_nvalid, %tmp_u0;",
-                "    setp.gt.u32 %p_b0, %c_cnt, 0;",
-                "    max.u32 %tmp_u1, %c_cnt, 1;",
-                "    cvt.rn.f32.u32 %tmp_f0, %tmp_u1;",
-                "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
-                "    mul.f32 %tmp_f0, %f_nvalid, %tmp_f0;",
-                "    selp.f32 %c_scale, %tmp_f0, 0f00000000, %p_b0;",
-                "    and.b32 %tmp_u0, %t_flags, 1;",
-                "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
             ]
         )
+        if is_caut_blk:
+            lines.extend(
+                [
+                    "    selp.u32 %c_cnt, 1, 0, %p_ca0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca1; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca2; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca3; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    redux.sync.add.u32 %c_cnt, %c_cnt, 0xffffffff;",
+                    "    sub.u32 %tmp_u0, %numel, %base;",
+                    "    min.u32 %tmp_u0, %tmp_u0, 128;",
+                    "    cvt.rn.f32.u32 %f_nvalid, %tmp_u0;",
+                    "    setp.gt.u32 %p_b0, %c_cnt, 0;",
+                    "    max.u32 %tmp_u1, %c_cnt, 1;",
+                    "    cvt.rn.f32.u32 %tmp_f0, %tmp_u1;",
+                    "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                    "    mul.f32 %tmp_f0, %f_nvalid, %tmp_f0;",
+                    f"    min.f32 %tmp_f0, %tmp_f0, {cap4_hex};",
+                    "    selp.f32 %c_scale, %tmp_f0, 0f00000000, %p_b0;",
+                    "    and.b32 %tmp_u0, %t_flags, 1;",
+                    "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
+                ]
+            )
         for k in range(4):
             lines.extend(
                 [
@@ -1274,6 +2082,56 @@ def generate_cast_bf16_to_f32_ptx(*, target: str) -> tuple[str, str]:
 
 
 @functools.lru_cache(maxsize=64)
+def compile_zipsr_cautious_count_cubin(
+    target: str,
+    multi_tensor: bool = True,
+    allow_spill: bool = False,
+    blocks_per_warp: int = ZIPSR_V4_EXT_BLOCKS_PER_WARP,
+    use_pdl: bool = True,
+    scalar_abi: str = "sleek",
+) -> tuple[str, bytes, dict[str, int], str]:
+    kname, ptx = generate_zipsr_cautious_count_ptx(
+        target=target,
+        multi_tensor=multi_tensor,
+        blocks_per_warp=blocks_per_warp,
+        use_pdl=use_pdl,
+        scalar_abi=scalar_abi,
+    )
+    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill, lint=True)
+    return kname, cubin, stats, ptx
+
+
+@functools.lru_cache(maxsize=128)
+def compile_zipsr_v4_ext_cubin(
+    target: str,
+    stochastic_rounding: bool,
+    use_hw_cvt_rs: bool | None = None,
+    allow_spill: bool = False,
+    multi_tensor: bool = True,
+    blocks_per_warp: int = ZIPSR_V4_EXT_BLOCKS_PER_WARP,
+    use_pdl: bool = True,
+    use_kahan: bool = False,
+    use_cautious: bool = False,
+    cautious_mode: str = "per_tensor",
+    scalar_abi: str = "sleek",
+) -> tuple[str, bytes, dict[str, int], str]:
+    kname, ptx = generate_zipsr_v4_ext_ptx(
+        target=target,
+        stochastic_rounding=stochastic_rounding,
+        use_hw_cvt_rs=use_hw_cvt_rs,
+        multi_tensor=multi_tensor,
+        blocks_per_warp=blocks_per_warp,
+        use_pdl=use_pdl,
+        use_kahan=use_kahan,
+        use_cautious=use_cautious,
+        cautious_mode=cautious_mode,
+        scalar_abi=scalar_abi,
+    )
+    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill, lint=True)
+    return kname, cubin, stats, ptx
+
+
+@functools.lru_cache(maxsize=128)
 def compile_zipsr_v4_ext_mt_cubin(
     target: str,
     stochastic_rounding: bool,
@@ -1283,33 +2141,39 @@ def compile_zipsr_v4_ext_mt_cubin(
     use_pdl: bool = True,
     use_kahan: bool = False,
     use_cautious: bool = False,
+    cautious_mode: str = "per_tensor",
+    scalar_abi: str = "sleek",
 ) -> tuple[str, bytes, dict[str, int], str]:
-    kname, ptx = generate_zipsr_v4_ext_ptx(
+    return compile_zipsr_v4_ext_cubin(
         target=target,
         stochastic_rounding=stochastic_rounding,
         use_hw_cvt_rs=use_hw_cvt_rs,
+        allow_spill=allow_spill,
+        multi_tensor=True,
         blocks_per_warp=blocks_per_warp,
         use_pdl=use_pdl,
         use_kahan=use_kahan,
         use_cautious=use_cautious,
+        cautious_mode=cautious_mode,
+        scalar_abi=scalar_abi,
     )
-    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill, lint=True)
-    return kname, cubin, stats, ptx
 
 
-@functools.lru_cache(maxsize=32)
+@functools.lru_cache(maxsize=64)
 def compile_fp32_master_adamw_mt_cubin(
     target: str,
     allow_spill: bool = False,
     blocks_per_warp: int = ZIPSR_V4_EXT_BLOCKS_PER_WARP,
     use_pdl: bool = True,
     use_cautious: bool = False,
+    cautious_mode: str = "per_tensor",
 ) -> tuple[str, bytes, dict[str, int], str]:
     kname, ptx = generate_fp32_master_adamw_mt_ptx(
         target=target,
         blocks_per_warp=blocks_per_warp,
         use_pdl=use_pdl,
         use_cautious=use_cautious,
+        cautious_mode=cautious_mode,
     )
     cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill, lint=True)
     return kname, cubin, stats, ptx
@@ -1325,11 +2189,20 @@ def compile_cast_bf16_to_f32_cubin(
     return kname, cubin, stats, ptx
 
 
-def _apply_blockwise_cautious_np(m_new: np.ndarray, g_flat: np.ndarray) -> np.ndarray:
-    """Blockwise (B=128) cautious masking: mask = 1[m*g > 0], rescaled by n_valid / count."""
+def _apply_cautious_np(m_new: np.ndarray, g_flat: np.ndarray, cautious_mode: str = "per_tensor") -> np.ndarray:
+    """Apply exact per-tensor Cautious (Liang et al., 2024) or clamped blockwise (B=128, <=4.0) masking."""
+    mode = _validate_cautious_mode(cautious_mode)
     n = int(m_new.size)
+    if mode == "per_tensor":
+        mask = (m_new * g_flat) > np.float32(0.0)
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            scale = np.float32(float(n) / float(cnt))
+            return np.where(mask, m_new * scale, np.float32(0.0)).astype(np.float32)
+        return np.zeros_like(m_new, dtype=np.float32)
+
     n_blocks = (n + ZIPSR_BLOCK_SIZE - 1) // ZIPSR_BLOCK_SIZE
-    out = np.empty_like(m_new)
+    out = np.empty_like(m_new, dtype=np.float32)
     for b in range(n_blocks):
         s = b * ZIPSR_BLOCK_SIZE
         e = min(n, s + ZIPSR_BLOCK_SIZE)
@@ -1338,7 +2211,7 @@ def _apply_blockwise_cautious_np(m_new: np.ndarray, g_flat: np.ndarray) -> np.nd
         mask = (m_b * g_b) > np.float32(0.0)
         cnt = int(np.sum(mask))
         if cnt > 0:
-            scale = np.float32(float(e - s) / float(cnt))
+            scale = np.float32(min(float(e - s) / float(cnt), CAUTIOUS_BLOCKWISE_SCALE_CAP))
             out[s:e] = np.where(mask, m_b * scale, np.float32(0.0))
         else:
             out[s:e] = np.float32(0.0)
@@ -1363,6 +2236,7 @@ def fp32_master_step_numpy_param(
     lr_scale: float = 1.0,
     wd_scale: float = 1.0,
     use_cautious: bool = False,
+    cautious_mode: str = "per_tensor",
     is_bf16_u16: bool = False,
 ) -> None:
     """Exact CPU NumPy oracle for the selective FP32-master AdamW path (zero SR jitter)."""
@@ -1380,7 +2254,7 @@ def fp32_master_step_numpy_param(
 
     m_new = (b1 * m_flat + (np.float32(1.0) - b1) * g_flat).astype(np.float32)
     v_new = np.maximum((b2 * v_flat + (np.float32(1.0) - b2) * (g_flat * g_flat)).astype(np.float32), np.float32(0.0))
-    m_upd = _apply_blockwise_cautious_np(m_new, g_flat) if use_cautious else m_new
+    m_upd = _apply_cautious_np(m_new, g_flat, cautious_mode) if use_cautious else m_new
 
     lr_eff = np.float32(float(lr) * float(lr_scale))
     wd_eff = np.float32(float(weight_decay) * float(wd_scale))
@@ -1424,12 +2298,14 @@ def zipsr_v4_ext_step_numpy_param(
     lr_scale: float = 1.0,
     wd_scale: float = 1.0,
     use_cautious: bool = False,
+    cautious_mode: str = "per_tensor",
     use_kahan: bool = False,
     cq: np.ndarray | None = None,
     sc: np.ndarray | None = None,
     is_bf16_u16: bool = False,
 ) -> None:
-    """Bit-faithful CPU NumPy oracle for ``v4_ext`` (per-param LR/WD, cautious, int8 Kahan)."""
+    """Bit-faithful CPU NumPy oracle for ``v4_ext`` (per-param LR/WD, exact/clamped cautious, ULP int8 Kahan)."""
+    del sc  # Per-element ULP-relative Kahan needs zero s_c scale tensor.
     n = int(param.size)
     n_blocks = (n + ZIPSR_BLOCK_SIZE - 1) // ZIPSR_BLOCK_SIZE
 
@@ -1438,8 +2314,10 @@ def zipsr_v4_ext_step_numpy_param(
             return (st * np.uint32(747796405) + np.uint32(2891336453)).astype(np.uint32)
 
     if is_bf16_u16:
-        p_flat = bf16_u16_to_f32(param.reshape(-1)).astype(np.float32)
+        p_u16_old = param.reshape(-1)
+        p_flat = bf16_u16_to_f32(p_u16_old).astype(np.float32)
     else:
+        p_u16_old = None
         p_flat = np.asarray(param.reshape(-1), dtype=np.float32)
     g_raw = grad.reshape(-1)
     if g_raw.dtype == np.uint16:
@@ -1447,11 +2325,11 @@ def zipsr_v4_ext_step_numpy_param(
     else:
         g_flat = (np.asarray(g_raw, dtype=np.float32) * np.float32(clip_scale)).astype(np.float32)
 
-    if use_kahan:
-        assert cq is not None and sc is not None
+    if use_kahan and is_bf16_u16:
+        assert cq is not None and p_u16_old is not None
         cq_i8 = cq.view(np.int8).reshape(-1)[:n].astype(np.float32)
-        sc_b = np.repeat(sc.astype(np.float32), ZIPSR_BLOCK_SIZE)[:n]
-        w_full = (p_flat + cq_i8 * sc_b).astype(np.float32)
+        half_ulp_old = bf16_half_ulp_f32_np(p_u16_old)
+        w_full = (p_flat + (cq_i8 * np.float32(1.0 / 127.0)) * half_ulp_old).astype(np.float32)
     else:
         w_full = p_flat
 
@@ -1474,7 +2352,7 @@ def zipsr_v4_ext_step_numpy_param(
     m_new = (b1 * m_old + (np.float32(1.0) - b1) * g_flat).astype(np.float32)
     v_new = np.maximum((b2 * v_old + (np.float32(1.0) - b2) * (g_flat * g_flat)).astype(np.float32), np.float32(0.0))
 
-    m_upd = _apply_blockwise_cautious_np(m_new, g_flat) if use_cautious else m_new
+    m_upd = _apply_cautious_np(m_new, g_flat, cautious_mode) if use_cautious else m_new
 
     lr_eff = np.float32(float(lr) * float(lr_scale))
     wd_eff = np.float32(float(weight_decay) * float(wd_scale))
@@ -1501,18 +2379,12 @@ def zipsr_v4_ext_step_numpy_param(
             p_u16 = f32_to_bf16_u16(p_new)
             param.reshape(-1)[:] = p_u16
             if use_kahan:
-                assert cq is not None and sc is not None
-                p_rn = bf16_u16_to_f32(p_u16).astype(np.float32)
-                res = (p_new - p_rn).astype(np.float32)
-                pad = n_blocks * ZIPSR_BLOCK_SIZE - n
-                res_pad = np.pad(res, (0, pad), constant_values=0.0).reshape(n_blocks, ZIPSR_BLOCK_SIZE)
-                r_max = np.max(np.abs(res_pad), axis=1).astype(np.float32)
-                sc_new = (r_max * np.float32(1.0 / 127.0)).astype(np.float32)
-                inv_sc = np.where(r_max > np.float32(1e-36), np.float32(127.0) / np.maximum(r_max, np.float32(1e-36)), np.float32(0.0))
-                q_f = np.clip(res_pad * inv_sc[:, None], np.float32(-127.0), np.float32(127.0))
-                q_i8 = np.rint(q_f).astype(np.int8)
-                cq.reshape(-1)[:] = q_i8.view(np.uint8).reshape(-1)
-                sc[:] = sc_new
+                assert cq is not None
+                q_i8 = encode_ulp_kahan_i8_np(p_new, p_u16)
+                cq_out = cq.reshape(-1)
+                cq_out[:n] = q_i8.view(np.uint8)
+                if cq_out.size > n:
+                    cq_out[n:] = np.uint8(0)
     elif param.dtype == np.float32:
         param.reshape(-1)[:] = p_new
     else:
@@ -1546,7 +2418,7 @@ def zipsr_v4_ext_step_numpy_param(
     r_v_full = np.empty(n_blocks * ZIPSR_BLOCK_SIZE, dtype=np.uint32)
     for k in range(4):
         rng_state = _v4_lcg(rng_state)
-        r_v_full[k::4] = rng_state
+        r_v_full[k::4] = (rng_state ^ (rng_state >> np.uint32(16))).astype(np.uint32)
     u12 = ((r_v_full >> np.uint32(9)) | np.uint32(0x3F800000)).view(np.float32)
     u_rv = (u12 - np.float32(1.0)).reshape(n_blocks, ZIPSR_BLOCK_SIZE)
 
