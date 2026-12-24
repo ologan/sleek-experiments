@@ -53,7 +53,7 @@ VARIANTS: tuple[str, ...] = (
 SCALES: tuple[str, ...] = ("tiny_ci", "rtx_20m", "b200_60m", "smollm3_3b_plan")
 BUDGETS: tuple[str, ...] = ("iso_param", "iso_flop")
 
-DEPTH_MODES: tuple[str, ...] = ("fixed", "ouro", "fixed_prior", "entropy_coupled")
+DEPTH_MODES: tuple[str, ...] = ("fixed", "ouro", "fixed_prior", "entropy_coupled", "entropy_coupled_v2")
 INJECTION_MODES: tuple[str, ...] = ("none", "huginn", "loopformer")
 POS_MODES: tuple[str, ...] = ("chunk_index_3_1", "byte_offset_3_1", "pure_nope", "all_rope")
 
@@ -250,6 +250,10 @@ class LoopedHNetConfig:
     ouro_prior_lambda: float = 0.35
     ouro_gate_bias_init: float = -1.0
     entropy_temp: float = 0.15
+    entropy_z_scale: float = 1.0
+    residual_bypass_scale: float = 1.0
+    residual_proj_lr_scale: float = 1.0
+    rope_pos_jitter: int = 0
     injection_mode: str = "huginn"
     inject_alpha: float = 1.0
     inject_beta: float = 1.0
@@ -343,6 +347,14 @@ class LoopedHNetConfig:
             raise ValueError(f"ouro_prior_style must be in {_VALID_PRIOR_STYLES}, got {self.ouro_prior_style!r}")
         if self.entropy_temp <= 0.0:
             raise ValueError(f"entropy_temp must be > 0, got {self.entropy_temp}")
+        if self.entropy_z_scale <= 0.0:
+            raise ValueError(f"entropy_z_scale must be > 0, got {self.entropy_z_scale}")
+        if self.residual_bypass_scale < 0.0:
+            raise ValueError(f"residual_bypass_scale must be >= 0, got {self.residual_bypass_scale}")
+        if self.residual_proj_lr_scale < 0.0:
+            raise ValueError(f"residual_proj_lr_scale must be >= 0, got {self.residual_proj_lr_scale}")
+        if self.rope_pos_jitter < 0:
+            raise ValueError(f"rope_pos_jitter must be >= 0, got {self.rope_pos_jitter}")
         if self.injection_mode not in INJECTION_MODES:
             raise ValueError(f"injection_mode must be in {INJECTION_MODES}, got {self.injection_mode!r}")
         if self.pos_mode not in POS_MODES:

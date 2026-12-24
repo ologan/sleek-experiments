@@ -39,12 +39,16 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
 import gc
 import importlib.util
 import json
 import math
 import os
+import queue
+import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -55,7 +59,7 @@ from typing import Any
 
 import numpy as np
 import sleek.autograd as ag
-from sleek.quant import bf16_u16_to_f32
+from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
 
 # ---------------------------------------------------------------------------
 # Hermetic Local Module Loader (Zero sys.modules Shadowing)
@@ -139,7 +143,10 @@ summarize_trajectory_contraction = _diag.summarize_trajectory_contraction
 
 DEFAULT_OUT_DIR: Path = _THIS_DIR / "results"
 DEFAULT_CKPT_DIR: Path = Path("/data/agent/sleek/dl/r104_checkpoints")
+DEFAULT_R107_CKPT_DIR: Path = Path("/data/agent/sleek/dl/r107_checkpoints")
 ALL_EXPS: tuple[str, ...] = ("1a", "1b", "1c", "2", "3", "4", "5", "6")
+V2_EXPS: tuple[str, ...] = ("hw_prof", "2v2", "4v2", "1av2", "1bv2", "1cv2")
+VALID_EXPS: tuple[str, ...] = ALL_EXPS + V2_EXPS
 
 RECEIPT_FILES: dict[str, str] = {
     "1a": "exp1a_factorial.json",
@@ -151,6 +158,15 @@ RECEIPT_FILES: dict[str, str] = {
     "5": "exp5_mechanistic.json",
     "6": "exp6_decode_2d.json",
 }
+V2_RECEIPT_FILES: dict[str, str] = {
+    "hw_prof": "exp5_hw_profile_rtx5070ti.json",
+    "2v2": "exp2_v2_coupling_and_bypass.json",
+    "4v2": "exp4_v2_extrapolation.json",
+    "1av2": "exp1a_v2_factorial.json",
+    "1bv2": "exp1b_v2_enwik8.json",
+    "1cv2": "exp1c_v2_algorithmic_ood.json",
+}
+ALL_RECEIPT_FILES: dict[str, str] = {**RECEIPT_FILES, **V2_RECEIPT_FILES}
 MERGED_RECEIPT_FILE: str = "results_rtx5070ti.json"
 
 
@@ -207,6 +223,27 @@ def load_or_init_receipt(path: Path, *, resume: bool, default_doc: dict[str, Any
         if isinstance(data, dict):
             return data
     return default_doc
+
+
+def locked_update_receipt(
+    path: Path,
+    *,
+    default_doc: dict[str, Any],
+    updater: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    """Safely merge-and-write a shared JSON receipt across parallel worker processes via flock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            doc = load_or_init_receipt(path, resume=True, default_doc=default_doc)
+            updater(doc)
+            doc["updated_utc"] = _utc_now()
+            atomic_write_json(path, doc)
+            return doc
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def config_to_init_dict(cfg: Any) -> dict[str, Any]:
@@ -532,6 +569,23 @@ class ForwardEvalRunner:
         else:
             self.cpu_params = {k: np.ascontiguousarray(params_f32[k], dtype=np.float32) for k in p_specs}
 
+    def load_params(self, params_f32: Mapping[str, np.ndarray]) -> None:
+        """Overwrite model parameters in-place without rebuilding or recapturing the eval graph."""
+        if self.is_gpu:
+            import sleek
+
+            for k, (_sh, k_dt) in self.p_specs.items():
+                arr_f32 = np.ascontiguousarray(params_f32[k], dtype=np.float32)
+                if k_dt == "bfloat16":
+                    host = sleek.from_numpy(f32_to_bf16_u16(arr_f32)).view(sleek.bfloat16).reshape(arr_f32.shape)
+                else:
+                    host = sleek.from_numpy(arr_f32)
+                self.gpu_params[k].copy_(host)
+            sleek.cuda.synchronize()
+        else:
+            for k in self.p_specs:
+                self.cpu_params[k][...] = np.ascontiguousarray(params_f32[k], dtype=np.float32)
+
     def eval_step(self, batch_np: Mapping[str, np.ndarray]) -> tuple[float, dict[str, np.ndarray]]:
         if self.is_gpu:
             import sleek
@@ -637,6 +691,81 @@ def _stage_m_cap_override(cfg: Any, frac: float, *, cpu_smoke: bool) -> Any:
     new_st0 = replace(st0, max_chunks=cap)
     headroom = float(cap) / (float(cfg.seq_len) / float(st0.target_ratio))
     return cfg.with_overrides(stages=(new_st0, *cfg.stages[1:]), m_cap_ratio=headroom)
+
+
+def _stage_ratio_loss_override(cfg: Any, weight: float) -> Any:
+    """Override stage-0 H-Net ratio-loss weight cleanly."""
+    if not cfg.stages:
+        return cfg
+    st0 = replace(cfg.stages[0], ratio_loss_weight=float(weight))
+    return cfg.with_overrides(stages=(st0, *cfg.stages[1:]))
+
+
+class BatchPrefetcher:
+    """Single-thread background CPU prefetcher overlapping batch prep with GPU step execution."""
+
+    def __init__(
+        self,
+        sampler: Any,
+        model: Any,
+        *,
+        total_steps: int,
+        use_embedding_segments: bool,
+        jitter_rng: np.random.Generator | None = None,
+        maxsize: int = 8,
+    ) -> None:
+        self._sampler = sampler
+        self._model = model
+        self._total = int(total_steps)
+        self._use_emb = bool(use_embedding_segments)
+        self._jitter_rng = jitter_rng
+        self._q: queue.Queue[Any] = queue.Queue(maxsize=max(2, int(maxsize)))
+        self._stop = threading.Event()
+        self._err: BaseException | None = None
+        self._thread = threading.Thread(target=self._worker, name="lhns_prefetch", daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        try:
+            for _ in range(self._total):
+                if self._stop.is_set():
+                    return
+                packed = self._sampler.next_batch()
+                batch_np = self._model.prepare_batch_numpy(
+                    packed,
+                    use_embedding_segments=self._use_emb,
+                    jitter_rng=self._jitter_rng,
+                )
+                while not self._stop.is_set():
+                    try:
+                        self._q.put((packed, batch_np), timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - surfaced to main thread
+            self._err = exc
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def next_item(self) -> tuple[Any, dict[str, np.ndarray]]:
+        item = self._q.get()
+        if item is None:
+            if self._err is not None:
+                raise self._err
+            raise StopIteration("BatchPrefetcher exhausted unexpectedly")
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 class CorpusBundle:
@@ -978,6 +1107,7 @@ def evaluate_algorithmic_model(
     device: str,
     dtype: str,
     batch_size: int,
+    eval_runner: ForwardEvalRunner | None = None,
 ) -> dict[str, Any]:
     """Evaluate ID & OOD answer-span BPB + teacher-forced exact-match & token accuracy."""
     cfg = model.cfg
@@ -987,14 +1117,19 @@ def evaluate_algorithmic_model(
         lm_key = "embed_weight" if cfg.tie_word_embeddings else "lm_head_weight"
     lm_w_f32 = np.ascontiguousarray(params_f32[lm_key], dtype=np.float32)  # [V, d_out]
 
-    runner = ForwardEvalRunner(
-        model,
-        params_f32,
-        batch_size=batch_size,
-        device=device,
-        dtype=dtype,
-        return_h_final=True,
-    )
+    owns_runner = eval_runner is None
+    if eval_runner is None:
+        runner = ForwardEvalRunner(
+            model,
+            params_f32,
+            batch_size=batch_size,
+            device=device,
+            dtype=dtype,
+            return_h_final=True,
+        )
+    else:
+        runner = eval_runner
+        runner.load_params(params_f32)
     use_emb_seg = device == "cuda"
     results: dict[str, Any] = {"splits": {}}
     try:
@@ -1064,7 +1199,8 @@ def evaluate_algorithmic_model(
             split_out["all"] = _score_batch_list(sp_entry["all"][key])
             results["splits"][split_name] = split_out
     finally:
-        release_resource(runner, device=device)
+        if owns_runner:
+            release_resource(runner, device=device)
 
     return results
 
@@ -1111,6 +1247,9 @@ def run_training_job(
     save_ckpt_path: Path | None = None,
     ckpt_extra_meta: Mapping[str, Any] | None = None,
     return_final_params: bool = False,
+    reuse_trainer: Any | None = None,
+    keep_trainer_open: bool = False,
+    out_trainer_box: list[Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
     """Execute one controlled training run with strict teardown & complete telemetry."""
     n_steps = int(cfg.total_steps if steps is None else steps)
@@ -1120,27 +1259,38 @@ def run_training_job(
     flops_info = cfg.flops_per_byte()
     flops_per_byte_total = float(flops_info["total"])
 
-    if init_params_f32 is not None:
-        if device == "cuda":
-            p_init: dict[str, Any] = params_to_cuda(init_params_f32, model.param_specs(dtype=eff_dt), dtype=eff_dt)
-        else:
-            p_init = {k: np.ascontiguousarray(v, dtype=np.float32).copy() for k, v in init_params_f32.items()}
-    else:
-        p_init = None
-
     run_t0 = time.perf_counter()
-    trainer = model.make_trainer(
-        params=p_init,
-        batch_size=int(cfg.batch_size),
-        device=device,
-        dtype=eff_dt,
-        use_embedding_segments=use_emb_seg,
-        return_aux=True,
-        micro_steps=1,
-        master_weights=True,
-        seed=int(seed),
-        name=run_id,
-    )
+    if reuse_trainer is not None:
+        trainer = reuse_trainer
+        p_reset = (
+            {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in init_params_f32.items()}
+            if init_params_f32 is not None
+            else model.init_params(seed=int(seed))
+        )
+        trainer.reset_weights(p_reset, reset_optimizer=True, lr=float(cfg.peak_lr))
+    else:
+        if init_params_f32 is not None:
+            if device == "cuda":
+                p_init: dict[str, Any] = params_to_cuda(init_params_f32, model.param_specs(dtype=eff_dt), dtype=eff_dt)
+            else:
+                p_init = {k: np.ascontiguousarray(v, dtype=np.float32).copy() for k, v in init_params_f32.items()}
+        else:
+            p_init = None
+
+        trainer = model.make_trainer(
+            params=p_init,
+            batch_size=int(cfg.batch_size),
+            device=device,
+            dtype=eff_dt,
+            use_embedding_segments=use_emb_seg,
+            return_aux=True,
+            micro_steps=1,
+            master_weights=True,
+            seed=int(seed),
+            name=run_id,
+        )
+    if out_trainer_box is not None:
+        out_trainer_box.append(trainer)
 
     final_params_f32: dict[str, np.ndarray] | None = None
     try:
@@ -1197,73 +1347,97 @@ def run_training_job(
         num_loss_spikes = 0
         nan_count = 0
 
-        for step_idx in range(n_steps):
-            packed = sampler.next_batch()
-            batch_np = model.prepare_batch_numpy(packed, use_embedding_segments=use_emb_seg)
+        jitter_rng = np.random.default_rng(707 + int(seed) * 997) if int(cfg.rope_pos_jitter) > 0 else None
+        prefetcher: BatchPrefetcher | None = (
+            BatchPrefetcher(
+                sampler,
+                model,
+                total_steps=n_steps,
+                use_embedding_segments=use_emb_seg,
+                jitter_rng=jitter_rng,
+                maxsize=8,
+            )
+            if (device == "cuda" and n_steps >= 8)
+            else None
+        )
+        try:
+            for step_idx in range(n_steps):
+                if prefetcher is not None:
+                    packed, batch_np = prefetcher.next_item()
+                else:
+                    packed = sampler.next_batch()
+                    batch_np = model.prepare_batch_numpy(
+                        packed,
+                        use_embedding_segments=use_emb_seg,
+                        jitter_rng=jitter_rng,
+                    )
 
-            cpu_grads_before: dict[str, np.ndarray] | None = None
-            if (step_idx in grad_set) and (not trainer.is_gpu):
-                cpu_grads_before = _extract_trainer_grads_f32(trainer, batch_np)
+                cpu_grads_before: dict[str, np.ndarray] | None = None
+                if (step_idx in grad_set) and (not trainer.is_gpu):
+                    cpu_grads_before = _extract_trainer_grads_f32(trainer, batch_np)
 
-            t_s0 = time.perf_counter()
-            loss_val = float(trainer.step(batch_np))
-            train_wall_s += time.perf_counter() - t_s0
+                t_s0 = time.perf_counter()
+                loss_val = float(trainer.step(batch_np))
+                train_wall_s += time.perf_counter() - t_s0
 
-            total_bytes_seen += int(packed.n_raw_bytes)
-            if not math.isfinite(loss_val):
-                nan_count += 1
-            else:
-                if prev_loss is not None:
-                    jump = loss_val - prev_loss
-                    max_loss_jump = max(max_loss_jump, jump)
-                    if jump > 0.5:
-                        num_loss_spikes += 1
-                prev_loss = loss_val
+                total_bytes_seen += int(packed.n_raw_bytes)
+                if not math.isfinite(loss_val):
+                    nan_count += 1
+                else:
+                    if prev_loss is not None:
+                        jump = loss_val - prev_loss
+                        max_loss_jump = max(max_loss_jump, jump)
+                        if jump > 0.5:
+                            num_loss_spikes += 1
+                    prev_loss = loss_val
 
-            if step_idx in grad_set:
-                grads_f32 = (
-                    _extract_trainer_grads_f32(trainer, batch_np)
-                    if trainer.is_gpu
-                    else (cpu_grads_before or {})
-                )
-                snorms = compute_stage_grad_norms(grads_f32)
-                sratios = grad_norm_ratios(snorms)
-                grad_norm_snapshots.append(
-                    {
-                        "step": int(step_idx),
-                        "stage_grad_norms": snorms,
-                        "grad_norm_ratios": sratios,
-                    }
-                )
+                if step_idx in grad_set:
+                    grads_f32 = (
+                        _extract_trainer_grads_f32(trainer, batch_np)
+                        if trainer.is_gpu
+                        else (cpu_grads_before or {})
+                    )
+                    snorms = compute_stage_grad_norms(grads_f32)
+                    sratios = grad_norm_ratios(snorms)
+                    grad_norm_snapshots.append(
+                        {
+                            "step": int(step_idx),
+                            "stage_grad_norms": snorms,
+                            "grad_norm_ratios": sratios,
+                        }
+                    )
 
-            step_done = step_idx + 1
-            if step_done in snap_set and primary_val_batches:
-                aux_tr = trainer.last_aux()
-                tr_lm = float(np.asarray(aux_tr["lm_loss"], dtype=np.float64).reshape(-1)[0])
-                tr_bpb = (
-                    compute_bpb(tr_lm, n_valid_tokens=packed.n_valid_tokens, n_raw_bytes=packed.n_raw_bytes)
-                    if (math.isfinite(tr_lm) and packed.n_raw_bytes > 0)
-                    else None
-                )
-                ev = evaluate_batches_bpb(
-                    _eval_fn, model, primary_val_batches, use_embedding_segments=use_emb_seg
-                )
-                s0_r = ev.get("s0_router", {})
-                learning_curve.append(
-                    {
-                        "step": int(step_done),
-                        "bytes_seen": int(total_bytes_seen),
-                        "flops_seen": float(total_bytes_seen) * flops_per_byte_total,
-                        "wall_s": float(train_wall_s),
-                        "train_lm_bpb": tr_bpb,
-                        "val_bpb": ev["bpb"],
-                        "ratio_loss": ev["ratio_loss"],
-                        "mor_loss": ev["mor_loss"],
-                        "f_s0": s0_r.get("boundary_rate_F"),
-                        "overflow_rate": s0_r.get("overflow_rate", 0.0),
-                        "lr": float(trainer.lr),
-                    }
-                )
+                step_done = step_idx + 1
+                if step_done in snap_set and primary_val_batches:
+                    aux_tr = trainer.last_aux()
+                    tr_lm = float(np.asarray(aux_tr["lm_loss"], dtype=np.float64).reshape(-1)[0])
+                    tr_bpb = (
+                        compute_bpb(tr_lm, n_valid_tokens=packed.n_valid_tokens, n_raw_bytes=packed.n_raw_bytes)
+                        if (math.isfinite(tr_lm) and packed.n_raw_bytes > 0)
+                        else None
+                    )
+                    ev = evaluate_batches_bpb(
+                        _eval_fn, model, primary_val_batches, use_embedding_segments=use_emb_seg
+                    )
+                    s0_r = ev.get("s0_router", {})
+                    learning_curve.append(
+                        {
+                            "step": int(step_done),
+                            "bytes_seen": int(total_bytes_seen),
+                            "flops_seen": float(total_bytes_seen) * flops_per_byte_total,
+                            "wall_s": float(train_wall_s),
+                            "train_lm_bpb": tr_bpb,
+                            "val_bpb": ev["bpb"],
+                            "ratio_loss": ev["ratio_loss"],
+                            "mor_loss": ev["mor_loss"],
+                            "f_s0": s0_r.get("boundary_rate_F"),
+                            "overflow_rate": s0_r.get("overflow_rate", 0.0),
+                            "lr": float(trainer.lr),
+                        }
+                    )
+        finally:
+            if prefetcher is not None:
+                prefetcher.close()
 
         # Final held-out evaluations across all target splits
         eval_results: dict[str, Any] = {}
@@ -1344,6 +1518,11 @@ def run_training_job(
                 "z_loss_coeff": float(cfg.z_loss_coeff),
                 "peak_lr": float(cfg.peak_lr),
                 "min_lr": float(cfg.min_lr),
+                "entropy_z_scale": float(cfg.entropy_z_scale),
+                "residual_bypass_scale": float(cfg.residual_bypass_scale),
+                "residual_proj_lr_scale": float(cfg.residual_proj_lr_scale),
+                "rope_pos_jitter": int(cfg.rope_pos_jitter),
+                "ratio_loss_weight": float(cfg.stages[0].ratio_loss_weight) if cfg.stages else 0.0,
             },
             "learning_curve": learning_curve,
             "eval": eval_results,
@@ -1364,7 +1543,8 @@ def run_training_job(
             }
         return record, final_params_f32
     finally:
-        release_resource(trainer, device=device)
+        if not keep_trainer_open:
+            release_resource(trainer, device=device)
 
 
 # ---------------------------------------------------------------------------
@@ -2798,6 +2978,1054 @@ def run_exp6(
 
 
 # ---------------------------------------------------------------------------
+# Round 107 v2 Experiments: Hardware Profile, Unconfounded EC v2, Combined
+# Winning Recipe Factorial (3 seeds x 3,500 steps), enwik8 v2 & Algo OOD v2
+# ---------------------------------------------------------------------------
+
+
+def _spawn_parallel_shards(
+    *,
+    exp_key: str,
+    run_id_groups: Sequence[Sequence[str]],
+    workers: int,
+    extra_cli_args: Sequence[str],
+) -> None:
+    """Launch ``workers`` isolated subprocesses running disjoint run-ID shards (safe CUDA context)."""
+    non_empty = [list(g) for g in run_id_groups if g]
+    if not non_empty:
+        return
+    # Round-robin balance groups into `min(workers, len(non_empty))` shards
+    n_shards = min(max(1, int(workers)), len(non_empty))
+    shards: list[list[str]] = [[] for _ in range(n_shards)]
+    for idx, grp in enumerate(non_empty):
+        shards[idx % n_shards].extend(grp)
+
+    procs: list[tuple[int, subprocess.Popen[str]]] = []
+    script_path = str(Path(__file__).resolve())
+    for sid, rids in enumerate(shards):
+        cmd = [
+            sys.executable,
+            script_path,
+            "--exp",
+            exp_key,
+            "--workers",
+            "1",
+            "--resume",
+            "--only-runs",
+            ",".join(rids),
+            *extra_cli_args,
+        ]
+        print(f"[parallel/{exp_key}] SPAWN worker {sid}/{n_shards} ({len(rids)} runs): {rids}")
+        procs.append((sid, subprocess.Popen(cmd)))
+
+    failures: list[tuple[int, int]] = []
+    for sid, p in procs:
+        rc = p.wait()
+        if rc != 0:
+            failures.append((sid, rc))
+    if failures:
+        raise RuntimeError(f"Parallel worker(s) failed for --exp {exp_key}: {failures}")
+
+
+def run_hw_prof(
+    *,
+    bundle: CorpusBundle,
+    out_dir: Path,
+    device: str,
+    scale: str,
+    cpu_smoke: bool,
+) -> dict[str, Any]:
+    """Round 107 Hardware Track #5: exclusive-GPU timing, cache reuse, PDL A/B & kernel roofline."""
+    receipt_path = out_dir / V2_RECEIPT_FILES["hw_prof"]
+    n_warm = 1 if cpu_smoke else 10
+    n_timed = 2 if cpu_smoke else 40
+    train_corpus = bundle.get_split("mixed", "train")
+    bpe_mixed = bundle.get_bpe("mixed")
+
+    configs: list[tuple[str, str, dict[str, Any]]] = [
+        ("bpe_smol", "bpe_smol", {}),
+        ("hnet1_smol", "hnet1_smol", {}),
+        ("looped_hnet1_r104_bptt", "looped_hnet1_smol", {"loop_depth": 4, "bptt_steps": None, "injection_mode": "huginn"}),
+        (
+            "looped_hnet1_r107_ec_v2",
+            "looped_hnet1_smol",
+            {"loop_depth": 4, "depth_mode": "entropy_coupled_v2", "bptt_steps": None, "injection_mode": "none", "core_lr_scale": 2.0},
+        ),
+        (
+            "looped_hnet1_r107_tbptt_k1",
+            "looped_hnet1_smol",
+            {"loop_depth": 4, "depth_mode": "fixed", "bptt_steps": 1, "detach_prelude": True, "injection_mode": "none", "core_lr_scale": 2.0},
+        ),
+    ]
+
+    profiles: dict[str, Any] = {}
+    pdl_ab: dict[str, Any] = {"tested": False}
+
+    for label, variant, ov in configs:
+        cfg = make_experiment_config(variant, scale=scale, budget="iso_flop", cpu_smoke=cpu_smoke, steps=100, **ov)
+        model = LoopedHNetSmolModel(cfg)
+        sampler = PackedBatchSampler(
+            train_corpus,
+            batch_size=int(cfg.batch_size),
+            seq_len=int(cfg.seq_len),
+            bpe=(None if cfg.is_byte_level else bpe_mixed),
+            seed=107,
+            shuffle_docs=True,
+        )
+        use_emb = device == "cuda"
+        packed = sampler.next_batch()
+        t_prep0 = time.perf_counter()
+        batch_np = model.prepare_batch_numpy(packed, use_embedding_segments=use_emb)
+        prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+
+        t_m0 = time.perf_counter()
+        trainer = model.make_trainer(
+            batch_size=int(cfg.batch_size),
+            device=device,
+            dtype=cfg.dtype,
+            use_embedding_segments=use_emb,
+            return_aux=True,
+            micro_steps=1,
+            master_weights=True,
+            seed=0,
+            name=f"hwprof_{label}",
+        )
+        make_trainer_s = time.perf_counter() - t_m0
+
+        try:
+            for _ in range(n_warm):
+                trainer.step(batch_np)
+            _cuda_sync_if_needed(device)
+            t0 = time.perf_counter()
+            for _ in range(n_timed):
+                trainer.step(batch_np)
+            _cuda_sync_if_needed(device)
+            step_ms = (time.perf_counter() - t0) * 1000.0 / float(n_timed)
+
+            t_ev0 = time.perf_counter()
+            for _ in range(n_timed):
+                trainer.eval_step(batch_np, return_aux=True)
+            _cuda_sync_if_needed(device)
+            eval_ms = (time.perf_counter() - t_ev0) * 1000.0 / float(n_timed)
+
+            p_fresh = model.init_params(seed=1)
+            t_rs0 = time.perf_counter()
+            trainer.reset_weights(p_fresh, reset_optimizer=True, lr=float(cfg.peak_lr))
+            _cuda_sync_if_needed(device)
+            reset_ms = (time.perf_counter() - t_rs0) * 1000.0
+
+            tr_sum = trainer.summary()
+            bytes_per_step = int(packed.n_raw_bytes)
+            profiles[label] = {
+                "variant": variant,
+                "params_total": int(cfg.parameter_count()),
+                "mflops_per_byte": float(cfg.flops_per_byte()["mflops_per_byte"]),
+                "make_trainer_s": round(make_trainer_s, 3),
+                "reset_weights_ms": round(reset_ms, 3),
+                "prepare_batch_ms": round(prep_ms, 3),
+                "step_ms": round(step_ms, 3),
+                "eval_step_ms": round(eval_ms, 3),
+                "bytes_per_sec": round(bytes_per_step / max(step_ms / 1000.0, 1e-9), 2),
+                "vram_mib": round(float(tr_sum["total_accounted_bytes"]) / float(1 << 20), 3),
+                "slab_peak_mib": round(float(tr_sum["slab_peak_bytes"]) / float(1 << 20), 3),
+                "graph_nodes": tr_sum.get("graph_nodes"),
+            }
+            print(
+                f"[hw_prof] {label}: step={step_ms:.2f}ms eval={eval_ms:.2f}ms "
+                f"reset={reset_ms:.1f}ms make={make_trainer_s:.2f}s slab={profiles[label]['slab_peak_mib']:.1f}MiB"
+            )
+
+            # Explicit PDL CUDAGraph.upgrade_pdl_edges() A/B on looped_hnet1_r107_ec_v2 (public API only!)
+            if device == "cuda" and label == "looped_hnet1_r107_ec_v2" and trainer.runner is not None:
+                import sleek
+
+                grads = trainer.runner.grads()
+                g_std = sleek.cuda.CUDAGraph()
+                g_pdl = sleek.cuda.CUDAGraph()
+                for g_obj, do_pdl in ((g_std, False), (g_pdl, True)):
+                    saved_cnt = int(trainer.optimizer.step_count)
+                    try:
+                        with sleek.cuda.graph(g_obj, capture_error_mode="thread_local"):
+                            trainer.runner.runner.run_eager()
+                            trainer.optimizer.step(grads)
+                    finally:
+                        trainer.optimizer.step_count = saved_cnt
+                    if do_pdl:
+                        upgraded_edges = int(g_obj.upgrade_pdl_edges())
+                    g_obj.upload()
+                sleek.cuda.synchronize()
+                for _ in range(n_warm):
+                    g_std.replay()
+                sleek.cuda.synchronize()
+                t_g0 = time.perf_counter()
+                for _ in range(n_timed):
+                    g_std.replay()
+                sleek.cuda.synchronize()
+                std_ms = (time.perf_counter() - t_g0) * 1000.0 / float(n_timed)
+
+                for _ in range(n_warm):
+                    g_pdl.replay()
+                sleek.cuda.synchronize()
+                t_p0 = time.perf_counter()
+                for _ in range(n_timed):
+                    g_pdl.replay()
+                sleek.cuda.synchronize()
+                pdl_ms = (time.perf_counter() - t_p0) * 1000.0 / float(n_timed)
+
+                pdl_ab = {
+                    "tested": True,
+                    "model": label,
+                    "upgraded_pdl_edges": upgraded_edges,
+                    "std_graph_ms": round(std_ms, 3),
+                    "pdl_graph_ms": round(pdl_ms, 3),
+                    "speedup_x": round(std_ms / max(pdl_ms, 1e-9), 4),
+                    "delta_pct": round(100.0 * (pdl_ms - std_ms) / max(std_ms, 1e-9), 2),
+                }
+                print(
+                    f"[hw_prof] PDL A/B ({label}): std={std_ms:.3f}ms pdl={pdl_ms:.3f}ms "
+                    f"edges={upgraded_edges} delta={pdl_ab['delta_pct']:+.2f}%"
+                )
+        finally:
+            release_resource(trainer, device=device)
+
+    doc = {
+        "experiment": "hw_prof",
+        "title": "Round 107 Hardware Track #5: RTX 5070 Ti Timing, Cache Reuse & PDL A/B",
+        "device": device,
+        "scale": "tiny_ci" if cpu_smoke else scale,
+        "profiles": profiles,
+        "pdl_ab": pdl_ab,
+        "updated_utc": _utc_now(),
+    }
+    atomic_write_json(receipt_path, doc)
+    return doc
+
+
+def run_exp2_v2(
+    *,
+    bundle: CorpusBundle,
+    out_dir: Path,
+    ckpt_dir: Path,
+    device: str,
+    scale: str,
+    cpu_smoke: bool,
+    resume: bool,
+    steps_override: int | None,
+    only_runs: set[str] | None,
+    workers: int = 1,
+    extra_cli_args: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Round 107 Fix #1: Unconfounded entropy_coupled_v2 + Residual-Bypass Attenuation study."""
+    receipt_path = out_dir / V2_RECEIPT_FILES["2v2"]
+    steps = (2 if cpu_smoke else 1500) if steps_override is None else int(steps_override)
+    grad_steps = _grad_norm_schedule(steps, cpu_smoke=cpu_smoke)
+
+    # All arms share the Round 104 winning core stabilization: 0+4x4+0, injection=none, core_lr_scale=2.0
+    base_ov: dict[str, Any] = {
+        "loop_depth": 4,
+        "injection_mode": "none",
+        "core_lr_scale": 2.0,
+    }
+    arms: list[tuple[str, dict[str, Any], float | None]] = [
+        ("fixed_r4_bptt", {**base_ov, "depth_mode": "fixed", "bptt_steps": None}, None),
+        ("fixed_r4_tbptt_k1", {**base_ov, "depth_mode": "fixed", "bptt_steps": 1, "detach_prelude": True}, None),
+        ("ouro_strong_m05", {**base_ov, "depth_mode": "ouro", "mor_loss_weight": 0.05, "bptt_steps": None}, None),
+        ("ec_v1_confounded", {**base_ov, "depth_mode": "entropy_coupled", "bptt_steps": None}, None),
+        ("ec_v2_base", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None}, None),
+        ("ec_v2_r10", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None}, 0.10),
+        ("ec_v2_bypass050", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None, "residual_bypass_scale": 0.50}, None),
+        ("ec_v2_bypass025", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None, "residual_bypass_scale": 0.25}, None),
+        ("ec_v2_reslr025", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None, "residual_proj_lr_scale": 0.25}, None),
+        ("ec_v2_tbptt_k1", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": 1, "detach_prelude": True}, None),
+        ("fixed_r4_reslr025_r35", {**base_ov, "depth_mode": "fixed", "bptt_steps": None, "residual_proj_lr_scale": 0.25}, 0.35),
+        ("ec_v2_reslr025_r25", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None, "residual_proj_lr_scale": 0.25}, 0.25),
+        ("ec_v2_reslr025_r35", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None, "residual_proj_lr_scale": 0.25}, 0.35),
+        ("ec_v2_reslr025_r50", {**base_ov, "depth_mode": "entropy_coupled_v2", "bptt_steps": None, "residual_proj_lr_scale": 0.25}, 0.50),
+    ]
+
+    default_doc = {
+        "experiment": "2v2",
+        "title": "Round 107 Fix #1: Unconfounded entropy_coupled_v2 & Residual-Bypass Attenuation (r=4)",
+        "scale": "tiny_ci" if cpu_smoke else scale,
+        "device": device,
+        "steps": steps,
+        "grad_norm_steps": list(grad_steps),
+        "arms": [a[0] for a in arms],
+        "runs": {},
+    }
+    receipt = load_or_init_receipt(receipt_path, resume=resume, default_doc=default_doc)
+
+    if workers > 1 and device == "cuda" and only_runs is None:
+        pending_groups = [
+            [f"exp2v2_{arm_name}"]
+            for arm_name, _ov, _rw in arms
+            if not (resume and f"exp2v2_{arm_name}" in receipt["runs"] and (ckpt_dir / f"exp2v2_{arm_name}.npz").exists())
+        ]
+        _spawn_parallel_shards(
+            exp_key="2v2",
+            run_id_groups=pending_groups,
+            workers=workers,
+            extra_cli_args=extra_cli_args,
+        )
+        return load_or_init_receipt(receipt_path, resume=True, default_doc=default_doc)
+
+    train_corpus = bundle.get_split("mixed", "train")
+    bpe_mixed = bundle.get_bpe("mixed")
+    paired_domains = {
+        "mixed_val": bundle.get_paired_eval("mixed", "val", bpe_key="mixed"),
+        "fineweb_val": bundle.get_paired_eval("fineweb", "val", bpe_key="mixed"),
+        "nemotron_code_val": bundle.get_paired_eval("nemotron_code", "val", bpe_key="mixed"),
+        "enwik8_val": bundle.get_paired_eval("enwik8", "val", bpe_key="mixed"),
+    }
+
+    for arm_name, ov, ratio_w in arms:
+        run_id = f"exp2v2_{arm_name}"
+        if only_runs is not None and run_id not in only_runs:
+            continue
+        ckpt_path = ckpt_dir / f"{run_id}.npz"
+        if resume and run_id in receipt["runs"] and ckpt_path.exists():
+            print(f"[exp2v2] RESUME skip {run_id}")
+            continue
+
+        cfg = make_experiment_config(
+            "looped_hnet1_smol",
+            scale=scale,
+            budget="iso_flop",
+            cpu_smoke=cpu_smoke,
+            steps=steps,
+            **ov,
+        )
+        if ratio_w is not None:
+            cfg = _stage_ratio_loss_override(cfg, ratio_w)
+
+        extra_evals = {
+            dom: bundle.get_eval_batches_for_cfg(paired, cfg) for dom, paired in paired_domains.items()
+        }
+        print(
+            f"[exp2v2] RUN {run_id} (depth={cfg.depth_mode}, bptt={cfg.bptt_steps}, "
+            f"bypass={cfg.residual_bypass_scale}, reslr={cfg.residual_proj_lr_scale}, "
+            f"ratio_w={cfg.stages[0].ratio_loss_weight}, steps={steps})"
+        )
+        rec, _ = run_training_job(
+            run_id=run_id,
+            experiment="2v2",
+            cfg=cfg,
+            budget="iso_flop",
+            seed=0,
+            train_corpus=train_corpus,
+            bpe=bpe_mixed,
+            primary_val_batches=extra_evals["mixed_val"],
+            extra_eval_sets=extra_evals,
+            device=device,
+            cpu_smoke=cpu_smoke,
+            steps=steps,
+            grad_norm_steps=grad_steps,
+            collect_coupling_on_primary=True,
+            save_ckpt_path=ckpt_path,
+            ckpt_extra_meta={"arm_name": arm_name},
+        )
+        receipt = locked_update_receipt(
+            receipt_path,
+            default_doc=default_doc,
+            updater=lambda d, rid=run_id, r=rec: d["runs"].__setitem__(rid, r),
+        )
+        mv = rec["eval"]["mixed_val"]
+        s0 = mv.get("s0_router", {})
+        dep = mv.get("depth", {})
+        coup = mv.get("coupling", {})
+        gnr = rec.get("grad_norm_summary", {}).get("final_grad_norm_ratios", {})
+        print(
+            f"[exp2v2] DONE {run_id}: bpb={mv['bpb']:.4f} F={s0.get('boundary_rate_F', 0.0):.4f} "
+            f"ovf={s0.get('overflow_rate', 0.0):.3f} E[r]={dep.get('mean_expected_depth', 0.0):.2f} "
+            f"spear={coup.get('spearman_len_depth', 0.0):+.3f} core/tot={gnr.get('core_over_total', 0.0):.3f}"
+        )
+
+    return receipt
+
+
+def run_exp4_v2(
+    *,
+    bundle: CorpusBundle,
+    out_dir: Path,
+    ckpt_dir: Path,
+    device: str,
+    scale: str,
+    cpu_smoke: bool,
+    resume: bool,
+    only_runs: set[str] | None,
+) -> dict[str, Any]:
+    """Round 107 Fix #1b: Fast r_test in {1..12} extrapolation across all 2v2 checkpoints via runner reuse."""
+    receipt_path = out_dir / V2_RECEIPT_FILES["4v2"]
+    r_values = (1, 2, 4, 6) if cpu_smoke else (1, 2, 3, 4, 6, 8, 12)
+    arm_names = (
+        "exp2v2_fixed_r4_bptt",
+        "exp2v2_fixed_r4_tbptt_k1",
+        "exp2v2_ouro_strong_m05",
+        "exp2v2_ec_v1_confounded",
+        "exp2v2_ec_v2_base",
+        "exp2v2_ec_v2_r10",
+        "exp2v2_ec_v2_bypass050",
+        "exp2v2_ec_v2_bypass025",
+        "exp2v2_ec_v2_reslr025",
+        "exp2v2_ec_v2_tbptt_k1",
+        "exp2v2_fixed_r4_reslr025_r35",
+        "exp2v2_ec_v2_reslr025_r25",
+        "exp2v2_ec_v2_reslr025_r35",
+        "exp2v2_ec_v2_reslr025_r50",
+    )
+
+    default_doc = {
+        "experiment": "4v2",
+        "title": "Round 107 Fix #1b: Test-Time Depth Extrapolation (r_test=1..12) across 2v2 Checkpoints",
+        "scale": "tiny_ci" if cpu_smoke else scale,
+        "device": device,
+        "r_test_values": list(r_values),
+        "missing_checkpoints": {},
+        "sweeps": {},
+        "perturbation_repair": {},
+    }
+    receipt = load_or_init_receipt(receipt_path, resume=resume, default_doc=default_doc)
+
+    paired_domains = {
+        "mixed_val": bundle.get_paired_eval("mixed", "val", bpe_key="mixed"),
+        "fineweb_val": bundle.get_paired_eval("fineweb", "val", bpe_key="mixed"),
+        "nemotron_code_val": bundle.get_paired_eval("nemotron_code", "val", bpe_key="mixed"),
+        "enwik8_val": bundle.get_paired_eval("enwik8", "val", bpe_key="mixed"),
+    }
+    _pert_suite, pert_evals = bundle.get_perturbation_suite_and_batches()
+
+    # Load metadata & group checkpoints by exact forward-graph topology key so ONE ForwardEvalRunner
+    # per (topology, r_test) evaluates all matching checkpoints in milliseconds via load_params()!
+    topo_groups: dict[tuple[Any, ...], list[tuple[str, Path, Any]]] = {}
+    model_r_train: dict[str, int] = {}
+    for label in arm_names:
+        ckpt_path = ckpt_dir / f"{label}.npz"
+        if not ckpt_path.exists():
+            receipt["missing_checkpoints"][label] = str(ckpt_path)
+            continue
+        _p, meta = load_params_npz(ckpt_path)
+        del _p
+        base_cfg = config_from_init_dict(meta["config_init"])
+        model_r_train[label] = int(base_cfg.effective_train_loop_depth)
+        tkey = (
+            base_cfg.variant,
+            base_cfg.depth_mode,
+            base_cfg.injection_mode,
+            float(base_cfg.residual_bypass_scale),
+            float(base_cfg.entropy_z_scale),
+            int(base_cfg.effective_train_loop_depth),
+            int(base_cfg.batch_size),
+        )
+        topo_groups.setdefault(tkey, []).append((label, ckpt_path, base_cfg))
+
+    use_emb_seg = device == "cuda"
+    for members in topo_groups.values():
+        rep_cfg = members[0][2]
+        rep_model = LoopedHNetSmolModel(rep_cfg)
+        for r_val in r_values:
+            pending = [
+                (lbl, cpath, bcfg)
+                for (lbl, cpath, bcfg) in members
+                if (only_runs is None or f"{lbl}_r{r_val}" in only_runs or lbl in only_runs)
+                and not (resume and f"{lbl}_r{r_val}" in receipt["sweeps"])
+            ]
+            if not pending:
+                continue
+
+            eval_model = rep_model.build_eval_model_with_depth(int(r_val), include_z_loss=False)
+            first_params, _ = load_params_npz(pending[0][1])
+            eval_runner = ForwardEvalRunner(
+                eval_model,
+                first_params,
+                batch_size=int(eval_model.cfg.batch_size),
+                device=device,
+                dtype=eval_model.cfg.dtype,
+                return_h_final=False,
+            )
+            try:
+                for idx_m, (lbl, cpath, bcfg) in enumerate(pending):
+                    sweep_key = f"{lbl}_r{r_val}"
+                    t0 = time.perf_counter()
+                    if idx_m > 0:
+                        params_f32, _ = load_params_npz(cpath)
+                        eval_runner.load_params(params_f32)
+                        del params_f32
+                    print(f"[exp4v2] EVAL {sweep_key} (reused_runner={idx_m > 0}, r_test={r_val})")
+                    eval_map: dict[str, Any] = {}
+                    for dom, paired in paired_domains.items():
+                        batches = bundle.get_eval_batches_for_cfg(paired, eval_model.cfg)
+                        eval_map[dom] = evaluate_batches_bpb(
+                            eval_runner.eval_step, eval_model, batches, use_embedding_segments=use_emb_seg
+                        )
+                    for reg in PERTURBATION_REGIMES:
+                        batches = bundle.get_eval_batches_for_cfg(pert_evals[reg], eval_model.cfg)
+                        eval_map[f"pert_{reg}"] = evaluate_batches_bpb(
+                            eval_runner.eval_step, eval_model, batches, use_embedding_segments=use_emb_seg
+                        )
+                    entry = {
+                        "model": lbl,
+                        "kind": "lm",
+                        "r_train": int(bcfg.effective_train_loop_depth),
+                        "r_test": int(r_val),
+                        "depth_mode": eval_model.cfg.depth_mode,
+                        "residual_bypass_scale": float(eval_model.cfg.residual_bypass_scale),
+                        "eval_wall_s": round(time.perf_counter() - t0, 4),
+                        "eval": eval_map,
+                        "perturbations": _attach_perturbation_deltas(eval_map),
+                        "contraction": eval_map["mixed_val"].get("contraction"),
+                    }
+                    receipt["sweeps"][sweep_key] = entry
+                    receipt["perturbation_repair"] = _summarize_exp4_repair(
+                        receipt["sweeps"], model_r_train, r_values
+                    )
+                    receipt["updated_utc"] = _utc_now()
+                    atomic_write_json(receipt_path, receipt)
+                    print(
+                        f"[exp4v2] DONE {sweep_key}: mixed_bpb={eval_map['mixed_val']['bpb']:.4f} "
+                        f"E[r]={eval_map['mixed_val'].get('depth', {}).get('mean_expected_depth', 0.0):.2f} "
+                        f"wall={entry['eval_wall_s']:.2f}s"
+                    )
+            finally:
+                release_resource(eval_runner, device=device)
+                del first_params
+                gc.collect()
+
+    receipt["perturbation_repair"] = _summarize_exp4_repair(receipt["sweeps"], model_r_train, r_values)
+    receipt["updated_utc"] = _utc_now()
+    atomic_write_json(receipt_path, receipt)
+    return receipt
+
+
+def _resolve_v2_recipe(
+    *,
+    out_dir: Path,
+    depth_mode: str | None,
+    bptt_steps: int | None,
+    bypass_scale: float | None,
+    reslr_scale: float | None,
+    ratio_weight: float | None,
+) -> dict[str, Any]:
+    """Resolve the combined Round 107 winning looped H-Net recipe from explicit args or 2v2 receipt."""
+    recipe: dict[str, Any] = {
+        "depth_mode": "entropy_coupled_v2",
+        "injection_mode": "none",
+        "core_lr_scale": 2.0,
+        "bptt_steps": None,
+        "detach_prelude": True,
+        "residual_bypass_scale": 1.0,
+        "residual_proj_lr_scale": 1.0,
+        "ratio_loss_weight": 0.03,
+        "source": "default",
+    }
+    p2v2 = out_dir / V2_RECEIPT_FILES["2v2"]
+    if p2v2.exists():
+        doc = json.loads(p2v2.read_text(encoding="utf-8"))
+        # Auto-pick best clean (overflow <= 0.10, F <= 0.22) ec_v2 or fixed arm by mixed_val BPB
+        best_bpb = float("inf")
+        best_rid: str | None = None
+        best_rec: dict[str, Any] | None = None
+        for rid, rec in doc.get("runs", {}).items():
+            if not rid.startswith(("exp2v2_ec_v2_", "exp2v2_fixed_r4_")):
+                continue
+            mv = rec.get("eval", {}).get("mixed_val", {})
+            bpb = mv.get("bpb")
+            s0 = mv.get("s0_router", {})
+            ovf = float(s0.get("overflow_rate", 0.0))
+            f_rate = float(s0.get("boundary_rate_F", 0.167))
+            if bpb is not None and ovf <= 0.10 and f_rate <= 0.22 and float(bpb) < best_bpb:
+                best_bpb = float(bpb)
+                best_rid = rid
+                best_rec = rec
+        if best_rec is not None and best_rid is not None:
+            cs = best_rec["config_summary"]
+            recipe.update(
+                {
+                    "depth_mode": str(cs["depth_mode"]),
+                    "bptt_steps": cs["bptt_steps"],
+                    "detach_prelude": bool(cs["detach_prelude"]),
+                    "residual_bypass_scale": float(cs.get("residual_bypass_scale", 1.0)),
+                    "residual_proj_lr_scale": float(cs.get("residual_proj_lr_scale", 1.0)),
+                    "ratio_loss_weight": float(cs.get("ratio_loss_weight", 0.03)),
+                    "source": f"auto_2v2:{best_rid} (bpb={best_bpb:.4f})",
+                }
+            )
+    if depth_mode is not None:
+        recipe["depth_mode"] = str(depth_mode)
+        recipe["source"] = "cli_override"
+    if bptt_steps is not None:
+        recipe["bptt_steps"] = None if int(bptt_steps) <= 0 else int(bptt_steps)
+        recipe["source"] = "cli_override"
+    if bypass_scale is not None:
+        recipe["residual_bypass_scale"] = float(bypass_scale)
+        recipe["source"] = "cli_override"
+    if reslr_scale is not None:
+        recipe["residual_proj_lr_scale"] = float(reslr_scale)
+        recipe["source"] = "cli_override"
+    if ratio_weight is not None:
+        recipe["ratio_loss_weight"] = float(ratio_weight)
+        recipe["source"] = "cli_override"
+    return recipe
+
+
+def _apply_v2_recipe_to_variant(
+    variant: str,
+    *,
+    scale: str,
+    budget: str,
+    cpu_smoke: bool,
+    steps: int,
+    recipe: Mapping[str, Any],
+    extra_ov: Mapping[str, Any] | None = None,
+) -> Any:
+    ov: dict[str, Any] = {}
+    if variant in ("looped_hnet1_smol", "looped_hnet2_smol"):
+        ov.update(
+            {
+                "depth_mode": str(recipe["depth_mode"]),
+                "injection_mode": str(recipe["injection_mode"]),
+                "core_lr_scale": float(recipe["core_lr_scale"]),
+                "bptt_steps": recipe["bptt_steps"],
+                "detach_prelude": bool(recipe["detach_prelude"]),
+                "residual_bypass_scale": float(recipe["residual_bypass_scale"]),
+                "residual_proj_lr_scale": float(recipe["residual_proj_lr_scale"]),
+            }
+        )
+    elif variant == "looped_bpe_smol":
+        ov.update(
+            {
+                "depth_mode": "fixed",
+                "injection_mode": str(recipe["injection_mode"]),
+                "core_lr_scale": float(recipe["core_lr_scale"]),
+                "bptt_steps": None,
+                "detach_prelude": False,
+            }
+        )
+    if extra_ov:
+        ov.update(extra_ov)
+    cfg = make_experiment_config(variant, scale=scale, budget=budget, cpu_smoke=cpu_smoke, steps=steps, **ov)
+    if variant in ("looped_hnet1_smol", "looped_hnet2_smol") and float(recipe.get("ratio_loss_weight", 0.03)) != 0.03:
+        cfg = _stage_ratio_loss_override(cfg, float(recipe["ratio_loss_weight"]))
+    return cfg
+
+
+def _summarize_exp1a_v2(runs: Mapping[str, Any], seeds: Sequence[int]) -> dict[str, Any]:
+    domains = ("mixed_val", "fineweb_val", "nemotron_code_val", "enwik8_val")
+    out: dict[str, Any] = {}
+    for variant in VARIANTS:
+        recs = [runs[f"exp1av2_iso_flop_{variant}_s{s}"] for s in seeds if f"exp1av2_iso_flop_{variant}_s{s}" in runs]
+        if not recs:
+            continue
+        dom_stats = {dom: _mean_std([r["eval"].get(dom, {}).get("bpb") for r in recs]) for dom in domains}
+        pert_stats = {
+            reg: {
+                "bpb": _mean_std([r.get("perturbations", {}).get(reg, {}).get("bpb") for r in recs]),
+                "delta_bpb": _mean_std([r.get("perturbations", {}).get(reg, {}).get("delta_bpb") for r in recs]),
+            }
+            for reg in PERTURBATION_REGIMES
+        }
+        out[variant] = {
+            "num_seeds": len(recs),
+            "params_total": recs[0]["params_total"],
+            "mflops_per_byte": recs[0]["mflops_per_byte"],
+            "vram_mib": _mean_std([r["vram_mib"] for r in recs]),
+            "ms_per_step": _mean_std([r["ms_per_step"] for r in recs]),
+            "bytes_per_sec": _mean_std([r["bytes_per_sec"] for r in recs]),
+            "domains": dom_stats,
+            "perturbations": pert_stats,
+        }
+    return out
+
+
+def run_exp1a_v2(
+    *,
+    bundle: CorpusBundle,
+    out_dir: Path,
+    ckpt_dir: Path,
+    device: str,
+    scale: str,
+    cpu_smoke: bool,
+    resume: bool,
+    seeds: Sequence[int],
+    steps_override: int | None,
+    only_runs: set[str] | None,
+    recipe: Mapping[str, Any],
+    workers: int = 1,
+    extra_cli_args: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Round 107 Fix #2a: 3-seed x 3,500-step Iso-FLOP factorial with combined v2 recipe + Trainer reuse."""
+    receipt_path = out_dir / V2_RECEIPT_FILES["1av2"]
+    steps = (2 if cpu_smoke else 3500) if steps_override is None else int(steps_override)
+    pert_suite, pert_evals = bundle.get_perturbation_suite_and_batches()
+
+    default_doc = {
+        "experiment": "1av2",
+        "title": "Round 107 Fix #2a: Iso-FLOP Factorial with Combined v2 Recipe (3 Seeds x 3,500 Steps)",
+        "scale": "tiny_ci" if cpu_smoke else scale,
+        "device": device,
+        "steps": steps,
+        "seeds": list(seeds),
+        "v2_recipe": dict(recipe),
+        "iso_flop_budget_table": build_iso_budget_table("tiny_ci" if cpu_smoke else scale, budget="iso_flop"),
+        "bpe_fragmentation": {
+            reg: pert_suite["data"][reg].get("bpe_fragmentation") for reg in PERTURBATION_REGIMES
+        },
+        "runs": {},
+        "summary": {},
+    }
+    receipt = load_or_init_receipt(receipt_path, resume=resume, default_doc=default_doc)
+
+    # Shard by variant so each worker reuses ONE Trainer across all seeds of a variant via reset_weights()!
+    if workers > 1 and device == "cuda" and only_runs is None:
+        variant_groups: list[list[str]] = []
+        for variant in VARIANTS:
+            grp = [
+                f"exp1av2_iso_flop_{variant}_s{s}"
+                for s in seeds
+                if not (
+                    resume
+                    and f"exp1av2_iso_flop_{variant}_s{s}" in receipt["runs"]
+                    and (s != 0 or (ckpt_dir / f"exp1av2_iso_flop_{variant}_s{s}.npz").exists())
+                )
+            ]
+            if grp:
+                variant_groups.append(grp)
+        _spawn_parallel_shards(
+            exp_key="1av2",
+            run_id_groups=variant_groups,
+            workers=workers,
+            extra_cli_args=extra_cli_args,
+        )
+        return locked_update_receipt(
+            receipt_path,
+            default_doc=default_doc,
+            updater=lambda d: d.__setitem__("summary", _summarize_exp1a_v2(d["runs"], seeds)),
+        )
+
+    train_corpus = bundle.get_split("mixed", "train")
+    bpe_mixed = bundle.get_bpe("mixed")
+    paired_domains = {
+        "mixed_val": bundle.get_paired_eval("mixed", "val", bpe_key="mixed"),
+        "fineweb_val": bundle.get_paired_eval("fineweb", "val", bpe_key="mixed"),
+        "nemotron_code_val": bundle.get_paired_eval("nemotron_code", "val", bpe_key="mixed"),
+        "enwik8_val": bundle.get_paired_eval("enwik8", "val", bpe_key="mixed"),
+    }
+
+    for variant in VARIANTS:
+        pending_seeds = [
+            int(s)
+            for s in seeds
+            if (only_runs is None or f"exp1av2_iso_flop_{variant}_s{s}" in only_runs)
+            and not (
+                resume
+                and f"exp1av2_iso_flop_{variant}_s{s}" in receipt["runs"]
+                and (int(s) != 0 or (ckpt_dir / f"exp1av2_iso_flop_{variant}_s{s}.npz").exists())
+            )
+        ]
+        if not pending_seeds:
+            continue
+
+        cfg = _apply_v2_recipe_to_variant(
+            variant, scale=scale, budget="iso_flop", cpu_smoke=cpu_smoke, steps=steps, recipe=recipe
+        )
+        extra_evals: dict[str, list[Any]] = {
+            dom: bundle.get_eval_batches_for_cfg(paired, cfg) for dom, paired in paired_domains.items()
+        }
+        for reg in PERTURBATION_REGIMES:
+            extra_evals[f"pert_{reg}"] = bundle.get_eval_batches_for_cfg(pert_evals[reg], cfg)
+
+        cached_trainer: Any = None
+        try:
+            for s in pending_seeds:
+                run_id = f"exp1av2_iso_flop_{variant}_s{s}"
+                ckpt_path = (ckpt_dir / f"{run_id}.npz") if s == 0 else None
+                t_box: list[Any] = []
+                print(
+                    f"[exp1av2] RUN {run_id} (params={cfg.parameter_count():,}, steps={steps}, "
+                    f"reused_trainer={cached_trainer is not None})"
+                )
+                rec, _ = run_training_job(
+                    run_id=run_id,
+                    experiment="1av2",
+                    cfg=cfg,
+                    budget="iso_flop",
+                    seed=s,
+                    train_corpus=train_corpus,
+                    bpe=bpe_mixed,
+                    primary_val_batches=extra_evals["mixed_val"],
+                    extra_eval_sets=extra_evals,
+                    device=device,
+                    cpu_smoke=cpu_smoke,
+                    steps=steps,
+                    collect_coupling_on_primary=(s == 0 and cfg.is_hierarchical),
+                    save_ckpt_path=ckpt_path,
+                    reuse_trainer=cached_trainer,
+                    keep_trainer_open=True,
+                    out_trainer_box=t_box,
+                )
+                if cached_trainer is None and t_box:
+                    cached_trainer = t_box[0]
+                rec["perturbations"] = _attach_perturbation_deltas(rec["eval"])
+                receipt = locked_update_receipt(
+                    receipt_path,
+                    default_doc=default_doc,
+                    updater=lambda d, rid=run_id, r=rec: (
+                        d["runs"].__setitem__(rid, r),
+                        d.__setitem__("summary", _summarize_exp1a_v2(d["runs"], seeds)),
+                    ),
+                )
+                print(
+                    f"[exp1av2] DONE {run_id}: mixed_val_bpb={rec['eval']['mixed_val']['bpb']:.4f} "
+                    f"wall={rec['wall_time_s']:.2f}s ms/step={rec['ms_per_step']:.2f}"
+                )
+        finally:
+            release_resource(cached_trainer, device=device)
+
+    return receipt
+
+
+def run_exp1b_v2(
+    *,
+    bundle: CorpusBundle,
+    out_dir: Path,
+    ckpt_dir: Path,
+    device: str,
+    scale: str,
+    cpu_smoke: bool,
+    resume: bool,
+    steps_override: int | None,
+    only_runs: set[str] | None,
+    recipe: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Round 107 Fix #2b: Canonical enwik8 (3,500 steps, exclusive Iso-Wall-Clock & Iso-FLOP) with v2 recipe."""
+    receipt_path = out_dir / V2_RECEIPT_FILES["1bv2"]
+    steps = (2 if cpu_smoke else 3500) if steps_override is None else int(steps_override)
+    variants_1b = ("bpe_smol", "looped_bpe_smol", "hnet1_smol", "looped_hnet1_smol", "looped_hnet2_smol")
+
+    default_doc = {
+        "experiment": "1bv2",
+        "title": "Round 107 Fix #2b: Canonical enwik8 with Combined v2 Recipe (3,500 Steps, Iso-FLOP & Iso-Wall-Clock)",
+        "scale": "tiny_ci" if cpu_smoke else scale,
+        "device": device,
+        "steps": steps,
+        "v2_recipe": dict(recipe),
+        "variants": list(variants_1b),
+        "runs": {},
+        "iso_wall_clock": {},
+    }
+    receipt = load_or_init_receipt(receipt_path, resume=resume, default_doc=default_doc)
+
+    train_corpus = bundle.get_split("enwik8", "train")
+    bpe_enwik8 = bundle.get_bpe("enwik8")
+    paired_val = bundle.get_paired_eval("enwik8", "val", bpe_key="enwik8")
+    paired_test = bundle.get_paired_eval("enwik8", "test", bpe_key="enwik8")
+    enwik8_bpt = float(paired_val["stats"]["bytes_per_token"])
+
+    for variant in variants_1b:
+        run_id = f"exp1bv2_enwik8_{variant}_s0"
+        if only_runs is not None and run_id not in only_runs:
+            continue
+        ckpt_path = ckpt_dir / f"{run_id}.npz"
+        if resume and run_id in receipt["runs"]:
+            print(f"[exp1bv2] RESUME skip {run_id}")
+            continue
+
+        extra_ov = {"bpe_bytes_per_token": enwik8_bpt} if variant in ("bpe_smol", "looped_bpe_smol") else None
+        cfg = _apply_v2_recipe_to_variant(
+            variant,
+            scale=scale,
+            budget="iso_flop",
+            cpu_smoke=cpu_smoke,
+            steps=steps,
+            recipe=recipe,
+            extra_ov=extra_ov,
+        )
+        val_batches = bundle.get_eval_batches_for_cfg(paired_val, cfg)
+        test_batches = bundle.get_eval_batches_for_cfg(paired_test, cfg)
+
+        print(f"[exp1bv2] RUN {run_id} (params={cfg.parameter_count():,}, steps={steps})")
+        rec, _ = run_training_job(
+            run_id=run_id,
+            experiment="1bv2",
+            cfg=cfg,
+            budget="iso_flop",
+            seed=0,
+            train_corpus=train_corpus,
+            bpe=bpe_enwik8,
+            primary_val_batches=val_batches,
+            extra_eval_sets={"enwik8_val": val_batches, "enwik8_test": test_batches},
+            device=device,
+            cpu_smoke=cpu_smoke,
+            steps=steps,
+            save_ckpt_path=ckpt_path,
+        )
+        receipt["runs"][run_id] = rec
+        receipt["iso_wall_clock"] = _compute_iso_wall_clock_table(receipt["runs"])
+        receipt["updated_utc"] = _utc_now()
+        atomic_write_json(receipt_path, receipt)
+        print(
+            f"[exp1bv2] DONE {run_id}: val_bpb={rec['eval']['enwik8_val']['bpb']:.4f} "
+            f"test_bpb={rec['eval']['enwik8_test']['bpb']:.4f} ms/step={rec['ms_per_step']:.2f}"
+        )
+
+    receipt["iso_wall_clock"] = _compute_iso_wall_clock_table(receipt["runs"])
+    receipt["updated_utc"] = _utc_now()
+    atomic_write_json(receipt_path, receipt)
+    return receipt
+
+
+def run_exp1c_v2(
+    *,
+    bundle: CorpusBundle,
+    out_dir: Path,
+    ckpt_dir: Path,
+    device: str,
+    scale: str,
+    cpu_smoke: bool,
+    resume: bool,
+    steps_override: int | None,
+    only_runs: set[str] | None,
+    recipe: Mapping[str, Any],
+    workers: int = 1,
+    extra_cli_args: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Round 107 Fix #4: Algorithmic OOD generalisation with v2 recipe, RoPE jitter & r_test=1..12 sweep."""
+    receipt_path = out_dir / V2_RECEIPT_FILES["1cv2"]
+    steps = (2 if cpu_smoke else 3000) if steps_override is None else int(steps_override)
+    r_sweep = (1, 4, 6) if cpu_smoke else (1, 2, 4, 6, 8, 12)
+
+    arms: list[tuple[str, str, dict[str, Any], bool]] = [
+        ("bpe_smol", "bpe_smol", {}, False),
+        ("hnet1_smol", "hnet1_smol", {}, False),
+        ("looped_hnet1_v2", "looped_hnet1_smol", {"loop_depth": 4}, True),
+        ("looped_hnet1_v2_jitter", "looped_hnet1_smol", {"loop_depth": 4, "rope_pos_jitter": 128}, True),
+        ("looped_bpe_v2_jitter", "looped_bpe_smol", {"loop_depth": 4, "rope_pos_jitter": 64}, True),
+    ]
+
+    default_doc = {
+        "experiment": "1cv2",
+        "title": "Round 107 Fix #4: Algorithmic OOD Generalisation + RoPE Jitter + r_test=1..12 Sweep",
+        "scale": "tiny_ci" if cpu_smoke else scale,
+        "device": device,
+        "steps": steps,
+        "v2_recipe": dict(recipe),
+        "r_test_values": list(r_sweep),
+        "tasks": list(ALGO_TASKS),
+        "runs": {},
+    }
+    receipt = load_or_init_receipt(receipt_path, resume=resume, default_doc=default_doc)
+
+    if workers > 1 and device == "cuda" and only_runs is None:
+        pending_groups = [
+            [f"exp1cv2_{arm_name}"]
+            for arm_name, _v, _ov, _sw in arms
+            if not (resume and f"exp1cv2_{arm_name}" in receipt["runs"] and (ckpt_dir / f"exp1cv2_{arm_name}.npz").exists())
+        ]
+        _spawn_parallel_shards(
+            exp_key="1cv2",
+            run_id_groups=pending_groups,
+            workers=workers,
+            extra_cli_args=extra_cli_args,
+        )
+        return load_or_init_receipt(receipt_path, resume=True, default_doc=default_doc)
+
+    train_corpus = bundle.get_split("algorithmic", "train")
+    bpe_mixed = bundle.get_bpe("mixed")
+    algo_suite = bundle.get_algorithmic_eval_suite()
+
+    for arm_name, variant, extra_ov, do_r_sweep in arms:
+        run_id = f"exp1cv2_{arm_name}"
+        if only_runs is not None and run_id not in only_runs:
+            continue
+        ckpt_path = ckpt_dir / f"{run_id}.npz"
+        if resume and run_id in receipt["runs"] and ckpt_path.exists():
+            print(f"[exp1cv2] RESUME skip {run_id}")
+            continue
+
+        cfg = _apply_v2_recipe_to_variant(
+            variant,
+            scale=scale,
+            budget="iso_param",
+            cpu_smoke=cpu_smoke,
+            steps=steps,
+            recipe=recipe,
+            extra_ov=extra_ov,
+        )
+        b_key = "byte_batches" if cfg.is_byte_level else "bpe_batches"
+        id_all_batches = algo_suite["splits"]["id"]["all"][b_key]
+        ood_all_batches = algo_suite["splits"]["ood"]["all"][b_key]
+
+        print(
+            f"[exp1cv2] RUN {run_id} (params={cfg.parameter_count():,}, r={cfg.loop_depth}, "
+            f"depth={cfg.depth_mode}, jitter={cfg.rope_pos_jitter}, steps={steps})"
+        )
+        rec, final_params = run_training_job(
+            run_id=run_id,
+            experiment="1cv2",
+            cfg=cfg,
+            budget="iso_param",
+            seed=0,
+            train_corpus=train_corpus,
+            bpe=bpe_mixed,
+            primary_val_batches=id_all_batches,
+            extra_eval_sets={"id_full_doc": id_all_batches, "ood_full_doc": ood_all_batches},
+            device=device,
+            cpu_smoke=cpu_smoke,
+            steps=steps,
+            save_ckpt_path=ckpt_path,
+            ckpt_extra_meta={"arm_name": arm_name, "algorithmic": True},
+            return_final_params=True,
+        )
+        assert final_params is not None
+        base_model = LoopedHNetSmolModel(cfg)
+        rec["algorithmic_eval"] = evaluate_algorithmic_model(
+            base_model,
+            final_params,
+            algo_suite,
+            device=device,
+            dtype=cfg.dtype,
+            batch_size=int(cfg.batch_size),
+        )
+        if do_r_sweep:
+            r_evals: dict[str, Any] = {}
+            for rv in r_sweep:
+                if int(rv) == int(cfg.loop_depth):
+                    r_evals[f"r{rv}"] = rec["algorithmic_eval"]
+                    continue
+                em = base_model.build_eval_model_with_depth(int(rv), include_z_loss=False)
+                r_evals[f"r{rv}"] = evaluate_algorithmic_model(
+                    em,
+                    final_params,
+                    algo_suite,
+                    device=device,
+                    dtype=em.cfg.dtype,
+                    batch_size=int(em.cfg.batch_size),
+                )
+                id_r = r_evals[f"r{rv}"]["splits"]["id"]["all"]
+                ood_r = r_evals[f"r{rv}"]["splits"]["ood"]["all"]
+                print(
+                    f"[exp1cv2]   {run_id} r_test={rv}: ID bpb={id_r['answer_bpb']} EM={id_r['teacher_forced_exact_match']:.3f} | "
+                    f"OOD bpb={ood_r['answer_bpb']} EM={ood_r['teacher_forced_exact_match']:.3f}"
+                )
+            rec["r_test_sweep"] = r_evals
+        del final_params
+        gc.collect()
+
+        receipt = locked_update_receipt(
+            receipt_path,
+            default_doc=default_doc,
+            updater=lambda d, rid=run_id, r=rec: d["runs"].__setitem__(rid, r),
+        )
+        id_m = rec["algorithmic_eval"]["splits"]["id"]["all"]
+        ood_m = rec["algorithmic_eval"]["splits"]["ood"]["all"]
+        print(
+            f"[exp1cv2] DONE {run_id}: ID ans_bpb={id_m['answer_bpb']} EM={id_m['teacher_forced_exact_match']:.3f} | "
+            f"OOD ans_bpb={ood_m['answer_bpb']} EM={ood_m['teacher_forced_exact_match']:.3f}"
+        )
+
+    return receipt
+
+
+# ---------------------------------------------------------------------------
 # CLI Argument Parsing & Orchestration Entry Point
 # ---------------------------------------------------------------------------
 
@@ -2806,10 +4034,12 @@ def _parse_exp_list(raw: str) -> list[str]:
     tok = raw.strip().lower()
     if tok == "all":
         return list(ALL_EXPS)
+    if tok == "v2":
+        return list(V2_EXPS)
     chosen = [p.strip().lower() for p in tok.split(",") if p.strip()]
-    invalid = [c for c in chosen if c not in ALL_EXPS]
+    invalid = [c for c in chosen if c not in VALID_EXPS]
     if invalid:
-        raise ValueError(f"Unknown --exp target(s) {invalid}; expected 'all' or subset of {ALL_EXPS}")
+        raise ValueError(f"Unknown --exp target(s) {invalid}; expected 'all', 'v2', or subset of {VALID_EXPS}")
     return chosen
 
 
@@ -2902,6 +4132,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional comma-separated subset of Exp 3 sub-ablations (3a,3b,3c,3d,3e,3f).",
     )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Concurrent GPU worker processes for non-timed v2 sweeps (use 1 for timed/perf runs).",
+    )
+    p.add_argument("--v2-depth-mode", type=str, default=None, help="Override v2 recipe depth_mode.")
+    p.add_argument("--v2-bptt-steps", type=int, default=None, help="Override v2 recipe bptt_steps (0 = full BPTT).")
+    p.add_argument("--v2-bypass-scale", type=float, default=None, help="Override v2 recipe residual_bypass_scale.")
+    p.add_argument("--v2-reslr-scale", type=float, default=None, help="Override v2 recipe residual_proj_lr_scale.")
+    p.add_argument("--v2-ratio-weight", type=float, default=None, help="Override v2 recipe stage-0 ratio_loss_weight.")
     return p
 
 
@@ -2919,6 +4160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ckpt_dir = Path(args.ckpt_dir).resolve()
     elif cpu_smoke:
         ckpt_dir = out_dir / "checkpoints"
+    elif all(e in V2_EXPS for e in exp_list):
+        ckpt_dir = DEFAULT_R107_CKPT_DIR
     else:
         ckpt_dir = DEFAULT_CKPT_DIR
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -2930,6 +4173,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if args.seeds is not None:
         seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+    elif all(e in V2_EXPS for e in exp_list):
+        seeds = (0,) if cpu_smoke else (0, 1, 2)
     else:
         seeds = (0,) if cpu_smoke else (0, 1)
 
@@ -2940,6 +4185,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     exp3_sub = (
         {s.strip().lower() for s in args.exp3_sub.split(",") if s.strip()} if args.exp3_sub else None
     )
+    workers = max(1, int(args.workers))
+    worker_cli: list[str] = [
+        "--device",
+        device,
+        "--scale",
+        scale,
+        "--out-dir",
+        str(out_dir),
+        "--ckpt-dir",
+        str(ckpt_dir),
+        "--corpora-dir",
+        str(args.corpora_dir),
+        "--target-name",
+        target_name,
+        "--seeds",
+        ",".join(str(s) for s in seeds),
+        "--eval-batches",
+        str(eval_batches),
+    ]
+    if args.steps_override is not None:
+        worker_cli.extend(["--steps-override", str(args.steps_override)])
+    if args.v2_depth_mode is not None:
+        worker_cli.extend(["--v2-depth-mode", str(args.v2_depth_mode)])
+    if args.v2_bptt_steps is not None:
+        worker_cli.extend(["--v2-bptt-steps", str(args.v2_bptt_steps)])
+    if args.v2_bypass_scale is not None:
+        worker_cli.extend(["--v2-bypass-scale", str(args.v2_bypass_scale)])
+    if args.v2_reslr_scale is not None:
+        worker_cli.extend(["--v2-reslr-scale", str(args.v2_reslr_scale)])
+    if args.v2_ratio_weight is not None:
+        worker_cli.extend(["--v2-ratio-weight", str(args.v2_ratio_weight)])
 
     ref_byte = make_experiment_config(
         "looped_hnet1_smol", scale=scale, budget="iso_param", cpu_smoke=cpu_smoke, steps=4
@@ -3058,9 +4334,97 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cpu_smoke=cpu_smoke,
                 resume=bool(args.resume),
             )
+        elif exp_key == "hw_prof":
+            run_hw_prof(
+                bundle=bundle,
+                out_dir=out_dir,
+                device=device,
+                scale=scale,
+                cpu_smoke=cpu_smoke,
+            )
+        elif exp_key == "2v2":
+            run_exp2_v2(
+                bundle=bundle,
+                out_dir=out_dir,
+                ckpt_dir=ckpt_dir,
+                device=device,
+                scale=scale,
+                cpu_smoke=cpu_smoke,
+                resume=bool(args.resume),
+                steps_override=args.steps_override,
+                only_runs=only_runs,
+                workers=workers,
+                extra_cli_args=worker_cli,
+            )
+        elif exp_key == "4v2":
+            run_exp4_v2(
+                bundle=bundle,
+                out_dir=out_dir,
+                ckpt_dir=ckpt_dir,
+                device=device,
+                scale=scale,
+                cpu_smoke=cpu_smoke,
+                resume=bool(args.resume),
+                only_runs=only_runs,
+            )
+        elif exp_key in ("1av2", "1bv2", "1cv2"):
+            recipe = _resolve_v2_recipe(
+                out_dir=out_dir,
+                depth_mode=args.v2_depth_mode,
+                bptt_steps=args.v2_bptt_steps,
+                bypass_scale=args.v2_bypass_scale,
+                reslr_scale=args.v2_reslr_scale,
+                ratio_weight=args.v2_ratio_weight,
+            )
+            print(f"[v2_recipe] resolved ({recipe['source']}): {recipe}")
+            if exp_key == "1av2":
+                run_exp1a_v2(
+                    bundle=bundle,
+                    out_dir=out_dir,
+                    ckpt_dir=ckpt_dir,
+                    device=device,
+                    scale=scale,
+                    cpu_smoke=cpu_smoke,
+                    resume=bool(args.resume),
+                    seeds=seeds,
+                    steps_override=args.steps_override,
+                    only_runs=only_runs,
+                    recipe=recipe,
+                    workers=workers,
+                    extra_cli_args=worker_cli,
+                )
+            elif exp_key == "1bv2":
+                run_exp1b_v2(
+                    bundle=bundle,
+                    out_dir=out_dir,
+                    ckpt_dir=ckpt_dir,
+                    device=device,
+                    scale=scale,
+                    cpu_smoke=cpu_smoke,
+                    resume=bool(args.resume),
+                    steps_override=args.steps_override,
+                    only_runs=only_runs,
+                    recipe=recipe,
+                )
+            elif exp_key == "1cv2":
+                run_exp1c_v2(
+                    bundle=bundle,
+                    out_dir=out_dir,
+                    ckpt_dir=ckpt_dir,
+                    device=device,
+                    scale=scale,
+                    cpu_smoke=cpu_smoke,
+                    resume=bool(args.resume),
+                    steps_override=args.steps_override,
+                    only_runs=only_runs,
+                    recipe=recipe,
+                    workers=workers,
+                    extra_cli_args=worker_cli,
+                )
 
-        merged_path = rebuild_merged_receipt(out_dir, target_name=target_name, device=device, scale=scale)
-        print(f"[merged] updated {merged_path}")
+        if exp_key in ALL_EXPS:
+            merged_path = rebuild_merged_receipt(out_dir, target_name=target_name, device=device, scale=scale)
+            print(f"[merged] updated {merged_path}")
 
     print(f"=== Completed {exp_list} in {time.perf_counter() - t_all:.2f}s ===")
     return 0

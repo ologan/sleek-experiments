@@ -47,6 +47,7 @@ from sleek.ptx import (
     emit_cta_reduce_sum_256,
     emit_ld_elem,
     emit_st_elem,
+    emit_warp_reduce_sum,
     get_native_kernel,
     resolve_stream,
     resolve_target,
@@ -184,6 +185,9 @@ __all__ = [
     "batch_to_cuda",
     "compose_byte_offsets",
     "entropy_coupled_depth_weights",
+    "entropy_coupled_depth_weights_numpy",
+    "entropy_coupled_v2_depth_weights",
+    "entropy_coupled_v2_depth_weights_numpy",
     "gather_rope_by_pos",
     "load_hnet_repro_modules",
     "load_looped_smol_modules",
@@ -1213,6 +1217,282 @@ def _entropy_coupled_weights_ptx(target: str) -> tuple[str, str]:
     return kname, "\n".join(lines)
 
 
+def _entropy_coupled_v2_weights_ptx(target: str) -> tuple[str, str]:
+    """Unconfounded zero-mean standardized surprise + absolute step-index kernel (1 CTA/seq)."""
+    tgt = str(target).strip()
+    kname = "r107_entropy_coupled_v2_weights"
+    log2e_hex = _f32_hex(1.0 / math.log(2.0))
+    eps_var_hex = _f32_hex(1e-4)
+    neg40_hex = _f32_hex(-40.0)
+    pos40_hex = _f32_hex(40.0)
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_starts,",
+        "    .param .u64 p_ends,",
+        "    .param .u64 p_doc,",
+        "    .param .u64 p_pchunk,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_S,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_R_train,",
+        "    .param .f32 p_inv_ntgt,",
+        "    .param .f32 p_inv_temp,",
+        "    .param .f32 p_z_scale",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_sum[8];",
+        "    .shared .align 4 .f32 sm_sq[8];",
+        "    .shared .align 4 .f32 sm_cnt[8];",
+        "    .reg .pred %p_r1, %p_sdone, %p_inv, %p_done, %p_gt, %p_l0, %p_cpos;",
+        "    .reg .u32 %r_b, %r_tid, %lane, %warp, %r_S, %r_R, %r_Rtr, %r_s, %r_k, %r_rtr_m1;",
+        "    .reg .s32 %r_st, %r_en, %r_doc, %r_len;",
+        "    .reg .u64 %rd_starts, %rd_ends, %rd_doc, %rd_pchunk, %rd_out;",
+        "    .reg .u64 %rd_b0, %rd_idx, %rd_off, %rd_out_row, %rd_k, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_len, %f_inv_n, %f_inv_t, %f_zsc, %f_slen, %f_p, %f_sprob, %f_s;",
+        "    .reg .f32 %f_sum, %f_sq, %f_cnt, %f_mu, %f_var, %f_inv_std, %f_z, %f_arg, %f_utgt;",
+        "    .reg .f32 %f_inv_rtr, %f_u, %f_diff, %f_logit, %f_mx, %f_esum, %f_ex, %f_w, %f_unif, %sh;",
+        "",
+        "    mov.u32 %r_b, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_S, [p_S];",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_Rtr, [p_R_train];",
+        "    ld.param.u64 %rd_starts, [p_starts];",
+        "    ld.param.u64 %rd_ends, [p_ends];",
+        "    ld.param.u64 %rd_doc, [p_doc];",
+        "    ld.param.u64 %rd_pchunk, [p_pchunk];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    ld.param.f32 %f_inv_n, [p_inv_ntgt];",
+        "    ld.param.f32 %f_inv_t, [p_inv_temp];",
+        "    ld.param.f32 %f_zsc, [p_z_scale];",
+        "    mul.wide.u32 %rd_b0, %r_b, %r_S;",
+        "",
+        "    setp.le.u32 %p_r1, %r_R, 1;",
+        "    @%p_r1 bra LOOP_R1;",
+        "",
+        "    // Pass 1: per-sequence mean & variance over valid (doc >= 0) chunks",
+        "    mov.f32 %f_sum, 0f00000000;",
+        "    mov.f32 %f_sq, 0f00000000;",
+        "    mov.f32 %f_cnt, 0f00000000;",
+        "    mov.u32 %r_s, %r_tid;",
+        "LOOP_STATS:",
+        "    setp.ge.u32 %p_sdone, %r_s, %r_S;",
+        "    @%p_sdone bra END_STATS;",
+        "    cvt.u64.u32 %rd_idx, %r_s;",
+        "    add.u64 %rd_idx, %rd_b0, %rd_idx;",
+        "    shl.b64 %rd_off, %rd_idx, 2;",
+        "    add.u64 %rd_ptr, %rd_doc, %rd_off;",
+        "    ld.global.s32 %r_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_inv, %r_doc, 0;",
+        "    @%p_inv bra NEXT_STATS;",
+        "    add.u64 %rd_ptr, %rd_starts, %rd_off;",
+        "    ld.global.s32 %r_st, [%rd_ptr];",
+        "    add.u64 %rd_ptr, %rd_ends, %rd_off;",
+        "    ld.global.s32 %r_en, [%rd_ptr];",
+        "    sub.s32 %r_len, %r_en, %r_st;",
+        "    max.s32 %r_len, %r_len, 1;",
+        "    cvt.rn.f32.s32 %f_len, %r_len;",
+        "    sub.f32 %f_slen, %f_len, 0f3F800000;",
+        "    mul.f32 %f_slen, %f_slen, %f_inv_n;",
+        "    sub.f32 %f_slen, 0f3F800000, %f_slen;",
+        "    max.f32 %f_slen, %f_slen, 0f00000000;",
+        "    min.f32 %f_slen, %f_slen, 0f3F800000;",
+        "    add.u64 %rd_ptr, %rd_pchunk, %rd_off;",
+        "    ld.global.f32 %f_p, [%rd_ptr];",
+        "    sub.f32 %f_sprob, %f_p, 0f3F000000;",
+        "    mul.f32 %f_sprob, %f_sprob, 0f40000000;",
+        "    max.f32 %f_sprob, %f_sprob, 0f00000000;",
+        "    min.f32 %f_sprob, %f_sprob, 0f3F800000;",
+        "    mul.f32 %f_s, %f_slen, 0f3F400000;",
+        "    fma.rn.f32 %f_s, %f_sprob, 0f3E800000, %f_s;",
+        "    max.f32 %f_s, %f_s, 0f00000000;",
+        "    min.f32 %f_s, %f_s, 0f3F800000;",
+        "    add.f32 %f_sum, %f_sum, %f_s;",
+        "    fma.rn.f32 %f_sq, %f_s, %f_s, %f_sq;",
+        "    add.f32 %f_cnt, %f_cnt, 0f3F800000;",
+        "NEXT_STATS:",
+        "    add.u32 %r_s, %r_s, 256;",
+        "    bra LOOP_STATS;",
+        "END_STATS:",
+        *emit_cta_reduce_sum_256("%f_sum", "sm_sum", label="ECV2_RED_SUM"),
+        *emit_cta_reduce_sum_256("%f_sq", "sm_sq", label="ECV2_RED_SQ"),
+        *emit_cta_reduce_sum_256("%f_cnt", "sm_cnt", label="ECV2_RED_CNT"),
+        "",
+        "    setp.gt.f32 %p_cpos, %f_cnt, 0f00000000;",
+        "    @!%p_cpos bra ZERO_STATS;",
+        "    div.rn.f32 %f_mu, %f_sum, %f_cnt;",
+        "    div.rn.f32 %f_var, %f_sq, %f_cnt;",
+        "    mul.f32 %f_ex, %f_mu, %f_mu;",
+        "    sub.f32 %f_var, %f_var, %f_ex;",
+        "    max.f32 %f_var, %f_var, 0f00000000;",
+        f"    add.f32 %f_var, %f_var, {eps_var_hex};",
+        "    sqrt.rn.f32 %f_inv_std, %f_var;",
+        "    rcp.rn.f32 %f_inv_std, %f_inv_std;",
+        "    bra PREP_PASS2;",
+        "ZERO_STATS:",
+        "    mov.f32 %f_mu, 0f00000000;",
+        "    mov.f32 %f_inv_std, 0f00000000;",
+        "PREP_PASS2:",
+        "    // Absolute step-index scale anchored to max(1, R_train - 1)",
+        "    sub.u32 %r_rtr_m1, %r_Rtr, 1;",
+        "    max.u32 %r_rtr_m1, %r_rtr_m1, 1;",
+        "    cvt.rn.f32.u32 %f_inv_rtr, %r_rtr_m1;",
+        "    rcp.rn.f32 %f_inv_rtr, %f_inv_rtr;",
+        "    cvt.rn.f32.u32 %f_unif, %r_R;",
+        "    rcp.rn.f32 %f_unif, %f_unif;",
+        "",
+        "    // Pass 2: standardized sigmoid surprise + absolute-k Gaussian softmax",
+        "    mov.u32 %r_s, %r_tid;",
+        "LOOP_WRITE:",
+        "    setp.ge.u32 %p_sdone, %r_s, %r_S;",
+        "    @%p_sdone bra DONE;",
+        "    cvt.u64.u32 %rd_idx, %r_s;",
+        "    add.u64 %rd_idx, %rd_b0, %rd_idx;",
+        "    shl.b64 %rd_off, %rd_idx, 2;",
+        "    cvt.u64.u32 %rd_k, %r_R;",
+        "    mul.lo.u64 %rd_out_row, %rd_idx, %rd_k;",
+        "    shl.b64 %rd_out_row, %rd_out_row, 2;",
+        "    add.u64 %rd_out_row, %rd_out, %rd_out_row;",
+        "",
+        "    add.u64 %rd_ptr, %rd_doc, %rd_off;",
+        "    ld.global.s32 %r_doc, [%rd_ptr];",
+        "    setp.lt.s32 %p_inv, %r_doc, 0;",
+        "    @%p_inv bra WRITE_UNIF_ROW;",
+        "",
+        "    add.u64 %rd_ptr, %rd_starts, %rd_off;",
+        "    ld.global.s32 %r_st, [%rd_ptr];",
+        "    add.u64 %rd_ptr, %rd_ends, %rd_off;",
+        "    ld.global.s32 %r_en, [%rd_ptr];",
+        "    sub.s32 %r_len, %r_en, %r_st;",
+        "    max.s32 %r_len, %r_len, 1;",
+        "    cvt.rn.f32.s32 %f_len, %r_len;",
+        "    sub.f32 %f_slen, %f_len, 0f3F800000;",
+        "    mul.f32 %f_slen, %f_slen, %f_inv_n;",
+        "    sub.f32 %f_slen, 0f3F800000, %f_slen;",
+        "    max.f32 %f_slen, %f_slen, 0f00000000;",
+        "    min.f32 %f_slen, %f_slen, 0f3F800000;",
+        "    add.u64 %rd_ptr, %rd_pchunk, %rd_off;",
+        "    ld.global.f32 %f_p, [%rd_ptr];",
+        "    sub.f32 %f_sprob, %f_p, 0f3F000000;",
+        "    mul.f32 %f_sprob, %f_sprob, 0f40000000;",
+        "    max.f32 %f_sprob, %f_sprob, 0f00000000;",
+        "    min.f32 %f_sprob, %f_sprob, 0f3F800000;",
+        "    mul.f32 %f_s, %f_slen, 0f3F400000;",
+        "    fma.rn.f32 %f_s, %f_sprob, 0f3E800000, %f_s;",
+        "    max.f32 %f_s, %f_s, 0f00000000;",
+        "    min.f32 %f_s, %f_s, 0f3F800000;",
+        "",
+        "    sub.f32 %f_z, %f_s, %f_mu;",
+        "    mul.f32 %f_z, %f_z, %f_inv_std;",
+        "    mul.f32 %f_arg, %f_z, %f_zsc;",
+        "    neg.f32 %f_arg, %f_arg;",
+        f"    max.f32 %f_arg, %f_arg, {neg40_hex};",
+        f"    min.f32 %f_arg, %f_arg, {pos40_hex};",
+        f"    mul.f32 %f_arg, %f_arg, {log2e_hex};",
+        "    ex2.approx.f32 %f_ex, %f_arg;",
+        "    add.f32 %f_ex, %f_ex, 0f3F800000;",
+        "    rcp.rn.f32 %f_utgt, %f_ex;",
+        "",
+        "    mov.f32 %f_mx, 0fFF7FFFFF;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_MAX2:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra END_MAX2;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    mul.f32 %f_u, %f_u, %f_inv_rtr;",
+        "    sub.f32 %f_diff, %f_u, %f_utgt;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_inv_t;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    setp.gt.f32 %p_gt, %f_logit, %f_mx;",
+        "    selp.f32 %f_mx, %f_logit, %f_mx, %p_gt;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_MAX2;",
+        "END_MAX2:",
+        "",
+        "    mov.f32 %f_esum, 0f00000000;",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_SUM2:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra END_SUM2;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    mul.f32 %f_u, %f_u, %f_inv_rtr;",
+        "    sub.f32 %f_diff, %f_u, %f_utgt;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_inv_t;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    sub.f32 %f_logit, %f_logit, %f_mx;",
+        f"    mul.f32 %f_logit, %f_logit, {log2e_hex};",
+        "    ex2.approx.f32 %f_ex, %f_logit;",
+        "    add.f32 %f_esum, %f_esum, %f_ex;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_SUM2;",
+        "END_SUM2:",
+        "",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_WR2:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra NEXT_WRITE;",
+        "    cvt.rn.f32.u32 %f_u, %r_k;",
+        "    mul.f32 %f_u, %f_u, %f_inv_rtr;",
+        "    sub.f32 %f_diff, %f_u, %f_utgt;",
+        "    mul.f32 %f_logit, %f_diff, %f_diff;",
+        "    mul.f32 %f_logit, %f_logit, %f_inv_t;",
+        "    neg.f32 %f_logit, %f_logit;",
+        "    sub.f32 %f_logit, %f_logit, %f_mx;",
+        f"    mul.f32 %f_logit, %f_logit, {log2e_hex};",
+        "    ex2.approx.f32 %f_ex, %f_logit;",
+        "    div.rn.f32 %f_w, %f_ex, %f_esum;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    add.u64 %rd_ptr, %rd_out_row, %rd_k;",
+        "    st.global.f32 [%rd_ptr], %f_w;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_WR2;",
+        "",
+        "WRITE_UNIF_ROW:",
+        "    mov.u32 %r_k, 0;",
+        "LOOP_UNIF2:",
+        "    setp.ge.u32 %p_done, %r_k, %r_R;",
+        "    @%p_done bra NEXT_WRITE;",
+        "    cvt.u64.u32 %rd_k, %r_k;",
+        "    shl.b64 %rd_k, %rd_k, 2;",
+        "    add.u64 %rd_ptr, %rd_out_row, %rd_k;",
+        "    st.global.f32 [%rd_ptr], %f_unif;",
+        "    add.u32 %r_k, %r_k, 1;",
+        "    bra LOOP_UNIF2;",
+        "",
+        "NEXT_WRITE:",
+        "    add.u32 %r_s, %r_s, 256;",
+        "    bra LOOP_WRITE;",
+        "",
+        "LOOP_R1:",
+        "    mov.u32 %r_s, %r_tid;",
+        "LOOP_R1_BODY:",
+        "    setp.ge.u32 %p_sdone, %r_s, %r_S;",
+        "    @%p_sdone bra DONE;",
+        "    cvt.u64.u32 %rd_idx, %r_s;",
+        "    add.u64 %rd_idx, %rd_b0, %rd_idx;",
+        "    shl.b64 %rd_off, %rd_idx, 2;",
+        "    add.u64 %rd_ptr, %rd_out, %rd_off;",
+        "    st.global.f32 [%rd_ptr], 0f3F800000;",
+        "    add.u32 %r_s, %r_s, 256;",
+        "    bra LOOP_R1_BODY;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
 # --- 6. Column Extract / Pack / Const Fill / Telemetry PTX Helpers ---
 
 
@@ -1430,9 +1710,10 @@ def _raw_boundary_sum_ptx(target: str) -> tuple[str, str]:
 
 
 def _step_delta_l2_ptx(target: str, *, dt: str) -> tuple[str, str]:
+    """Fast deterministic multi-CTA warp-per-row Stage 1 L2 trajectory delta reduction."""
     tgt = str(target).strip()
     sh = _elem_shift(dt)
-    kname = f"r104_step_delta_l2_{dt}"
+    kname = f"r107_step_delta_l2_s1_{dt}"
     lines = [
         f".version {_ptx_ver(tgt)}",
         f".target {tgt}",
@@ -1442,20 +1723,23 @@ def _step_delta_l2_ptx(target: str, *, dt: str) -> tuple[str, str]:
         "    .param .u64 p_hcur,",
         "    .param .u64 p_hprev,",
         "    .param .u64 p_doc,",
-        "    .param .u64 p_out,",
+        "    .param .u64 p_part,",
         "    .param .u32 p_M,",
         "    .param .u32 p_D",
         ")",
         ".maxntid 256, 1, 1",
         "{",
-        "    .shared .align 4 .f32 sm_sq[8];",
-        "    .reg .pred %p_mdone, %p_ddone, %p_l0, %p_t0, %p_hasdoc, %p_skip, %p_vpos;",
-        "    .reg .u32 %r_tid, %r_m, %r_M, %r_d, %r_D, %lane, %warp;",
+        "    .shared .align 4 .f32 sm_tot[8];",
+        "    .shared .align 4 .f32 sm_cnt[8];",
+        "    .reg .pred %p_mdone, %p_ddone, %p_l0, %p_t0, %p_hasdoc, %p_skip, %p_w;",
+        "    .reg .u32 %r_bx, %r_nbx, %r_tid, %r_m, %r_stride, %r_M, %r_d, %r_D, %lane, %warp, %r_i;",
         "    .reg .s32 %r_doc;",
-        "    .reg .u64 %rd_hc, %rd_hp, %rd_doc, %rd_row, %rd_off, %rd_d, %rd_ptr, %rd_out, %tmp_rd0, %p_off;",
-        "    .reg .f32 %f_a, %f_b, %f_df, %f_sq, %f_norm, %f_tot, %f_cnt, %f_res, %sh;",
+        "    .reg .u64 %rd_hc, %rd_hp, %rd_doc, %rd_part, %rd_row, %rd_off, %rd_d, %rd_ptr, %rd_sm;",
+        "    .reg .f32 %f_a, %f_b, %f_df, %f_sq, %f_norm, %f_tot, %f_cnt, %f_ctot, %f_ccnt, %f_v, %sh;",
         *(["    .reg .b16 %h0;"] if dt == "bfloat16" else []),
         "",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_nbx, %nctaid.x;",
         "    mov.u32 %r_tid, %tid.x;",
         "    and.b32 %lane, %r_tid, 31;",
         "    shr.u32 %warp, %r_tid, 5;",
@@ -1466,9 +1750,10 @@ def _step_delta_l2_ptx(target: str, *, dt: str) -> tuple[str, str]:
         "    ld.param.u64 %rd_doc, [p_doc];",
         "    setp.ne.u64 %p_hasdoc, %rd_doc, 0;",
         "",
+        "    shl.b32 %r_stride, %r_nbx, 3;",
+        "    mad.lo.u32 %r_m, %r_bx, 8, %warp;",
         "    mov.f32 %f_tot, 0f00000000;",
         "    mov.f32 %f_cnt, 0f00000000;",
-        "    mov.u32 %r_m, 0;",
         "LOOP_M:",
         "    setp.ge.u32 %p_mdone, %r_m, %r_M;",
         "    @%p_mdone bra END_M;",
@@ -1482,7 +1767,7 @@ def _step_delta_l2_ptx(target: str, *, dt: str) -> tuple[str, str]:
         "ROW_VALID:",
         "    mul.wide.u32 %rd_row, %r_m, %r_D;",
         "    mov.f32 %f_sq, 0f00000000;",
-        "    mov.u32 %r_d, %r_tid;",
+        "    mov.u32 %r_d, %lane;",
         "LOOP_D:",
         "    setp.ge.u32 %p_ddone, %r_d, %r_D;",
         "    @%p_ddone bra END_D;",
@@ -1495,20 +1780,103 @@ def _step_delta_l2_ptx(target: str, *, dt: str) -> tuple[str, str]:
         *emit_ld_elem(dt, "%f_b", "%rd_ptr", "%h0"),
         "    sub.f32 %f_df, %f_a, %f_b;",
         "    fma.rn.f32 %f_sq, %f_df, %f_df, %f_sq;",
-        "    add.u32 %r_d, %r_d, 256;",
+        "    add.u32 %r_d, %r_d, 32;",
         "    bra LOOP_D;",
         "END_D:",
-        *emit_cta_reduce_sum_256("%f_sq", "sm_sq", label="AFTER_DL2"),
-        "    bar.sync 0;",
+        *emit_warp_reduce_sum("%f_sq", "%sh"),
         "    sqrt.rn.f32 %f_norm, %f_sq;",
         "    add.f32 %f_tot, %f_tot, %f_norm;",
         "    add.f32 %f_cnt, %f_cnt, 0f3F800000;",
         "NEXT_M:",
-        "    add.u32 %r_m, %r_m, 1;",
+        "    add.u32 %r_m, %r_m, %r_stride;",
         "    bra LOOP_M;",
         "END_M:",
+        "    setp.eq.u32 %p_l0, %lane, 0;",
+        "    @!%p_l0 bra AFTER_WARP_ST;",
+        "    mul.wide.u32 %rd_off, %warp, 4;",
+        "    mov.u64 %rd_sm, sm_tot;",
+        "    add.u64 %rd_sm, %rd_sm, %rd_off;",
+        "    st.shared.f32 [%rd_sm], %f_tot;",
+        "    mov.u64 %rd_sm, sm_cnt;",
+        "    add.u64 %rd_sm, %rd_sm, %rd_off;",
+        "    st.shared.f32 [%rd_sm], %f_cnt;",
+        "AFTER_WARP_ST:",
+        "    bar.sync 0;",
         "    setp.eq.u32 %p_t0, %r_tid, 0;",
         "    @!%p_t0 bra DONE;",
+        "    mov.f32 %f_ctot, 0f00000000;",
+        "    mov.f32 %f_ccnt, 0f00000000;",
+        "    mov.u32 %r_i, 0;",
+        "LOOP_W:",
+        "    setp.ge.u32 %p_w, %r_i, 8;",
+        "    @%p_w bra STORE_PART;",
+        "    mul.wide.u32 %rd_off, %r_i, 4;",
+        "    mov.u64 %rd_sm, sm_tot;",
+        "    add.u64 %rd_sm, %rd_sm, %rd_off;",
+        "    ld.shared.f32 %f_v, [%rd_sm];",
+        "    add.f32 %f_ctot, %f_ctot, %f_v;",
+        "    mov.u64 %rd_sm, sm_cnt;",
+        "    add.u64 %rd_sm, %rd_sm, %rd_off;",
+        "    ld.shared.f32 %f_v, [%rd_sm];",
+        "    add.f32 %f_ccnt, %f_ccnt, %f_v;",
+        "    add.u32 %r_i, %r_i, 1;",
+        "    bra LOOP_W;",
+        "STORE_PART:",
+        "    ld.param.u64 %rd_part, [p_part];",
+        "    mul.wide.u32 %rd_off, %r_bx, 8;",
+        "    add.u64 %rd_ptr, %rd_part, %rd_off;",
+        "    st.global.f32 [%rd_ptr+0], %f_ctot;",
+        "    st.global.f32 [%rd_ptr+4], %f_ccnt;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _step_delta_l2_reduce_ptx(target: str) -> tuple[str, str]:
+    """Deterministic Stage 2 reduction over CTA partial (tot, cnt) pairs."""
+    tgt = str(target).strip()
+    kname = "r107_step_delta_l2_s2"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_part,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_nctas",
+        ")",
+        ".maxntid 32, 1, 1",
+        "{",
+        "    .reg .pred %p_t0, %p_done, %p_vpos;",
+        "    .reg .u32 %r_tid, %r_i, %r_n;",
+        "    .reg .u64 %rd_part, %rd_out, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_tot, %f_cnt, %f_v, %f_res;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.u64 %rd_part, [p_part];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    ld.param.u32 %r_n, [p_nctas];",
+        "    mov.f32 %f_tot, 0f00000000;",
+        "    mov.f32 %f_cnt, 0f00000000;",
+        "    mov.u32 %r_i, 0;",
+        "LOOP_C:",
+        "    setp.ge.u32 %p_done, %r_i, %r_n;",
+        "    @%p_done bra END_C;",
+        "    mul.wide.u32 %rd_off, %r_i, 8;",
+        "    add.u64 %rd_ptr, %rd_part, %rd_off;",
+        "    ld.global.f32 %f_v, [%rd_ptr+0];",
+        "    add.f32 %f_tot, %f_tot, %f_v;",
+        "    ld.global.f32 %f_v, [%rd_ptr+4];",
+        "    add.f32 %f_cnt, %f_cnt, %f_v;",
+        "    add.u32 %r_i, %r_i, 1;",
+        "    bra LOOP_C;",
+        "END_C:",
         "    setp.gt.f32 %p_vpos, %f_cnt, 0f00000000;",
         "    @!%p_vpos bra ZERO_RES;",
         "    div.rn.f32 %f_res, %f_tot, %f_cnt;",
@@ -1516,7 +1884,6 @@ def _step_delta_l2_ptx(target: str, *, dt: str) -> tuple[str, str]:
         "ZERO_RES:",
         "    mov.f32 %f_res, 0f00000000;",
         "STORE_RES:",
-        "    ld.param.u64 %rd_out, [p_out];",
         "    st.global.f32 [%rd_out], %f_res;",
         "DONE:",
         "    ret;",
@@ -2296,6 +2663,136 @@ def entropy_coupled_depth_weights(
     return weights
 
 
+def entropy_coupled_v2_depth_weights_numpy(
+    chunk_starts: np.ndarray,
+    chunk_ends: np.ndarray,
+    chunk_doc_id: np.ndarray,
+    p_chunk: np.ndarray,
+    *,
+    target_ratio: float,
+    loop_depth: int,
+    train_loop_depth: int | None = None,
+    temp: float = 0.15,
+    z_scale: float = 1.0,
+) -> np.ndarray:
+    """Exact ``float64`` oracle for unconfounded zero-mean + absolute-k ``entropy_coupled_v2``."""
+    st = np.asarray(chunk_starts, dtype=np.int64)
+    en = np.asarray(chunk_ends, dtype=np.int64)
+    doc = np.asarray(chunk_doc_id, dtype=np.int64)
+    pc = np.asarray(p_chunk, dtype=np.float64).reshape(st.shape)
+    b_dim, s_dim = st.shape
+    r = int(loop_depth)
+    if r <= 1:
+        return np.ones((b_dim, s_dim, 1), dtype=np.float64)
+
+    r_tr = int(r if train_loop_depth is None else train_loop_depth)
+    lens = np.maximum(en - st, 1).astype(np.float64)
+    s_len = np.clip(1.0 - (lens - 1.0) / max(1.0, float(target_ratio)), 0.0, 1.0)
+    s_prob = np.clip(2.0 * (pc - 0.5), 0.0, 1.0)
+    s_raw = np.clip(0.75 * s_len + 0.25 * s_prob, 0.0, 1.0)
+
+    valid = doc >= 0
+    cnt = np.sum(valid, axis=1, keepdims=True).astype(np.float64)
+    safe_cnt = np.maximum(cnt, 1.0)
+    mu = np.sum(np.where(valid, s_raw, 0.0), axis=1, keepdims=True) / safe_cnt
+    sq = np.sum(np.where(valid, s_raw * s_raw, 0.0), axis=1, keepdims=True) / safe_cnt
+    var = np.maximum(sq - mu * mu, 0.0)
+    inv_std = np.where(cnt > 0.0, 1.0 / np.sqrt(var + 1e-4), 0.0)
+
+    z = (s_raw - mu) * inv_std
+    arg = np.clip(-float(z_scale) * z, -40.0, 40.0)
+    u_target = 1.0 / (1.0 + np.exp(arg))
+
+    r_tr_denom = float(max(1, r_tr - 1))
+    u_k = (np.arange(r, dtype=np.float64) / r_tr_denom)[None, None, :]
+    logits = -((u_k - u_target[:, :, None]) ** 2) / float(temp)
+    logits -= np.max(logits, axis=-1, keepdims=True)
+    ex = np.exp(logits)
+    w = ex / np.sum(ex, axis=-1, keepdims=True)
+    unif = np.full((1, 1, r), 1.0 / float(r), dtype=np.float64)
+    return np.where(valid[:, :, None], w, unif)
+
+
+def entropy_coupled_v2_depth_weights(
+    chunk_starts: ag.Var,
+    chunk_ends: ag.Var,
+    chunk_doc_id: ag.Var,
+    p_chunk: ag.Var,
+    *,
+    target_ratio: float,
+    loop_depth: int,
+    train_loop_depth: int | None = None,
+    temp: float = 0.15,
+    z_scale: float = 1.0,
+) -> ag.Var:
+    """Unconfounded zero-mean standardized surprise + absolute-k depth weights ``f32[B, S, r]``."""
+    b_dim, s_dim = int(chunk_starts.shape[0]), int(chunk_starts.shape[1])
+    r = int(loop_depth)
+    r_tr = int(r if train_loop_depth is None else train_loop_depth)
+    inv_ntgt = 1.0 / max(1.0, float(target_ratio))
+    inv_temp = 1.0 / float(temp)
+    z_sc = float(z_scale)
+
+    st_sg = ag.stop_gradient(chunk_starts)
+    en_sg = ag.stop_gradient(chunk_ends)
+    doc_sg = ag.stop_gradient(chunk_doc_id)
+    pc_sg = ag.stop_gradient(p_chunk)
+    stn, enn, docn, pcn = st_sg.name, en_sg.name, doc_sg.name, pc_sg.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        w = entropy_coupled_v2_depth_weights_numpy(
+            ctx[stn],
+            ctx[enn],
+            ctx[docn],
+            ctx[pcn],
+            target_ratio=target_ratio,
+            loop_depth=r,
+            train_loop_depth=r_tr,
+            temp=temp,
+            z_scale=z_sc,
+        )
+        ctx[outs[0]][...] = w.astype(ctx[outs[0]].dtype)
+
+    def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        _ = (ctx, douts, dins)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        tgt = str(resolve_target(None))
+        kn, ptx = _entropy_coupled_v2_weights_ptx(tgt)
+        nk = _load_r104_kernel(("ent_coup_v2",), kn, ptx, tgt)
+        nk.launch(
+            grid=(b_dim, 1, 1),
+            block=(256, 1, 1),
+            args=[
+                ctx[ins[0]],
+                ctx[ins[1]],
+                ctx[ins[2]],
+                ctx[ins[3]],
+                ctx[outs[0]],
+                ("u32", s_dim),
+                ("u32", r),
+                ("u32", r_tr),
+                ("f32", inv_ntgt),
+                ("f32", inv_temp),
+                ("f32", z_sc),
+            ],
+            stream=resolve_stream(ref=ctx[ins[0]]),
+        )
+
+    (weights,) = ag.custom_vjp(
+        "r107_entropy_coupled_v2_weights",
+        inputs=(st_sg, en_sg, doc_sg, pc_sg),
+        out_specs=(("ent_weights_v2", (b_dim, s_dim, r), "float32"),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_noop,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=None,
+        saved_input_indices=(),
+        deterministic=True,
+    )
+    return weights
+
+
 def _extract_col_f32(mat_3d: ag.Var, col_idx: int) -> ag.Var:
     b_dim, s_dim, r_dim = (int(v) for v in mat_3d.shape)
     m_rows = b_dim * s_dim
@@ -2552,6 +3049,7 @@ def _step_delta_l2(h_cur: ag.Var, h_prev: ag.Var, doc_id: ag.Var | None) -> ag.V
             ctx[outs[0]][0] = float(np.mean(norms[valid])) if np.any(valid) else 0.0
         else:
             ctx[outs[0]][0] = float(np.mean(norms)) if m_rows > 0 else 0.0
+        ctx[outs[1]][...] = 0.0
 
     def _bwd_noop(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
         _ = (ctx, douts, dins)
@@ -2559,20 +3057,30 @@ def _step_delta_l2(h_cur: ag.Var, h_prev: ag.Var, doc_id: ag.Var | None) -> ag.V
     def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
         tgt = str(resolve_target(None))
         dt = _check_dt(ctx[ins[0]], "h_cur")
-        kn, ptx = _step_delta_l2_ptx(tgt, dt=dt)
-        nk = _load_r104_kernel(("step_dl2", dt), kn, ptx, tgt)
+        kn1, ptx1 = _step_delta_l2_ptx(tgt, dt=dt)
+        nk1 = _load_r104_kernel(("step_dl2_s1", dt), kn1, ptx1, tgt)
+        kn2, ptx2 = _step_delta_l2_reduce_ptx(tgt)
+        nk2 = _load_r104_kernel(("step_dl2_s2",), kn2, ptx2, tgt)
         doc_arg = ctx[ins[2]] if len(ins) > 2 else ("u64", 0)
-        nk.launch(
-            grid=(1, 1, 1),
+        n_ctas = min(64, max(1, (m_rows + 7) // 8))
+        st = resolve_stream(ref=ctx[ins[0]])
+        nk1.launch(
+            grid=(n_ctas, 1, 1),
             block=(256, 1, 1),
-            args=[ctx[ins[0]], ctx[ins[1]], doc_arg, ctx[outs[0]], ("u32", m_rows), ("u32", d_dim)],
-            stream=resolve_stream(ref=ctx[ins[0]]),
+            args=[ctx[ins[0]], ctx[ins[1]], doc_arg, ctx[outs[1]], ("u32", m_rows), ("u32", d_dim)],
+            stream=st,
+        )
+        nk2.launch(
+            grid=(1, 1, 1),
+            block=(32, 1, 1),
+            args=[ctx[outs[1]], ctx[outs[0]], ("u32", n_ctas)],
+            stream=st,
         )
 
-    (out,) = ag.custom_vjp(
-        "r104_step_delta_l2",
+    out, _part = ag.custom_vjp(
+        "r107_step_delta_l2",
         inputs=inputs,
-        out_specs=(("step_delta", (1,), "float32"),),
+        out_specs=(("step_delta", (1,), "float32"), ("_dl2_part", (128,), "float32")),
         fwd_numpy=_fwd_np,
         bwd_numpy=_bwd_noop,
         fwd_gpu=_fwd_gpu,
@@ -2853,6 +3361,10 @@ class LoopedHNetSmolModel:
     def __init__(self, cfg: LoopedHNetConfig) -> None:
         self.cfg = cfg
         self._stage_cfgs: tuple[Any, ...] = tuple(_to_hnet_stage_cfg(st) for st in cfg.stages)
+        self._rope_cache: tuple[np.ndarray, np.ndarray] | None = None
+        if cfg.any_uses_rope():
+            t_total = self._rope_table_len() + int(cfg.rope_pos_jitter)
+            self._rope_cache = ag.rope_cos_sin(t_total, int(cfg.head_dim), theta=float(cfg.rope_theta))
 
     # ------------------------------------------------------------------
     # Parameter Specs, Initialization, Per-Component LR & WD Scales
@@ -2985,6 +3497,8 @@ class LoopedHNetSmolModel:
                 scales[name] = core_m
             else:
                 scales[name] = main_m
+            if name.endswith("_dechunk_residual_proj") and float(c.residual_proj_lr_scale) != 1.0:
+                scales[name] *= float(c.residual_proj_lr_scale)
         return scales
 
     def param_wd_scales(self) -> dict[str, float]:
@@ -3071,6 +3585,7 @@ class LoopedHNetSmolModel:
         doc_id: np.ndarray | None = None,
         pos_ids: np.ndarray | None = None,
         use_embedding_segments: bool = False,
+        jitter_rng: np.random.Generator | None = None,
     ) -> dict[str, np.ndarray]:
         """Convert a ``data_pipeline.PackedBatch`` OR ``int[B, seq_len + 1]`` array to a model batch dict."""
         c = self.cfg
@@ -3117,7 +3632,16 @@ class LoopedHNetSmolModel:
         if c.is_hierarchical or c.use_dynamic_doc_mask:
             batch["doc_id"] = doc_2d
         if c.any_uses_rope():
-            cos, sin = ag.rope_cos_sin(self._rope_table_len(), int(c.head_dim), theta=float(c.rope_theta))
+            assert self._rope_cache is not None
+            cos_full, sin_full = self._rope_cache
+            t_rope = self._rope_table_len()
+            if jitter_rng is not None and int(c.rope_pos_jitter) > 0:
+                off = int(jitter_rng.integers(0, int(c.rope_pos_jitter) + 1))
+                cos = cos_full[off : off + t_rope]
+                sin = sin_full[off : off + t_rope]
+            else:
+                cos = cos_full[:t_rope]
+                sin = sin_full[:t_rope]
             batch["rope_cos"] = cos
             batch["rope_sin"] = sin
             if (not c.is_hierarchical) and c.pos_mode == "byte_offset_3_1":
@@ -3208,24 +3732,42 @@ class LoopedHNetSmolModel:
                 )
             return cur
 
-        # Precompute spatial-surprise depth weights for entropy_coupled (zero extra params!)
+        # Precompute spatial-surprise depth weights for entropy_coupled / entropy_coupled_v2 (zero extra params!)
         ent_weights_3d: ag.Var | None = None
-        if c.depth_mode == "entropy_coupled" and r >= 2:
+        if c.depth_mode in ("entropy_coupled", "entropy_coupled_v2") and r >= 2:
             if chunk_starts is not None and chunk_ends is not None and doc_id is not None and p_chunk is not None:
-                ent_weights_3d = entropy_coupled_depth_weights(
-                    chunk_starts,
-                    chunk_ends,
-                    doc_id,
-                    p_chunk,
-                    target_ratio=target_ratio,
-                    loop_depth=r,
-                    temp=c.entropy_temp,
-                )
+                if c.depth_mode == "entropy_coupled_v2":
+                    ent_weights_3d = entropy_coupled_v2_depth_weights(
+                        chunk_starts,
+                        chunk_ends,
+                        doc_id,
+                        p_chunk,
+                        target_ratio=target_ratio,
+                        loop_depth=r,
+                        train_loop_depth=c.effective_train_loop_depth,
+                        temp=c.entropy_temp,
+                        z_scale=c.entropy_z_scale,
+                    )
+                else:
+                    ent_weights_3d = entropy_coupled_depth_weights(
+                        chunk_starts,
+                        chunk_ends,
+                        doc_id,
+                        p_chunk,
+                        target_ratio=target_ratio,
+                        loop_depth=r,
+                        temp=c.entropy_temp,
+                    )
             else:
-                # Non-hierarchical fallback (e.g. looped_bpe_smol with entropy_coupled):
-                # length=1, P=0.5 -> s_j = 0.75 Boltzmann distribution over k
-                u = np.linspace(0.0, 1.0, r, dtype=np.float64)
-                lg = -((u - 0.75) ** 2) / float(c.entropy_temp)
+                # Non-hierarchical fallback (e.g. looped_bpe_smol with entropy_coupled(_v2))
+                if c.depth_mode == "entropy_coupled_v2":
+                    r_tr_denom = float(max(1, int(c.effective_train_loop_depth) - 1))
+                    u = np.arange(r, dtype=np.float64) / r_tr_denom
+                    u_center = 0.5
+                else:
+                    u = np.linspace(0.0, 1.0, r, dtype=np.float64)
+                    u_center = 0.75
+                lg = -((u - u_center) ** 2) / float(c.entropy_temp)
                 lg -= np.max(lg)
                 ex = np.exp(lg)
                 w_fb = (ex / np.sum(ex)).tolist()
@@ -3301,7 +3843,7 @@ class LoopedHNetSmolModel:
             elif r >= 2 and c.depth_mode == "fixed_prior":
                 contrib = ag.scale(h_cur, float(fixed_prior_w[step_idx]))
                 accum_h = contrib if accum_h is None else ag.add(accum_h, contrib)
-            elif r >= 2 and c.depth_mode == "entropy_coupled":
+            elif r >= 2 and c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
                 assert ent_weights_3d is not None
                 w_k = _extract_col_f32(ent_weights_3d, step_idx)
                 contrib = _row_scale_2d(h_cur, w_k, b_dim=b_dim, s_dim=s_dim)
@@ -3334,7 +3876,7 @@ class LoopedHNetSmolModel:
                 aux["exit_probs"] = _pack_cols_to_3d(ouro_probs, b_dim=b_dim, s_dim=s_dim)
             elif c.depth_mode == "fixed_prior":
                 aux["exit_probs"] = _const_exit_probs(out_2d, fixed_prior_w, b_dim=b_dim, s_dim=s_dim)
-            elif c.depth_mode == "entropy_coupled":
+            elif c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
                 assert ent_weights_3d is not None
                 aux["exit_probs"] = ent_weights_3d
             else:
@@ -3466,6 +4008,7 @@ class LoopedHNetSmolModel:
             st_cfg,
             prefix=f"s{si}_dechunk_",
             ste_mode=self.cfg.ste_mode,
+            residual_scale=float(self.cfg.residual_bypass_scale),
         )
         for li in range(st_cfg.num_decoder_layers):
             h_dec = mamba2_block_forward(h_dec, params, st_cfg.mamba2, prefix=f"s{si}_dec{li}_", doc_id=doc_id)
@@ -3645,7 +4188,8 @@ class LoopedHNetSmolModel:
         use_embedding_segments: bool | None = None,
         return_aux: bool = True,
         micro_steps: int | None = None,
-        optimizer: str | None = None,
+        optimizer: str | Any | None = None,
+        optimizer_kwargs: dict[str, Any] | None = None,
         master_weights: bool | None = None,
         stochastic_rounding: bool | None = None,
         allow_unused_params: bool | None = None,
@@ -3656,11 +4200,13 @@ class LoopedHNetSmolModel:
         c = self.cfg
         b_dim = int(c.batch_size if batch_size is None else batch_size)
         eff_dt = c.dtype if dtype is None else str(dtype)
-        eff_opt = c.optimizer_mode if optimizer is None else str(optimizer)
+        eff_opt = c.optimizer_mode if optimizer is None else optimizer
         eff_micro = int(c.micro_steps if micro_steps is None else micro_steps)
         eff_emb_seg = (device == "cuda") if use_embedding_segments is None else bool(use_embedding_segments)
-        use_sr = (eff_opt == "adamw_sr") if stochastic_rounding is None else bool(stochastic_rounding)
+        is_str_opt = isinstance(eff_opt, str)
+        use_sr = (eff_opt == "adamw_sr") if (is_str_opt and stochastic_rounding is None) else bool(stochastic_rounding or False)
         use_mw = (not use_sr) if master_weights is None else bool(master_weights)
+        trainer_opt: Any = "adamw" if is_str_opt else eff_opt
 
         # Allow unused params when TBPTT detaches prelude/early scalars or eval overrides r_test != r_train
         auto_unused = bool(c.is_truncated_bptt or (c.train_loop_depth is not None and c.loop_depth != c.train_loop_depth))
@@ -3692,12 +4238,13 @@ class LoopedHNetSmolModel:
             betas=(float(c.adam_beta1), float(c.adam_beta2)),
             eps=float(c.adam_eps),
             weight_decay=float(c.weight_decay),
-            param_lr_scales=self.param_lr_scales(),
-            param_wd_scales=self.param_wd_scales(),
+            param_lr_scales=(self.param_lr_scales() if is_str_opt else None),
+            param_wd_scales=(self.param_wd_scales() if is_str_opt else None),
             max_grad_norm=float(c.max_grad_norm),
             master_weights=use_mw,
             stochastic_rounding=use_sr,
-            optimizer="adamw",
+            optimizer=trainer_opt,
+            optimizer_kwargs=optimizer_kwargs,
             lr_schedule=self.make_lr_schedule(),
             micro_steps=eff_micro,
             device=device,
@@ -3760,14 +4307,39 @@ class LoopedHNetSmolModel:
         survival = np.ones((m_rows, 1), dtype=np.float64)
 
         ent_w: np.ndarray | None = None
-        if c.depth_mode == "entropy_coupled" and r >= 2:
+        if c.depth_mode in ("entropy_coupled", "entropy_coupled_v2") and r >= 2:
             if chunk_starts is not None and chunk_ends is not None and doc_id is not None and p_chunk is not None:
-                ent_w = entropy_coupled_depth_weights_numpy(
-                    chunk_starts, chunk_ends, doc_id, p_chunk, target_ratio=target_ratio, loop_depth=r, temp=c.entropy_temp
-                )
+                if c.depth_mode == "entropy_coupled_v2":
+                    ent_w = entropy_coupled_v2_depth_weights_numpy(
+                        chunk_starts,
+                        chunk_ends,
+                        doc_id,
+                        p_chunk,
+                        target_ratio=target_ratio,
+                        loop_depth=r,
+                        train_loop_depth=c.effective_train_loop_depth,
+                        temp=c.entropy_temp,
+                        z_scale=c.entropy_z_scale,
+                    )
+                else:
+                    ent_w = entropy_coupled_depth_weights_numpy(
+                        chunk_starts,
+                        chunk_ends,
+                        doc_id,
+                        p_chunk,
+                        target_ratio=target_ratio,
+                        loop_depth=r,
+                        temp=c.entropy_temp,
+                    )
             else:
-                u = np.linspace(0.0, 1.0, r, dtype=np.float64)
-                lg = -((u - 0.75) ** 2) / float(c.entropy_temp)
+                if c.depth_mode == "entropy_coupled_v2":
+                    r_tr_denom = float(max(1, int(c.effective_train_loop_depth) - 1))
+                    u = np.arange(r, dtype=np.float64) / r_tr_denom
+                    u_center = 0.5
+                else:
+                    u = np.linspace(0.0, 1.0, r, dtype=np.float64)
+                    u_center = 0.75
+                lg = -((u - u_center) ** 2) / float(c.entropy_temp)
                 lg -= np.max(lg)
                 ex = np.exp(lg)
                 ent_w = np.broadcast_to((ex / np.sum(ex))[None, None, :], (b_dim, s_dim, r)).copy()
@@ -3838,11 +4410,15 @@ class LoopedHNetSmolModel:
                     )
             elif r >= 2 and c.depth_mode == "fixed_prior":
                 accum_h = accum_h + h_cur * float(fp_w[step_idx])
-            elif r >= 2 and c.depth_mode == "entropy_coupled":
+            elif r >= 2 and c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
                 assert ent_w is not None
                 accum_h = accum_h + h_cur * ent_w[:, :, step_idx].reshape(m_rows, 1)
 
-        out_2d = accum_h if (r >= 2 and c.depth_mode in ("ouro", "fixed_prior", "entropy_coupled")) else h_cur
+        out_2d = (
+            accum_h
+            if (r >= 2 and c.depth_mode in ("ouro", "fixed_prior", "entropy_coupled", "entropy_coupled_v2"))
+            else h_cur
+        )
 
         exit_probs_np: np.ndarray | None = None
         deltas_np: np.ndarray | None = None
@@ -3853,7 +4429,7 @@ class LoopedHNetSmolModel:
                 exit_probs_np = np.concatenate(ouro_probs, axis=-1).reshape(b_dim, s_dim, r)
             elif c.depth_mode == "fixed_prior":
                 exit_probs_np = np.broadcast_to(np.asarray(fp_w, dtype=np.float64)[None, None, :], (b_dim, s_dim, r)).copy()
-            elif c.depth_mode == "entropy_coupled":
+            elif c.depth_mode in ("entropy_coupled", "entropy_coupled_v2"):
                 assert ent_w is not None
                 exit_probs_np = ent_w.copy()
             else:
@@ -3969,7 +4545,15 @@ class LoopedHNetSmolModel:
             core_info["step_deltas"] = dl_np
 
         h_dec = DeChunkLayer.forward_numpy(
-            z_main, h, p_chunk, r_np, params, st_cfg, prefix=f"s{si}_dechunk_", ste_mode=self.cfg.ste_mode
+            z_main,
+            h,
+            p_chunk,
+            r_np,
+            params,
+            st_cfg,
+            prefix=f"s{si}_dechunk_",
+            ste_mode=self.cfg.ste_mode,
+            residual_scale=float(self.cfg.residual_bypass_scale),
         )
         for li in range(st_cfg.num_decoder_layers):
             h_dec = mamba2_block_prefill_numpy(h_dec, params, st_cfg.mamba2, prefix=f"s{si}_dec{li}_", doc_id=doc_id)

@@ -1,0 +1,149 @@
+{
+  "experiment": "hw_prof",
+  "title": "Round 107 Hardware Track #5: RTX 5070 Ti Timing, Cache Reuse & PDL A/B",
+  "device": "cuda",
+  "scale": "rtx_20m",
+  "profiles": {
+    "bpe_smol": {
+      "variant": "bpe_smol",
+      "params_total": 19932672,
+      "mflops_per_byte": 45.39609587835698,
+      "make_trainer_s": 53.838,
+      "reset_weights_ms": 76.549,
+      "prepare_batch_ms": 0.408,
+      "step_ms": 16.066,
+      "eval_step_ms": 4.731,
+      "bytes_per_sec": 648182.98,
+      "vram_mib": 733.582,
+      "slab_peak_mib": 391.243,
+      "graph_nodes": 1086
+    },
+    "hnet1_smol": {
+      "variant": "hnet1_smol",
+      "params_total": 26728384,
+      "mflops_per_byte": 46.88896,
+      "make_trainer_s": 21.516,
+      "reset_weights_ms": 100.069,
+      "prepare_batch_ms": 0.449,
+      "step_ms": 32.467,
+      "eval_step_ms": 8.92,
+      "bytes_per_sec": 252226.4,
+      "vram_mib": 1262.171,
+      "slab_peak_mib": 803.066,
+      "graph_nodes": 2531
+    },
+    "looped_hnet1_r104_bptt": {
+      "variant": "looped_hnet1_smol",
+      "params_total": 11253184,
+      "mflops_per_byte": 54.97173333333333,
+      "make_trainer_s": 2.049,
+      "reset_weights_ms": 47.535,
+      "prepare_batch_ms": 0.44,
+      "step_ms": 36.641,
+      "eval_step_ms": 10.47,
+      "bytes_per_sec": 223493.31,
+      "vram_mib": 1113.99,
+      "slab_peak_mib": 920.503,
+      "graph_nodes": 2772
+    },
+    "looped_hnet1_r107_ec_v2": {
+      "variant": "looped_hnet1_smol",
+      "params_total": 11252672,
+      "mflops_per_byte": 54.97173333333333,
+      "make_trainer_s": 2.116,
+      "reset_weights_ms": 46.992,
+      "prepare_batch_ms": 0.41,
+      "step_ms": 36.524,
+      "eval_step_ms": 10.478,
+      "bytes_per_sec": 224207.61,
+      "vram_mib": 1107.981,
+      "slab_peak_mib": 914.503,
+      "graph_nodes": 2778
+    },
+    "looped_hnet1_r107_tbptt_k1": {
+      "variant": "looped_hnet1_smol",
+      "params_total": 11252672,
+      "mflops_per_byte": 54.97173333333333,
+      "make_trainer_s": 10.656,
+      "reset_weights_ms": 46.922,
+      "prepare_batch_ms": 0.415,
+      "step_ms": 25.375,
+      "eval_step_ms": 10.191,
+      "bytes_per_sec": 322718.63,
+      "vram_mib": 777.731,
+      "slab_peak_mib": 584.253,
+      "graph_nodes": 1897
+    }
+  },
+  "pdl_ab": {
+    "tested": true,
+    "model": "looped_hnet1_r107_ec_v2",
+    "upgraded_pdl_edges": 1884,
+    "std_graph_ms": 36.363,
+    "pdl_graph_ms": 36.388,
+    "speedup_x": 0.9993,
+    "delta_pct": 0.07
+  },
+  "updated_utc": "2026-12-23T03:35:14Z",
+  "nsys_top_kernels_ec_v2": [
+    {
+      "kernel": "CuTe DSL BF16 GEMM (CopyAtom, 3 variants combined)",
+      "time_pct": 44.7,
+      "note": "27.7% + 8.8% + 8.2%"
+    },
+    {
+      "kernel": "sleek_rmsnorm_bwd_v4_w16_1out_c1_g32",
+      "time_pct": 9.2,
+      "avg_us": 66.65
+    },
+    {
+      "kernel": "sleek_causal_conv1d_bwd_dw_k4_bf16_silu_doc",
+      "time_pct": 9.0,
+      "avg_us": 375.93,
+      "calls_per_step": 8
+    },
+    {
+      "kernel": "cutlass FA4 dynamic_doc_attention",
+      "time_pct": 4.3,
+      "avg_us": 90.1
+    },
+    {
+      "kernel": "sleek_causal_conv1d_bwd_dx_k4_bf16_silu_doc",
+      "time_pct": 2.7,
+      "avg_us": 111.5,
+      "calls_per_step": 8
+    }
+  ],
+  "ncu_roofline_rtx5070ti": {
+    "r107_entropy_coupled_v2_weights": {
+      "duration_us": 3.328,
+      "regs": 36,
+      "stack_bytes": 0,
+      "smem_bytes": 96,
+      "sm_pct": 0.84,
+      "dram_pct": 0.99,
+      "l2_pct": 1.8
+    },
+    "r107_step_delta_l2_s1_bfloat16": {
+      "duration_us": 8.32,
+      "before_r104_us": 437.0,
+      "speedup_x": 52.52,
+      "regs": 31,
+      "stack_bytes": 0,
+      "smem_bytes": 64,
+      "sm_pct": 0.85,
+      "dram_pct": 0.43
+    },
+    "sleek_causal_conv1d_bwd_dw_k4": {
+      "duration_us": 409.28,
+      "regs": 40,
+      "sm_pct": 5.85,
+      "dram_pct": 4.95,
+      "l1_pct": 44.15,
+      "l2_pct": 85.5,
+      "mem_throughput_pct": 85.5,
+      "waves_per_sm": 1.3,
+      "diagnosis": "L2-bound (85.5% L2 vs 4.95% DRAM and 5.85% SM) due to cross-sequence dw reduction contention; 8 calls/step = ~3.0-3.3 ms/step (~25% of byte-stage wall-clock tax vs BPE)."
+    }
+  }
+}

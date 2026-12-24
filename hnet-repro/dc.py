@@ -671,6 +671,9 @@ def hnet_ratio_loss(
     return loss_v
 
 
+_DYN_DOC_ATTN_COMPILE_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
 def dynamic_doc_attention(
     q: ag.Var,
     k: ag.Var,
@@ -731,16 +734,22 @@ def dynamic_doc_attention(
             return gpu_state
         import sleek
         from sleek.dsl.attention import AttentionVariant
+        from sleek.ptx import resolve_target
 
-        variant = AttentionVariant(
-            name=f"hnet_dyn_doc_d{d_dim}_{'c' if eff_causal else 'f'}",
-            head_dim=d_dim,
-            causal=eff_causal,
-            block_mask=True,
-            doc_mask=True,
-            batched=True,
-        )
-        compiled = sleek.compile(variant)
+        tgt_key = str(resolve_target(None))
+        ckey = (d_dim, eff_causal, tgt_key)
+        compiled = _DYN_DOC_ATTN_COMPILE_CACHE.get(ckey)
+        if compiled is None:
+            variant = AttentionVariant(
+                name=f"hnet_dyn_doc_d{d_dim}_{'c' if eff_causal else 'f'}",
+                head_dim=d_dim,
+                causal=eff_causal,
+                block_mask=True,
+                doc_mask=True,
+                batched=True,
+            )
+            compiled = sleek.compile(variant)
+            _DYN_DOC_ATTN_COMPILE_CACHE[ckey] = compiled
         q_blk = int(compiled.q_block_size)
         kv_blk = int(compiled.kv_block_size)
         bm_fwd = allocate_document_block_mask_gpu(
@@ -1121,6 +1130,7 @@ class DeChunkLayer:
         *,
         prefix: str = "",
         ste_mode: str = "straight_through",
+        residual_scale: float = 1.0,
     ) -> ag.Var:
         """Expand coarse ``z_main: [B, M_cap, D_next]`` back to ``[B, L, D]``."""
         b, l_dim, d = (int(v) for v in x_enc.shape)
@@ -1148,6 +1158,9 @@ class DeChunkLayer:
 
         z_mod_2d = ag.reshape(z_mod, (b * l_dim, d))
         res_2d = ag.linear(ag.reshape(x_enc, (b * l_dim, d)), params[f"{p}residual_proj"])
+        r_sc = float(residual_scale)
+        if r_sc != 1.0:
+            res_2d = ag.scale(res_2d, r_sc)
         merged = ag.rms_norm(ag.add(z_mod_2d, res_2d), params[f"{p}dechunk_norm_w"], eps=stage_cfg.rms_norm_eps)
         return ag.reshape(merged, (b, l_dim, d))
 
@@ -1162,6 +1175,7 @@ class DeChunkLayer:
         *,
         prefix: str = "",
         ste_mode: str = "straight_through",
+        residual_scale: float = 1.0,
     ) -> np.ndarray:
         """Exact ``float64`` NumPy oracle matching ``DeChunkLayer.forward``."""
         zm64 = np.asarray(z_main, dtype=np.float64)
@@ -1185,7 +1199,7 @@ class DeChunkLayer:
 
         res_w = np.asarray(params[f"{p}residual_proj"], dtype=np.float64)
         norm_w = np.asarray(params[f"{p}dechunk_norm_w"], dtype=np.float64)
-        res = (xe64.reshape(b * l_dim, d) @ res_w.T).reshape(b, l_dim, d)
+        res = (xe64.reshape(b * l_dim, d) @ res_w.T).reshape(b, l_dim, d) * float(residual_scale)
         h = z_mod + res
         ms = np.mean(h * h, axis=-1, keepdims=True)
         return (h / np.sqrt(ms + float(stage_cfg.rms_norm_eps))) * norm_w[None, None, :]

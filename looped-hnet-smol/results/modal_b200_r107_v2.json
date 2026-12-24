@@ -1,0 +1,1186 @@
+{
+  "schema": "r107-modal-b200-v2",
+  "gpu": "NVIDIA B200",
+  "sm": "sm_100",
+  "vram_gib": 178.36,
+  "driver": "13.5",
+  "bundle_target": "sm_100f",
+  "bundle_kernel_cache_sha256": "edea542ed62209a81aa279662cf861bda4f7ccb6e0f2e8ce36284a88f8af2e0c",
+  "airgap": {
+    "target": "sm_100f",
+    "sleek_ptx_offline": "1",
+    "sleek_aot_offline": "1",
+    "sleek_precompiled_only": "1",
+    "sleek_dsl_block": "torch",
+    "torch_imported": false,
+    "ptxas_in_path": false,
+    "nvcc_in_path": false,
+    "ptxas_invocations": 0,
+    "cute_runtime_preloaded": true,
+    "kernel_cache_root": "/tmp/r104_cache_edea542ed622"
+  },
+  "worker_elapsed_s": 155.84,
+  "part_a_b200_60m_iso_flop": {
+    "scale": "b200_60m",
+    "budget": "iso_flop",
+    "v2_crossover": true,
+    "v2_recipe": {
+      "depth_mode": "entropy_coupled_v2",
+      "injection_mode": "none",
+      "core_lr_scale": 2.0,
+      "bptt_steps": null,
+      "detach_prelude": true,
+      "residual_bypass_scale": 1.0,
+      "residual_proj_lr_scale": 0.25,
+      "ratio_loss_weight": 0.5
+    },
+    "variants": [
+      "bpe_smol",
+      "hnet1_smol",
+      "looped_hnet1_smol_v2",
+      "looped_hnet2_smol_v2"
+    ],
+    "steps": 1800,
+    "batch_size": 4,
+    "iso_flop_min_mflops_per_byte": 113.248,
+    "iso_flop_max_mflops_per_byte": 114.248,
+    "iso_flop_spread_pct": 0.883,
+    "data_prep_s": 3.09,
+    "eval_split_stats": {
+      "mixed_val": {
+        "num_docs": 39,
+        "total_span_bytes": 132059,
+        "byte_batches": 17,
+        "bpe_batches": 16,
+        "byte_valid_tokens": 132020,
+        "byte_raw_bytes": 132020,
+        "bpe_valid_tokens": 39630,
+        "bpe_raw_bytes": 131928,
+        "bpe_span_bytes": 132059,
+        "bytes_per_token": 3.328993186979561,
+        "tokens_per_byte": 0.3003911224304166
+      },
+      "fineweb_val": {
+        "num_docs": 37,
+        "total_span_bytes": 66165,
+        "byte_batches": 9,
+        "bpe_batches": 8,
+        "byte_valid_tokens": 66128,
+        "byte_raw_bytes": 66128,
+        "bpe_valid_tokens": 18511,
+        "bpe_raw_bytes": 66083,
+        "bpe_span_bytes": 66165,
+        "bytes_per_token": 3.569931392145211,
+        "tokens_per_byte": 0.2801174280828655
+      },
+      "nemotron_code_val": {
+        "num_docs": 21,
+        "total_span_bytes": 69778,
+        "byte_batches": 9,
+        "bpe_batches": 9,
+        "byte_valid_tokens": 69757,
+        "byte_raw_bytes": 69757,
+        "bpe_valid_tokens": 22341,
+        "bpe_raw_bytes": 69686,
+        "bpe_span_bytes": 69778,
+        "bytes_per_token": 3.119197887292422,
+        "tokens_per_byte": 0.3205952415119249
+      },
+      "enwik8_val": {
+        "num_docs": 2,
+        "total_span_bytes": 75239,
+        "byte_batches": 10,
+        "bpe_batches": 10,
+        "byte_valid_tokens": 75237,
+        "byte_raw_bytes": 75237,
+        "bpe_valid_tokens": 23178,
+        "bpe_raw_bytes": 75235,
+        "bpe_span_bytes": 75239,
+        "bytes_per_token": 3.245966002243507,
+        "tokens_per_byte": 0.3080746992756031
+      }
+    },
+    "results": {
+      "bpe_smol": {
+        "variant": "bpe_smol",
+        "name": "bpe_smol_b200_60m_iso_flop",
+        "unique_params": 56638208,
+        "unique_params_m": 56.638,
+        "effective_transformer_depth": 8,
+        "loop_depth": 1,
+        "seq_len": 640,
+        "main_seq_len": 640,
+        "mflops_per_byte": 114.248,
+        "steps": 1800,
+        "batch_size": 4,
+        "total_train_bytes": 15059551,
+        "total_train_tokens": 4603996,
+        "trainer_init_s": 2.45,
+        "ms_per_step": 9.377,
+        "train_bytes_per_sec": 892269.3,
+        "eval_step_ms": 2.024,
+        "cuda_graph": true,
+        "graph_nodes": 1086,
+        "total_accounted_bytes": 1615890580,
+        "total_accounted_mib": 1541.03,
+        "params_bytes": 113276416,
+        "grads_bytes": 226552832,
+        "slab_peak_bytes": 595968000,
+        "slab_savings_pct": 81.2,
+        "optimizer_state_bytes": 679691904,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 757
+        },
+        "train_loss_start": 9.10866,
+        "train_loss_end": 4.15643,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 9.10866,
+            "lr": 5e-06
+          },
+          {
+            "step": 25,
+            "loss": 7.49266,
+            "lr": 0.000125
+          },
+          {
+            "step": 50,
+            "loss": 7.0528,
+            "lr": 0.00025
+          },
+          {
+            "step": 100,
+            "loss": 6.4571,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 6.05378,
+            "lr": 0.0005
+          },
+          {
+            "step": 300,
+            "loss": 5.28494,
+            "lr": 0.0005
+          },
+          {
+            "step": 400,
+            "loss": 5.21953,
+            "lr": 0.0005
+          },
+          {
+            "step": 500,
+            "loss": 4.86754,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "loss": 5.30639,
+            "lr": 0.0005
+          },
+          {
+            "step": 700,
+            "loss": 6.01908,
+            "lr": 0.0005
+          },
+          {
+            "step": 800,
+            "loss": 4.35407,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "loss": 5.28254,
+            "lr": 0.0005
+          },
+          {
+            "step": 1000,
+            "loss": 5.83428,
+            "lr": 0.0005
+          },
+          {
+            "step": 1100,
+            "loss": 4.17919,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "loss": 3.97522,
+            "lr": 0.0005
+          },
+          {
+            "step": 1300,
+            "loss": 5.02716,
+            "lr": 0.0005
+          },
+          {
+            "step": 1400,
+            "loss": 4.9436,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "loss": 5.27221,
+            "lr": 0.0005
+          },
+          {
+            "step": 1600,
+            "loss": 3.59595,
+            "lr": 0.0002472
+          },
+          {
+            "step": 1700,
+            "loss": 3.9503,
+            "lr": 0.0001044
+          },
+          {
+            "step": 1800,
+            "loss": 4.15643,
+            "lr": 9e-07
+          }
+        ],
+        "val_curve": [
+          {
+            "step": 300,
+            "bytes_seen": 2517293,
+            "mixed_val_bpb": 2.61017,
+            "f_s0": null,
+            "overflow_rate": null,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "bytes_seen": 5021224,
+            "mixed_val_bpb": 2.41253,
+            "f_s0": null,
+            "overflow_rate": null,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "bytes_seen": 7521314,
+            "mixed_val_bpb": 2.28401,
+            "f_s0": null,
+            "overflow_rate": null,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "bytes_seen": 10043868,
+            "mixed_val_bpb": 2.25776,
+            "f_s0": null,
+            "overflow_rate": null,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "bytes_seen": 12520647,
+            "mixed_val_bpb": 2.14138,
+            "f_s0": null,
+            "overflow_rate": null,
+            "lr": 0.0005
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 2.04682,
+          "fineweb_val": 2.29451,
+          "nemotron_code_val": 1.71852,
+          "enwik8_val": 2.25305
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 2.04682,
+            "lm_loss_nats": 4.72299,
+            "valid_tokens": 39630,
+            "raw_bytes": 131928,
+            "eval_batches": 16,
+            "eval_step_ms": 2.024,
+            "mode": "bpe"
+          },
+          "fineweb_val": {
+            "bpb": 2.29451,
+            "lm_loss_nats": 5.67774,
+            "valid_tokens": 18511,
+            "raw_bytes": 66083,
+            "eval_batches": 8,
+            "eval_step_ms": 2.04,
+            "mode": "bpe"
+          },
+          "nemotron_code_val": {
+            "bpb": 1.71852,
+            "lm_loss_nats": 3.71554,
+            "valid_tokens": 22341,
+            "raw_bytes": 69686,
+            "eval_batches": 9,
+            "eval_step_ms": 2.042,
+            "mode": "bpe"
+          },
+          "enwik8_val": {
+            "bpb": 2.25305,
+            "lm_loss_nats": 5.06922,
+            "valid_tokens": 23178,
+            "raw_bytes": 75235,
+            "eval_batches": 10,
+            "eval_step_ms": 2.042,
+            "mode": "bpe"
+          }
+        },
+        "router_health": {
+          "lm_loss": 4.668942928314209,
+          "ratio_loss": 0.0,
+          "mor_loss": 0.0,
+          "stages": {},
+          "depth": {},
+          "contraction": null
+        },
+        "pass": true
+      },
+      "hnet1_smol": {
+        "variant": "hnet1_smol",
+        "name": "hnet1_smol_b200_60m_iso_flop",
+        "unique_params": 89717696,
+        "unique_params_m": 89.718,
+        "effective_transformer_depth": 12,
+        "loop_depth": 1,
+        "seq_len": 2048,
+        "main_seq_len": 512,
+        "mflops_per_byte": 113.947,
+        "steps": 1800,
+        "batch_size": 4,
+        "total_train_bytes": 14741686,
+        "total_train_tokens": 14741686,
+        "trainer_init_s": 2.85,
+        "ms_per_step": 20.967,
+        "train_bytes_per_sec": 390599.0,
+        "eval_step_ms": 4.903,
+        "cuda_graph": true,
+        "graph_nodes": 2531,
+        "total_accounted_bytes": 2826254516,
+        "total_accounted_mib": 2695.33,
+        "params_bytes": 179435776,
+        "grads_bytes": 358870784,
+        "slab_peak_bytes": 1210838528,
+        "slab_savings_pct": 85.4,
+        "optimizer_state_bytes": 1076625024,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 1808
+        },
+        "train_loss_start": 5.66534,
+        "train_loss_end": 1.39971,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 5.66534,
+            "lr": 5e-06
+          },
+          {
+            "step": 25,
+            "loss": 4.06765,
+            "lr": 0.000125
+          },
+          {
+            "step": 50,
+            "loss": 3.3334,
+            "lr": 0.00025
+          },
+          {
+            "step": 100,
+            "loss": 2.83516,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 2.43998,
+            "lr": 0.0005
+          },
+          {
+            "step": 300,
+            "loss": 1.93356,
+            "lr": 0.0005
+          },
+          {
+            "step": 400,
+            "loss": 1.78701,
+            "lr": 0.0005
+          },
+          {
+            "step": 500,
+            "loss": 1.87983,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "loss": 1.64472,
+            "lr": 0.0005
+          },
+          {
+            "step": 700,
+            "loss": 1.90345,
+            "lr": 0.0005
+          },
+          {
+            "step": 800,
+            "loss": 1.48561,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "loss": 1.47786,
+            "lr": 0.0005
+          },
+          {
+            "step": 1000,
+            "loss": 1.59065,
+            "lr": 0.0005
+          },
+          {
+            "step": 1100,
+            "loss": 1.55651,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "loss": 1.52442,
+            "lr": 0.0005
+          },
+          {
+            "step": 1300,
+            "loss": 1.4137,
+            "lr": 0.0005
+          },
+          {
+            "step": 1400,
+            "loss": 1.50494,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "loss": 1.66547,
+            "lr": 0.0005
+          },
+          {
+            "step": 1600,
+            "loss": 1.69288,
+            "lr": 0.0002472
+          },
+          {
+            "step": 1700,
+            "loss": 1.06747,
+            "lr": 0.0001044
+          },
+          {
+            "step": 1800,
+            "loss": 1.39971,
+            "lr": 9e-07
+          }
+        ],
+        "val_curve": [
+          {
+            "step": 300,
+            "bytes_seen": 2456928,
+            "mixed_val_bpb": 2.84942,
+            "f_s0": 0.0279541015625,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "bytes_seen": 4913868,
+            "mixed_val_bpb": 2.49619,
+            "f_s0": 0.027587890625,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "bytes_seen": 7370807,
+            "mixed_val_bpb": 2.35299,
+            "f_s0": 0.02490234375,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "bytes_seen": 9827809,
+            "mixed_val_bpb": 2.27358,
+            "f_s0": 0.023193359375,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "bytes_seen": 12284793,
+            "mixed_val_bpb": 2.20978,
+            "f_s0": 0.02294921875,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 2.03498,
+          "fineweb_val": 2.25462,
+          "nemotron_code_val": 1.73845,
+          "enwik8_val": 2.19112
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 2.03498,
+            "lm_loss_nats": 1.41054,
+            "valid_tokens": 132020,
+            "raw_bytes": 132020,
+            "eval_batches": 17,
+            "eval_step_ms": 4.903,
+            "mode": "byte"
+          },
+          "fineweb_val": {
+            "bpb": 2.25462,
+            "lm_loss_nats": 1.56278,
+            "valid_tokens": 66128,
+            "raw_bytes": 66128,
+            "eval_batches": 9,
+            "eval_step_ms": 4.797,
+            "mode": "byte"
+          },
+          "nemotron_code_val": {
+            "bpb": 1.73845,
+            "lm_loss_nats": 1.205,
+            "valid_tokens": 69757,
+            "raw_bytes": 69757,
+            "eval_batches": 9,
+            "eval_step_ms": 4.905,
+            "mode": "byte"
+          },
+          "enwik8_val": {
+            "bpb": 2.19112,
+            "lm_loss_nats": 1.51877,
+            "valid_tokens": 75237,
+            "raw_bytes": 75237,
+            "eval_batches": 10,
+            "eval_step_ms": 4.796,
+            "mode": "byte"
+          }
+        },
+        "router_health": {
+          "lm_loss": 1.5778121948242188,
+          "ratio_loss": 0.030212165787816048,
+          "mor_loss": 0.0,
+          "stages": {
+            "s0": {
+              "mean_p_eff": 0.038050913834013045,
+              "p_eff_std": 0.12053847333229617,
+              "boundary_rate_F": 0.0208740234375,
+              "empirical_compression": 47.90643274853801,
+              "target_ratio": 6.0,
+              "ratio_error": 41.90643274853801,
+              "mean_chunk_count": 42.75,
+              "m_cap": 512,
+              "capacity_utilization": 0.08349609375,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 171.0,
+              "collapsed": false
+            }
+          },
+          "depth": {},
+          "contraction": null
+        },
+        "pass": true
+      },
+      "looped_hnet1_smol_v2": {
+        "variant": "looped_hnet1_smol_v2",
+        "name": "looped_hnet1_smol_b200_60m_iso_flop_v2",
+        "unique_params": 32293824,
+        "unique_params_m": 32.294,
+        "effective_transformer_depth": 12,
+        "loop_depth": 3,
+        "seq_len": 2048,
+        "main_seq_len": 512,
+        "mflops_per_byte": 113.947,
+        "steps": 1800,
+        "batch_size": 4,
+        "total_train_bytes": 14741686,
+        "total_train_tokens": 14741686,
+        "trainer_init_s": 1.3,
+        "ms_per_step": 20.338,
+        "train_bytes_per_sec": 402688.8,
+        "eval_step_ms": 5.061,
+        "cuda_graph": true,
+        "graph_nodes": 2353,
+        "total_accounted_bytes": 1795819712,
+        "total_accounted_mib": 1712.63,
+        "params_bytes": 64588032,
+        "grads_bytes": 129175296,
+        "slab_peak_bytes": 1214008832,
+        "slab_savings_pct": 85.9,
+        "optimizer_state_bytes": 387538560,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 1950
+        },
+        "train_loss_start": 6.26072,
+        "train_loss_end": 1.71796,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 6.26072,
+            "lr": 5e-06
+          },
+          {
+            "step": 25,
+            "loss": 4.45321,
+            "lr": 0.000125
+          },
+          {
+            "step": 50,
+            "loss": 3.83521,
+            "lr": 0.00025
+          },
+          {
+            "step": 100,
+            "loss": 3.55908,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 3.0025,
+            "lr": 0.0005
+          },
+          {
+            "step": 300,
+            "loss": 2.41029,
+            "lr": 0.0005
+          },
+          {
+            "step": 400,
+            "loss": 2.28045,
+            "lr": 0.0005
+          },
+          {
+            "step": 500,
+            "loss": 2.32417,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "loss": 2.07818,
+            "lr": 0.0005
+          },
+          {
+            "step": 700,
+            "loss": 2.30477,
+            "lr": 0.0005
+          },
+          {
+            "step": 800,
+            "loss": 1.97235,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "loss": 1.90454,
+            "lr": 0.0005
+          },
+          {
+            "step": 1000,
+            "loss": 1.98768,
+            "lr": 0.0005
+          },
+          {
+            "step": 1100,
+            "loss": 1.89575,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "loss": 1.89501,
+            "lr": 0.0005
+          },
+          {
+            "step": 1300,
+            "loss": 1.78413,
+            "lr": 0.0005
+          },
+          {
+            "step": 1400,
+            "loss": 1.86421,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "loss": 1.98163,
+            "lr": 0.0005
+          },
+          {
+            "step": 1600,
+            "loss": 1.96588,
+            "lr": 0.0002472
+          },
+          {
+            "step": 1700,
+            "loss": 1.40065,
+            "lr": 0.0001044
+          },
+          {
+            "step": 1800,
+            "loss": 1.71796,
+            "lr": 9e-07
+          }
+        ],
+        "val_curve": [
+          {
+            "step": 300,
+            "bytes_seen": 2456928,
+            "mixed_val_bpb": 2.89454,
+            "f_s0": 0.02978515625,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "bytes_seen": 4913868,
+            "mixed_val_bpb": 2.41575,
+            "f_s0": 0.027587890625,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "bytes_seen": 7370807,
+            "mixed_val_bpb": 2.26622,
+            "f_s0": 0.0242919921875,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "bytes_seen": 9827809,
+            "mixed_val_bpb": 2.10359,
+            "f_s0": 0.023193359375,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "bytes_seen": 12284793,
+            "mixed_val_bpb": 1.99453,
+            "f_s0": 0.02197265625,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 1.80093,
+          "fineweb_val": 1.96879,
+          "nemotron_code_val": 1.55968,
+          "enwik8_val": 1.95535
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 1.80093,
+            "lm_loss_nats": 1.24831,
+            "valid_tokens": 132020,
+            "raw_bytes": 132020,
+            "eval_batches": 17,
+            "eval_step_ms": 5.061,
+            "mode": "byte"
+          },
+          "fineweb_val": {
+            "bpb": 1.96879,
+            "lm_loss_nats": 1.36466,
+            "valid_tokens": 66128,
+            "raw_bytes": 66128,
+            "eval_batches": 9,
+            "eval_step_ms": 5.089,
+            "mode": "byte"
+          },
+          "nemotron_code_val": {
+            "bpb": 1.55968,
+            "lm_loss_nats": 1.08109,
+            "valid_tokens": 69757,
+            "raw_bytes": 69757,
+            "eval_batches": 9,
+            "eval_step_ms": 5.061,
+            "mode": "byte"
+          },
+          "enwik8_val": {
+            "bpb": 1.95535,
+            "lm_loss_nats": 1.35535,
+            "valid_tokens": 75237,
+            "raw_bytes": 75237,
+            "eval_batches": 10,
+            "eval_step_ms": 5.089,
+            "mode": "byte"
+          }
+        },
+        "router_health": {
+          "lm_loss": 1.4714456796646118,
+          "ratio_loss": 0.4997592866420746,
+          "mor_loss": 0.0,
+          "stages": {
+            "s0": {
+              "mean_p_eff": 0.016900137066841125,
+              "p_eff_std": 0.09706051663188084,
+              "boundary_rate_F": 0.0203857421875,
+              "empirical_compression": 49.053892215568865,
+              "target_ratio": 6.0,
+              "ratio_error": 43.053892215568865,
+              "mean_chunk_count": 41.75,
+              "m_cap": 512,
+              "capacity_utilization": 0.08154296875,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 167.0,
+              "collapsed": false
+            }
+          },
+          "depth": {
+            "loop_depth": 3,
+            "mean_expected_depth": 1.9957310098507803,
+            "depth_std": 0.42317182034191836,
+            "mean_exit_probs": [
+              0.23183099875326998,
+              0.5406069860843841,
+              0.2275620129762474
+            ],
+            "mean_entropy_nats": 0.7675005919351866,
+            "normalized_entropy": 0.6986091452387241,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 3,
+            "step_deltas": [
+              51949.62109375,
+              29835.49609375,
+              36139.5546875
+            ],
+            "contraction_ratios": [
+              0.5743159519856339,
+              1.2112939089043868
+            ],
+            "mean_contraction_ratio": 0.8928049304450103,
+            "final_to_first_ratio": 0.6956654144268226,
+            "is_contracting": true,
+            "is_monotone_contracting": false
+          }
+        },
+        "pass": true
+      },
+      "looped_hnet2_smol_v2": {
+        "variant": "looped_hnet2_smol_v2",
+        "name": "looped_hnet2_smol_b200_60m_iso_flop_v2",
+        "unique_params": 36910240,
+        "unique_params_m": 36.91,
+        "effective_transformer_depth": 16,
+        "loop_depth": 4,
+        "seq_len": 2048,
+        "main_seq_len": 384,
+        "mflops_per_byte": 113.248,
+        "steps": 1800,
+        "batch_size": 4,
+        "total_train_bytes": 14741686,
+        "total_train_tokens": 14741686,
+        "trainer_init_s": 1.82,
+        "ms_per_step": 24.644,
+        "train_bytes_per_sec": 332326.9,
+        "eval_step_ms": 6.406,
+        "cuda_graph": true,
+        "graph_nodes": 3082,
+        "total_accounted_bytes": 2011975268,
+        "total_accounted_mib": 1918.77,
+        "params_bytes": 73821056,
+        "grads_bytes": 147640960,
+        "slab_peak_bytes": 1347058176,
+        "slab_savings_pct": 86.6,
+        "optimizer_state_bytes": 442935808,
+        "graph_parity": {
+          "passed": true,
+          "loss_bit_exact": true,
+          "mismatched_grads": [],
+          "max_abs_diff": 0.0,
+          "nodes": 2610
+        },
+        "train_loss_start": 6.11536,
+        "train_loss_end": 1.89164,
+        "training_curve": [
+          {
+            "step": 1,
+            "loss": 6.11536,
+            "lr": 5e-06
+          },
+          {
+            "step": 25,
+            "loss": 4.39025,
+            "lr": 0.000125
+          },
+          {
+            "step": 50,
+            "loss": 3.95134,
+            "lr": 0.00025
+          },
+          {
+            "step": 100,
+            "loss": 3.29575,
+            "lr": 0.0005
+          },
+          {
+            "step": 200,
+            "loss": 2.90314,
+            "lr": 0.0005
+          },
+          {
+            "step": 300,
+            "loss": 2.4101,
+            "lr": 0.0005
+          },
+          {
+            "step": 400,
+            "loss": 2.27162,
+            "lr": 0.0005
+          },
+          {
+            "step": 500,
+            "loss": 2.38396,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "loss": 2.13553,
+            "lr": 0.0005
+          },
+          {
+            "step": 700,
+            "loss": 2.38033,
+            "lr": 0.0005
+          },
+          {
+            "step": 800,
+            "loss": 1.99381,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "loss": 1.9796,
+            "lr": 0.0005
+          },
+          {
+            "step": 1000,
+            "loss": 2.09496,
+            "lr": 0.0005
+          },
+          {
+            "step": 1100,
+            "loss": 2.04554,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "loss": 2.01078,
+            "lr": 0.0005
+          },
+          {
+            "step": 1300,
+            "loss": 1.87886,
+            "lr": 0.0005
+          },
+          {
+            "step": 1400,
+            "loss": 2.00083,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "loss": 2.16461,
+            "lr": 0.0005
+          },
+          {
+            "step": 1600,
+            "loss": 2.19731,
+            "lr": 0.0002472
+          },
+          {
+            "step": 1700,
+            "loss": 1.54957,
+            "lr": 0.0001044
+          },
+          {
+            "step": 1800,
+            "loss": 1.89164,
+            "lr": 9e-07
+          }
+        ],
+        "val_curve": [
+          {
+            "step": 300,
+            "bytes_seen": 2456928,
+            "mixed_val_bpb": 2.80951,
+            "f_s0": 0.056884765625,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 600,
+            "bytes_seen": 4913868,
+            "mixed_val_bpb": 2.48711,
+            "f_s0": 0.04296875,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 900,
+            "bytes_seen": 7370807,
+            "mixed_val_bpb": 2.34249,
+            "f_s0": 0.0401611328125,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 1200,
+            "bytes_seen": 9827809,
+            "mixed_val_bpb": 2.25103,
+            "f_s0": 0.04541015625,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          },
+          {
+            "step": 1500,
+            "bytes_seen": 12284793,
+            "mixed_val_bpb": 2.20723,
+            "f_s0": 0.0411376953125,
+            "overflow_rate": 0.0,
+            "lr": 0.0005
+          }
+        ],
+        "val_bpb": {
+          "mixed_val": 2.02158,
+          "fineweb_val": 2.24986,
+          "nemotron_code_val": 1.71299,
+          "enwik8_val": 2.19275
+        },
+        "val_details": {
+          "mixed_val": {
+            "bpb": 2.02158,
+            "lm_loss_nats": 1.40125,
+            "valid_tokens": 132020,
+            "raw_bytes": 132020,
+            "eval_batches": 17,
+            "eval_step_ms": 6.406,
+            "mode": "byte"
+          },
+          "fineweb_val": {
+            "bpb": 2.24986,
+            "lm_loss_nats": 1.55948,
+            "valid_tokens": 66128,
+            "raw_bytes": 66128,
+            "eval_batches": 9,
+            "eval_step_ms": 6.348,
+            "mode": "byte"
+          },
+          "nemotron_code_val": {
+            "bpb": 1.71299,
+            "lm_loss_nats": 1.18736,
+            "valid_tokens": 69757,
+            "raw_bytes": 69757,
+            "eval_batches": 9,
+            "eval_step_ms": 6.398,
+            "mode": "byte"
+          },
+          "enwik8_val": {
+            "bpb": 2.19275,
+            "lm_loss_nats": 1.5199,
+            "valid_tokens": 75237,
+            "raw_bytes": 75237,
+            "eval_batches": 10,
+            "eval_step_ms": 6.478,
+            "mode": "byte"
+          }
+        },
+        "router_health": {
+          "lm_loss": 1.5294941663742065,
+          "ratio_loss": 0.5357938408851624,
+          "mor_loss": 0.0,
+          "stages": {
+            "s0": {
+              "mean_p_eff": 0.05418292149261106,
+              "p_eff_std": 0.15509422137215745,
+              "boundary_rate_F": 0.04296875,
+              "empirical_compression": 23.272727272727273,
+              "target_ratio": 3.0,
+              "ratio_error": 20.272727272727273,
+              "mean_chunk_count": 88.0,
+              "m_cap": 1024,
+              "capacity_utilization": 0.0859375,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 352.0,
+              "collapsed": false
+            },
+            "s1": {
+              "mean_p_eff": 0.036931129172444344,
+              "p_eff_std": 0.12817189692856226,
+              "boundary_rate_F": 0.026611328125,
+              "empirical_compression": 37.57798165137615,
+              "target_ratio": 3.0,
+              "ratio_error": 34.57798165137615,
+              "mean_chunk_count": 27.25,
+              "m_cap": 384,
+              "capacity_utilization": 0.07096354166666667,
+              "overflow_rate": 0.0,
+              "max_raw_b_sum": 109.0,
+              "collapsed": false
+            }
+          },
+          "depth": {
+            "loop_depth": 4,
+            "mean_expected_depth": 2.508984451122377,
+            "depth_std": 0.5844855041599745,
+            "mean_exit_probs": [
+              0.1574280227474663,
+              0.33588019314162226,
+              0.34697110458798364,
+              0.15972068208192877
+            ],
+            "mean_entropy_nats": 1.0845131383413025,
+            "normalized_entropy": 0.7823108632319618,
+            "exit_collapsed": false
+          },
+          "contraction": {
+            "num_steps": 4,
+            "step_deltas": [
+              53167.515625,
+              37571.62109375,
+              33253.05859375,
+              31284.52734375
+            ],
+            "contraction_ratios": [
+              0.706664974883336,
+              0.885057860845978,
+              0.9408014981704573
+            ],
+            "mean_contraction_ratio": 0.8441747779665905,
+            "final_to_first_ratio": 0.5884143160723433,
+            "is_contracting": true,
+            "is_monotone_contracting": true
+          }
+        },
+        "pass": true
+      }
+    },
+    "pass": true
+  },
+  "part_b_decode_2d": null,
+  "pass": true,
+  "git_sha_sleek": "098b66078b59",
+  "git_sha_experiments": "8a626fd70beb",
+  "modal_wall_s": 176.19,
+  "usd_per_s": 0.0021,
+  "modal_est_usd": 0.37
+}
