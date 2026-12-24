@@ -16,7 +16,10 @@ This experiment builds directly on the open research and open-source code of two
   [`github.com/nubank/adamw4bit`](https://github.com/nubank/adamw4bit)), who diagnosed the
   near-zero preconditioner blow-up in state-space 4-bit quantization and introduced **ZIP-SR**
   (preconditioner-space Update-SR) and **ZE-EDEN**.
-- **Lngel Kyo / A2O Labs** ([`github.com/a2o-labs/zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw),
+- **Lngel Kyo / A2O Labs** — *"ZipSRAdamW: Masterless 4-Bit AdamW via Emb32/LN32 Protection,
+  Zero-Division Preconditioner-Space Stochastic Rounding, and Single-Pass Fused Triton Kernels"*
+  ([arXiv:2612.32866](https://arxiv.org/abs/2612.32866),
+  [`github.com/a2o-labs/zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw),
   [`huggingface.co/datasets/lngel/zipsr-adamw-benchmarks`](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks)),
   who synthesized masterless BF16 stochastic rounding and 4-bit ZIP-SR into an open, practical
   `~3 B/param` Triton optimizer developed on AMD/ROCm and published reproducible convergence
@@ -476,9 +479,9 @@ Modal NVIDIA B200 (`air_gapped_ptxas_calls=0`, `torch_loaded=false`, `0` non-fin
 
 | Run / Endpoint (Step 4,000, `2.10B` tok, `seed=42`) | Hardware / Stack | FineWeb Val Loss (`10.49M` tok) | LAMBADA PPL (`5,153` items) | LAMBADA Acc (Hits) | WikiText-103 Val PPL | Throughput |
 |---|---|---:|---:|---:|---:|---:|
-| *Ref:* `FP32 AdamW (fused)` | Colab A100 (PyTorch) | `3.5221` | `115.23` | `0.2354` (`1,213`) | `51.28` | `199.4k tok/s` |
-| *Ref:* `ZipSR bf16_sr_noeco` (raw) | Colab A100 (Triton + Philox) | `3.5157` | `116.69` | — | `50.22` | `206.7k tok/s` |
-| *Ref:* `ZipSR + HostPolyakEMA` (`FP32` / `BF16 2D`) | Colab A100 (Triton + Philox) | `3.5241` | `113.94` / `114.09` | `0.2385` (`1,229`) / (`1,228`) | `51.05` | `206.7k tok/s` |
+| *Ref:* `FP32 AdamW (fused)` | Colab A100-80GB (PyTorch, `BS=64×8`) | `3.5221` | `115.23` | `0.2354` (`1,213`) | `51.28` | `199.4k tok/s` |
+| *Ref:* `ZipSR bf16_sr_noeco` (raw) | Colab A100-80GB (Triton + Philox) | `3.5157` | `116.69` | `0.2302` (`1,186`) | `50.22` | `206.7k tok/s` |
+| *Ref:* `ZipSR + HostPolyakEMA` (`FP32` / `BF16 2D`) | Colab A100-80GB (Triton + Philox) | `3.5241` / `3.5241` | `113.94` / `114.09` | `0.2385` (`1,229`) / `0.2383` (`1,228`) | `51.05` / `51.05` | `206.7k` trunk / `177.0k` decay* |
 | `Trunk (step 3400)` raw | Modal B200 (Sleek `0.2.1`, zero-Torch) | `3.651275` | `163.9058` | `0.205899` (`1,061`) | `62.3451` | **`941.2k tok/s`** |
 | **`C0_raw`** (`ZipSR v4`, `cvt.rs` + `lowbias32`) | Modal B200 (Sleek `0.2.1`, zero-Torch) | **`3.525280`** | `116.1084` | `0.228993` (`1,180`) | **`52.5201`** | **`941.2k tok/s`** |
 | **`C1_polyak_fp32`** (`HostPolyakEMA` 300-snap) | Modal B200 (Sleek `0.2.1`, zero-Torch) | `3.533991` | **`115.1974`** | **`0.235009`** (`1,211`) | `53.2981` | `934.2k tok/s` |
@@ -489,12 +492,18 @@ Modal NVIDIA B200 (`air_gapped_ptxas_calls=0`, `torch_loaded=false`, `0` non-fin
 - **Independent validation confirmed:** With completely independent PTX kernels, hardware `cvt.rs.bf16x2.f32`,
   and `lowbias32` PRNG, `C0_raw` lands at `3.52528` FineWeb / `116.11` LAMBADA (slightly ahead of A100
   ZipSR raw `116.69`), and `HostPolyakEMA` (`0 B` extra GPU VRAM) drives LAMBADA to **`115.10`**
-  (`C1_polyak_bf16_2d`) / **`115.20`** (`C1_polyak_fp32`), beating the A100 FP32 AdamW reference (`115.23`).
-  The `+0.0096` nat FineWeb (`3.5253` vs `3.5157`) and WT-103 (`52.52` vs `50.22`) offset sits within normal
-  single-seed cross-stack variance (`cvt.rs`+`lowbias32`+`BS=128×4` vs Triton+Philox+`BS=32×16`). Following
-  the `a2o-labs` team's finding that tail-only `bf16_int8_kahan` barely moves LAMBADA (`116.64` vs `116.69`
-  raw; `114.02` vs `113.94` Polyak), skipping the tail-Kahan branch saved ~16% of Modal B200 spend while
-  retaining the step-3400 checkpoint on Modal Volume `sleek-gpt2-124m-wsd-out:/r110_b200_bf16_4k`.
+  (`C1_polyak_bf16_2d`) / **`115.20`** (`C1_polyak_fp32`), beating the cross-stack A100 FP32 AdamW reference
+  (`115.23`). Both stacks also showed identical zero-degradation BF16-2D symmetry (`3.5241`/`51.05` on A100;
+  `3.5340`/`53.30` on B200) and the same `+0.0084`/`+0.0087` nat FineWeb Polyak trade-off. (*On `v0.2.8.1`,
+  A100's 3,400-step trunk ran `206.7k tok/s` while the 600-step Polyak decay arm ran `177.0k tok/s` due to
+  CPU re-summing of 300 snapshots, subsequently upgraded to `O(N)` incremental + weighted SWA on `a2o-labs`
+  `main`.) The `+0.0096` nat FineWeb (`3.5253` vs `3.5157`) and `+2.30` WT-103 (`52.52` vs `50.22`) offset
+  sits within normal single-seed cross-stack variance (2-pass `per_tensor` Cautious vs. `a2o-labs`
+  per-block-128 Cautious, `lowbias32` vs. `Philox-7`, hardware `cvt.rs` vs. Triton SW SR, `BS=128×4` vs.
+  `BS=64×8` on A100-80GB, and custom B200 `tcgen05` FA4 `d=64`/`gelu_tanh`/`add_layernorm_bwd` numerics).
+  Following the `a2o-labs` team's finding that tail-only `bf16_int8_kahan` barely moves LAMBADA (`116.64` vs
+  `116.69` raw; `114.02` vs `113.94` Polyak), skipping the tail-Kahan branch saved ~16% of Modal B200 spend
+  while retaining the step-3400 checkpoint on Modal Volume `sleek-gpt2-124m-wsd-out:/r110_b200_bf16_4k`.
 - **Raw JSON receipts:**
   - Full 4,000-step B200 run: [`results_modal_gpt2_124m_wsd_4k_b200.json`](results_modal_gpt2_124m_wsd_4k_b200.json)
   - B200 shape calibration (`64×8`, `128×4`, `256×2`, BF16 & MXFP8-Hybrid): [`results_b200_calibration_r110.json`](results_b200_calibration_r110.json)
@@ -522,7 +531,8 @@ python run_modal_gpt2_124m_wsd_4k.py \
 
 ## Acknowledgements
 
-Warm thanks to **Lngel Kyo / A2O Labs** ([`a2o-labs/zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw),
+Warm thanks to **Lngel Kyo / A2O Labs** ([arXiv:2612.32866](https://arxiv.org/abs/2612.32866),
+[`a2o-labs/zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw),
 [`lngel/zipsr-adamw-benchmarks`](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks))
 for bringing masterless BF16 stochastic rounding and 4-bit ZIP-SR together into an open,
 cross-vendor Triton implementation and public benchmark suite, and to **Hanyang Li, Shao Tang,
