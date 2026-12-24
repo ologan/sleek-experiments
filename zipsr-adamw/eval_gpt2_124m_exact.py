@@ -1750,20 +1750,29 @@ _KERNEL_GENERATORS: dict[str, Any] = {
 def verify_all_kernels_compile(
     targets: Sequence[str] = SUPPORTED_PTX_TARGETS,
 ) -> dict[str, dict[str, dict[str, int]]]:
-    """Compile and lint all 7 exact FP32 PTX kernels across targets, asserting ``0 B`` spills."""
+    """Compile and lint all 7 exact FP32 PTX kernels across targets in parallel, asserting ``0 B`` spills."""
+    items: list[tuple[str, str, ptx.CompilePtxSpec]] = []
     report: dict[str, dict[str, dict[str, int]]] = {}
     for tgt in targets:
-        tgt_rep: dict[str, dict[str, int]] = {}
+        tgt_s = str(tgt)
+        report[tgt_s] = {}
         for short_name, gen_fn in _KERNEL_GENERATORS.items():
-            _, ptx_src = gen_fn(tgt)
-            _, stats = ptx.compile_ptx_to_cubin(
-                ptx_src,
-                tgt,
-                allow_spill=False,
-                lint=True,
+            _, ptx_src = gen_fn(tgt_s)
+            items.append(
+                (
+                    tgt_s,
+                    short_name,
+                    ptx.CompilePtxSpec(
+                        ptx_src=ptx_src,
+                        target=tgt_s,
+                        allow_spill=False,
+                        lint=True,
+                    ),
+                )
             )
-            tgt_rep[short_name] = dict(stats)
-        report[tgt] = tgt_rep
+    compiled = ptx.compile_ptx_batch([sp for _, _, sp in items])
+    for (tgt_s, short_name, _), (_, stats) in zip(items, compiled, strict=True):
+        report[tgt_s][short_name] = dict(stats)
     return report
 
 
@@ -2642,7 +2651,8 @@ class FineWebValEvaluator:
             int(self._params[k].numel()) * int(self._params[k].element_size()) for k in self._param_names
         ]
 
-        # Static wpe position indices & batch input GPU buffers + pinned host staging for batched HtoD.
+        # Static wpe position indices & batch input GPU buffers + ring-buffered pinned host staging for
+        # race-free overlapped HtoD + single-sync async loss DtoH accumulation.
         # tok_offsets / tok_pos stay static zeros on GPU (forward-only embedding never reads CSR!).
         self._static_in = make_gpt2_124m_static_inputs(self.cfg, self.batch_size, device=self.device)
         batch_specs = gpt2_124m_batch_specs(self.cfg, self.batch_size)
@@ -2650,19 +2660,40 @@ class FineWebValEvaluator:
         self._batch_gpu: dict[str, sleek.Tensor] = {
             k: sleek.zeros(shape, dtype=sleek.int32, device=self.device) for k, (shape, _) in batch_specs.items()
         }
-        self._batch_host: dict[str, sleek.Tensor] = {
-            k: sleek.zeros(shape, dtype=sleek.int32, device="cpu", pin_memory=True)
-            for k, (shape, _) in batch_specs.items()
-        }
-        self._batch_host_np: dict[str, np.ndarray] = {k: self._batch_host[k].numpy() for k in self._batch_keys}
+        self._ring_slots = 4
+        self._batch_host_ring: list[dict[str, sleek.Tensor]] = [
+            {
+                k: sleek.zeros(shape, dtype=sleek.int32, device="cpu", pin_memory=True)
+                for k, (shape, _) in batch_specs.items()
+            }
+            for _ in range(self._ring_slots)
+        ]
+        self._batch_host_np_ring: list[dict[str, np.ndarray]] = [
+            {k: slot_map[k].numpy() for k in self._batch_keys} for slot_map in self._batch_host_ring
+        ]
+        self._upload_done_events: list[Any] = [sleek.cuda.Event(enable_timing=False) for _ in range(self._ring_slots)]
+        self._batch_host: dict[str, sleek.Tensor] = self._batch_host_ring[0]
+        self._batch_host_np: dict[str, np.ndarray] = self._batch_host_np_ring[0]
         self._batch_dst_ptrs: list[int] = [int(self._batch_gpu[k].data_ptr()) for k in self._batch_keys]
-        self._batch_src_ptrs: list[int] = [int(self._batch_host[k].data_ptr()) for k in self._batch_keys]
+        self._batch_ring_src_ptrs: list[list[int]] = [
+            [int(slot_map[k].data_ptr()) for k in self._batch_keys] for slot_map in self._batch_host_ring
+        ]
+        self._batch_src_ptrs: list[int] = self._batch_ring_src_ptrs[0]
         self._batch_nbytes: list[int] = [int(self._batch_gpu[k].numel()) * 4 for k in self._batch_keys]
         # Fast forward-only upload list: ONLY input_ids and targets (zero CSR host prep or HtoD!)
         self._fwd_batch_keys: tuple[str, str] = ("input_ids", "targets")
         self._fwd_dst_ptrs: list[int] = [int(self._batch_gpu[k].data_ptr()) for k in self._fwd_batch_keys]
-        self._fwd_src_ptrs: list[int] = [int(self._batch_host[k].data_ptr()) for k in self._fwd_batch_keys]
+        self._fwd_ring_src_ptrs: list[list[int]] = [
+            [int(slot_map[k].data_ptr()) for k in self._fwd_batch_keys] for slot_map in self._batch_host_ring
+        ]
+        self._fwd_src_ptrs: list[int] = self._fwd_ring_src_ptrs[0]
         self._fwd_nbytes: list[int] = [int(self._batch_gpu[k].numel()) * 4 for k in self._fwd_batch_keys]
+        # Preallocated pinned host scalar loss buffer for zero-per-batch-sync async DtoH accumulation
+        self._loss_host_cap = 640
+        self._loss_host: sleek.Tensor | None = sleek.zeros(
+            (self._loss_host_cap,), dtype=sleek.float32, device="cpu", pin_memory=True
+        )
+        self._loss_host_np: np.ndarray | None = self._loss_host.numpy()
 
         # Compile forward-only AutogradStep and capture CUDA Graph once
         all_inputs: dict[str, sleek.Tensor] = {**self._params, **self._static_in, **self._batch_gpu}
@@ -2681,25 +2712,35 @@ class FineWebValEvaluator:
         sleek.cuda.synchronize()
         self._loaded = False
 
-    def _upload_ids_targets(self, input_ids: np.ndarray, targets: np.ndarray) -> None:
+    def _ensure_loss_host_capacity(self, needed: int) -> None:
+        if self._loss_host is not None and self._loss_host_np is not None and needed <= self._loss_host_cap:
+            return
+        new_cap = max(int(needed), self._loss_host_cap * 2, 64)
+        self._loss_host = sleek.zeros((new_cap,), dtype=sleek.float32, device="cpu", pin_memory=True)
+        self._loss_host_np = self._loss_host.numpy()
+        self._loss_host_cap = new_cap
+
+    def _upload_ids_targets(self, input_ids: np.ndarray, targets: np.ndarray, *, slot: int = 0, stream: Any = None) -> None:
         """Upload only ``input_ids`` and ``targets`` (zero CPU CSR build; static zero ``tok_offsets``/``tok_pos``)."""
-        np.copyto(self._batch_host_np["input_ids"], np.asarray(input_ids, dtype=np.int32).reshape(-1))
-        np.copyto(self._batch_host_np["targets"], np.asarray(targets, dtype=np.int32).reshape(-1))
+        host_np = self._batch_host_np_ring[slot]
+        np.copyto(host_np["input_ids"], np.asarray(input_ids, dtype=np.int32).reshape(-1))
+        np.copyto(host_np["targets"], np.asarray(targets, dtype=np.int32).reshape(-1))
         sleek.cuda.memcpy_batch(
             self._fwd_dst_ptrs,
-            self._fwd_src_ptrs,
+            self._fwd_ring_src_ptrs[slot],
             self._fwd_nbytes,
-            stream=sleek.cuda.current_stream(),
+            stream=sleek.cuda.current_stream() if stream is None else stream,
         )
 
-    def _upload_microbatch(self, mb: Mapping[str, np.ndarray]) -> None:
+    def _upload_microbatch(self, mb: Mapping[str, np.ndarray], *, slot: int = 0, stream: Any = None) -> None:
+        host_np = self._batch_host_np_ring[slot]
         for k in self._batch_keys:
-            np.copyto(self._batch_host_np[k], mb[k])
+            np.copyto(host_np[k], mb[k])
         sleek.cuda.memcpy_batch(
             self._batch_dst_ptrs,
-            self._batch_src_ptrs,
+            self._batch_ring_src_ptrs[slot],
             self._batch_nbytes,
-            stream=sleek.cuda.current_stream(),
+            stream=sleek.cuda.current_stream() if stream is None else stream,
         )
 
     def load_state_dict(self, ref_sd: Mapping[str, Any]) -> None:
@@ -2749,6 +2790,17 @@ class FineWebValEvaluator:
         fw_weighted_sum = 0.0
         n_launches = 0
         reader_bs = self.batch_size
+        stream = sleek.cuda.current_stream()
+        loss_t = self._runner.loss_tensor()
+        use_async_loss = str(loss_t.dtype.name) == "float32" and int(loss_t.element_size()) == 4
+        valid_subs_list: list[int] = []
+        loss_dev_ptr = int(loss_t.data_ptr())
+        loss_host_base = 0
+        if use_async_loss:
+            self._ensure_loss_host_capacity(n_batches)
+            assert self._loss_host is not None and self._loss_host_np is not None
+            loss_host_base = int(self._loss_host.data_ptr())
+
         for x_cat, y_cat, valid_subs, cur_reader_bs in iter_packed_fineweb_val_batches(
             val_reader,
             val_batches=n_batches,
@@ -2756,16 +2808,34 @@ class FineWebValEvaluator:
             seq_len=int(self.cfg.seq_len),
         ):
             reader_bs = cur_reader_bs
+            slot = n_launches % self._ring_slots
+            if n_launches >= self._ring_slots:
+                self._upload_done_events[slot].synchronize()
             if use_csr:
                 mb = prepare_gpt2_microbatch(x_cat, y_cat, vocab_padded=self.cfg.vocab_padded)
-                self._upload_microbatch(mb)
+                self._upload_microbatch(mb, slot=slot, stream=stream)
             else:
-                self._upload_ids_targets(x_cat, y_cat)
+                self._upload_ids_targets(x_cat, y_cat, slot=slot, stream=stream)
+            self._upload_done_events[slot].record(stream)
             self._runner.eval_step()
-            fw_weighted_sum += float(self._runner.loss()) * float(valid_subs)
+            if use_async_loss:
+                sleek.cuda.memcpy_batch(
+                    [loss_host_base + n_launches * 4],
+                    [loss_dev_ptr],
+                    [4],
+                    stream=stream,
+                )
+                valid_subs_list.append(int(valid_subs))
+            else:
+                fw_weighted_sum += float(self._runner.loss()) * float(valid_subs)
             n_launches += 1
 
         sleek.cuda.synchronize()
+        if use_async_loss and n_launches > 0:
+            assert self._loss_host_np is not None
+            losses_view = self._loss_host_np[:n_launches]
+            for i, v_subs in enumerate(valid_subs_list):
+                fw_weighted_sum += float(losses_view[i]) * float(v_subs)
         return {
             "fineweb_val_loss": float(fw_weighted_sum / float(n_batches)),
             "fineweb_val_batches": n_batches,
@@ -2783,8 +2853,13 @@ class FineWebValEvaluator:
         self._params.clear()
         self._static_in.clear()
         self._batch_gpu.clear()
-        self._batch_host.clear()
-        self._batch_host_np.clear()
+        self._batch_host_ring.clear()
+        self._batch_host_np_ring.clear()
+        self._upload_done_events.clear()
+        self._batch_host = {}
+        self._batch_host_np = {}
+        self._loss_host = None
+        self._loss_host_np = None
         self._loaded = False
 
     def __enter__(self) -> Self:

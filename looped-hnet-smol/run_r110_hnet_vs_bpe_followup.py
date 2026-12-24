@@ -846,25 +846,33 @@ def train_followup_run(
                     sleek.cuda.synchronize()
                     t_steady_0 = time.perf_counter()
 
+                want_grad = (step_idx in grad_steps_set) and trainer.is_gpu
+                want_print = (not cpu_smoke) and (step_idx in (0, 150, 299, 1000, 2000, 3000, 4500, n_steps - 1))
+                need_log = bool(
+                    want_grad or want_print or cpu_smoke or step_idx in (0, n_steps - 1) or (step_idx % 50 == 0)
+                )
                 t_s0 = time.perf_counter()
-                loss_val = float(trainer.step(batch_np))
+                loss_opt = trainer.step(batch_np, return_loss=need_log)
                 train_wall_s += time.perf_counter() - t_s0
                 total_train_bytes += int(packed.n_raw_bytes)
 
-                if not math.isfinite(loss_val):
-                    nan_count += 1
-                else:
-                    if first_loss is None:
-                        first_loss = loss_val
-                    last_loss = loss_val
-                    if prev_loss is not None:
-                        jump = loss_val - prev_loss
-                        max_loss_jump = max(max_loss_jump, jump)
-                        if jump > 0.5:
-                            num_loss_spikes += 1
-                    prev_loss = loss_val
+                loss_val: float | None = float(loss_opt) if loss_opt is not None else None
+                if loss_val is not None:
+                    if not math.isfinite(loss_val):
+                        nan_count += 1
+                    else:
+                        if first_loss is None:
+                            first_loss = loss_val
+                        last_loss = loss_val
+                        if prev_loss is not None:
+                            jump = loss_val - prev_loss
+                            max_loss_jump = max(max_loss_jump, jump)
+                            if jump > 0.5:
+                                num_loss_spikes += 1
+                        prev_loss = loss_val
 
-                if step_idx in grad_steps_set and trainer.is_gpu:
+                if want_grad:
+                    assert loss_val is not None
                     snap = _extract_grad_snapshot(trainer, step_idx)
                     grad_norm_trajectory.append(snap)
                     s1_s = f" s1={snap['s1_pct']:4.1f}%" if "s1_pct" in snap else ""
@@ -874,7 +882,8 @@ def train_followup_run(
                         f"enc={snap['s0_enc_pct']:4.1f}% dec={snap['s0_dec_pct']:4.1f}%{s1_s}",
                         flush=True,
                     )
-                elif (not cpu_smoke) and (step_idx in (0, 150, 299, 1000, 2000, 3000, 4500, n_steps - 1)):
+                elif want_print:
+                    assert loss_val is not None
                     print(
                         f"  [{run_id}] step={step_idx:4d}/{n_steps} loss={loss_val:.4f} bytes={total_train_bytes:,}",
                         flush=True,

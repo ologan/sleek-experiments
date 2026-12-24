@@ -45,8 +45,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import ctypes
 import datetime as dt_mod
+import hashlib
 import importlib.util
 import json
 import math
@@ -62,7 +64,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 
@@ -132,18 +134,244 @@ def _detect_dsl_version() -> str:
 
 
 def _clear_all_compile_caches() -> None:
-    """Clear process-local lru_caches so every cubin and AOT .so is flushed into the target bundle."""
+    """Clear process-local caches via public APIs so every cubin and AOT .so is tracked for staging."""
     import eval_gpt2_124m_exact as _ev_mod
+    import sleek.autograd as ag
     import zipsr_adamw as _z_mod
     import zipsr_v4_ext_ptx as _zext_mod
-    from sleek.autograd import _fast_norms, _linear_xent, _sr_ptx
 
-    for mod in (_sr_ptx, _fast_norms, _linear_xent, _z_mod, _zext_mod, _ev_mod):
+    ag.clear_autograd_kernel_cache()
+    for mod in (_z_mod, _zext_mod, _ev_mod):
         for attr in dir(mod):
             fn = getattr(mod, attr, None)
             cc = getattr(fn, "cache_clear", None)
             if callable(cc):
                 cc()
+
+
+def _resolve_warm_cache_dirs() -> tuple[Path, Path]:
+    """Return persistent host ``(sleek_home, ptx_cubin_cache)`` directories without wiping them."""
+    raw_home = os.environ.get("SLEEK_HOME", "").strip()
+    warm_home = Path(raw_home).expanduser().resolve() if raw_home else (Path.home() / ".cache" / "sleek").resolve()
+    raw_ptx = os.environ.get("SLEEK_PTX_CUBIN_CACHE", "").strip()
+    if raw_ptx and raw_ptx.lower() not in ("0", "off", "none", "false", "no"):
+        warm_ptx = Path(raw_ptx).expanduser().resolve()
+    else:
+        base = os.environ.get("SLEEK_CACHE_DIR", "").strip() or str(warm_home)
+        warm_ptx = (Path(base).expanduser().resolve() / "ptx_cubins").resolve()
+    warm_home.mkdir(parents=True, exist_ok=True)
+    warm_ptx.mkdir(parents=True, exist_ok=True)
+    return warm_home, warm_ptx
+
+
+def _bundle_max_workers() -> int:
+    for key in ("GPU_GATE_CPUS", "SLEEK_CPU_LIMIT"):
+        raw = os.environ.get(key, "").strip()
+        if raw.isdigit() and int(raw) >= 1:
+            return min(int(raw), max(1, int(os.cpu_count() or 4)))
+    return min(7, max(1, int(os.cpu_count() or 4)))
+
+
+def _stage_file_hardlink_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _find_sleek_native_so_path() -> Path:
+    spec = importlib.util.find_spec("sleek._native")
+    if spec is None or not spec.origin:
+        raise FileNotFoundError("Could not locate compiled sleek native extension via importlib.util.find_spec")
+    return Path(spec.origin).resolve()
+
+
+class _WarmCacheTracker:
+    """Track every PTX cubin key and AOT ``.so`` entry touched in persistent host caches during bundle build."""
+
+    def __init__(self, warm_home: Path, warm_ptx: Path) -> None:
+        self.warm_home = warm_home.resolve()
+        self.warm_ptx = warm_ptx.resolve()
+        self._lock = threading.Lock()
+        self._tls = threading.local()
+        self.ptx_keys: set[str] = set()
+        self.aot_entry_dirs: set[Path] = set()
+        self.aot_so_files: set[Path] = set()
+        self._orig_ptx: Any = None
+        self._orig_aot: Any = None
+        self._orig_bwd: Any = None
+        self._wrapped_ptx: Any = None
+        self._wrapped_aot: Any = None
+        self._wrapped_bwd: Any = None
+        self._ptx_mod: Any = None
+        self._aot_mod: Any = None
+        self._bwd_mod: Any = None
+
+    @contextlib.contextmanager
+    def scope(self):
+        """Capture per-thread artifact touches inside a nested task (thread-safe under concurrent builds)."""
+        rec: dict[str, set[Any]] = {"ptx": set(), "so": set()}
+        prev = getattr(self._tls, "scope", None)
+        self._tls.scope = rec
+        try:
+            yield rec
+        finally:
+            self._tls.scope = prev
+            if prev is not None:
+                prev["ptx"].update(rec["ptx"])
+                prev["so"].update(rec["so"])
+
+    def _record_ptx(self, ckey: str) -> None:
+        with self._lock:
+            self.ptx_keys.add(ckey)
+        sc = getattr(self._tls, "scope", None)
+        if sc is not None:
+            sc["ptx"].add(ckey)
+
+    def _record_aot_so(self, so_path: Path) -> None:
+        resolved = Path(so_path).resolve()
+        edir = resolved.parent
+        with self._lock:
+            self.aot_entry_dirs.add(edir)
+            self.aot_so_files.add(resolved)
+        sc = getattr(self._tls, "scope", None)
+        if sc is not None:
+            sc["so"].add(resolved)
+
+    def __enter__(self) -> Self:
+        import sleek.ptx as ptx_mod
+        import sleek.remote.aot_cache as aot_mod
+        import sleek.remote.attn_bwd as bwd_mod
+
+        self._ptx_mod = ptx_mod
+        self._aot_mod = aot_mod
+        self._bwd_mod = bwd_mod
+        orig_ptx = ptx_mod.compile_ptx_to_cubin
+        orig_aot = aot_mod.compile_program_aot
+        orig_bwd = bwd_mod.compile_attention_bwd_aot
+        self._orig_ptx = orig_ptx
+        self._orig_aot = orig_aot
+        self._orig_bwd = orig_bwd
+        tracker = self
+
+        def _tracked_ptx(
+            ptx_src: str,
+            target: str,
+            *,
+            allow_spill: bool = False,
+            acf_path: str | os.PathLike[str] | None = None,
+            lint: bool = False,
+            extra_flags: tuple[str, ...] = (),
+        ) -> tuple[bytes, dict[str, int]]:
+            eff_flags = tuple(str(f) for f in extra_flags)
+            _, acf_sha = ptx_mod.resolve_acf_provenance(acf_path)
+            parts: list[str] = [str(target)]
+            if acf_sha:
+                parts.append(acf_sha)
+            if eff_flags:
+                parts.append("\x1f".join(eff_flags))
+            parts.append(ptx_src)
+            ckey = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:24]
+            res = orig_ptx(
+                ptx_src,
+                target,
+                allow_spill=allow_spill,
+                acf_path=acf_path,
+                lint=lint,
+                extra_flags=extra_flags,
+            )
+            tracker._record_ptx(ckey)
+            return res
+
+        def _tracked_aot(*args: Any, **kwargs: Any) -> Any:
+            art = orig_aot(*args, **kwargs)
+            so_p = getattr(art, "so_path", None)
+            if so_p is not None:
+                tracker._record_aot_so(Path(so_p))
+            return art
+
+        def _tracked_bwd(*args: Any, **kwargs: Any) -> Any:
+            art = orig_bwd(*args, **kwargs)
+            stages = getattr(art, "stages", None)
+            if isinstance(stages, Mapping):
+                for st in stages.values():
+                    if isinstance(st, Mapping) and st.get("so_path"):
+                        tracker._record_aot_so(Path(st["so_path"]))
+            return art
+
+        self._wrapped_ptx = _tracked_ptx
+        self._wrapped_aot = _tracked_aot
+        self._wrapped_bwd = _tracked_bwd
+
+        ptx_mod.compile_ptx_to_cubin = _tracked_ptx  # type: ignore[assignment]
+        aot_mod.compile_program_aot = _tracked_aot  # type: ignore[assignment]
+        bwd_mod.compile_attention_bwd_aot = _tracked_bwd  # type: ignore[assignment]
+        for mod in list(sys.modules.values()):
+            md = getattr(mod, "__dict__", None)
+            if not isinstance(md, dict):
+                continue
+            if md.get("compile_ptx_to_cubin") is orig_ptx:
+                md["compile_ptx_to_cubin"] = _tracked_ptx
+            if md.get("compile_program_aot") is orig_aot:
+                md["compile_program_aot"] = _tracked_aot
+            if md.get("compile_attention_bwd_aot") is orig_bwd:
+                md["compile_attention_bwd_aot"] = _tracked_bwd
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._ptx_mod is not None and self._orig_ptx is not None:
+            self._ptx_mod.compile_ptx_to_cubin = self._orig_ptx
+        if self._aot_mod is not None and self._orig_aot is not None:
+            self._aot_mod.compile_program_aot = self._orig_aot
+        if self._bwd_mod is not None and self._orig_bwd is not None:
+            self._bwd_mod.compile_attention_bwd_aot = self._orig_bwd
+        for mod in list(sys.modules.values()):
+            md = getattr(mod, "__dict__", None)
+            if not isinstance(md, dict):
+                continue
+            if self._wrapped_ptx is not None and md.get("compile_ptx_to_cubin") is self._wrapped_ptx:
+                md["compile_ptx_to_cubin"] = self._orig_ptx
+            if self._wrapped_aot is not None and md.get("compile_program_aot") is self._wrapped_aot:
+                md["compile_program_aot"] = self._orig_aot
+            if self._wrapped_bwd is not None and md.get("compile_attention_bwd_aot") is self._wrapped_bwd:
+                md["compile_attention_bwd_aot"] = self._orig_bwd
+
+    def stage_into(self, ptx_dst: Path, sleek_home_dst: Path) -> tuple[int, int]:
+        """Hardlink/copy ONLY the tracked cubin + AOT entries from warm host caches into clean bundle dirs."""
+        ptx_dst.mkdir(parents=True, exist_ok=True)
+        sleek_home_dst.mkdir(parents=True, exist_ok=True)
+        n_cubins = 0
+        for ckey in sorted(self.ptx_keys):
+            src_bin = self.warm_ptx / f"{ckey}.cubin"
+            src_meta = self.warm_ptx / f"{ckey}.json"
+            if not (src_bin.is_file() and src_meta.is_file()):
+                raise FileNotFoundError(
+                    f"Tracked warm-cache PTX artifact missing: {src_bin} / {src_meta}"
+                )
+            _stage_file_hardlink_or_copy(src_bin, ptx_dst / src_bin.name)
+            _stage_file_hardlink_or_copy(src_meta, ptx_dst / src_meta.name)
+            n_cubins += 1
+
+        n_sos = 0
+        for edir in sorted(self.aot_entry_dirs):
+            if not edir.is_dir():
+                raise FileNotFoundError(f"Tracked warm-cache AOT entry missing: {edir}")
+            try:
+                rel = edir.relative_to(self.warm_home)
+            except ValueError:
+                rel = Path("cache") / "aot" / edir.parent.name / edir.name
+            dst_edir = sleek_home_dst / rel
+            dst_edir.mkdir(parents=True, exist_ok=True)
+            for fp in sorted(edir.iterdir()):
+                if not fp.is_file() or fp.name.endswith(".lock") or ".tmp." in fp.name:
+                    continue
+                _stage_file_hardlink_or_copy(fp, dst_edir / fp.name)
+                if fp.suffix == ".so":
+                    n_sos += 1
+        return n_cubins, n_sos
 
 
 def _round_2d_trunk_to_bf16_sd(sd_f32: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -225,6 +453,134 @@ def _assert_wte_pad_zero(
         "wte_live_bf16_pad_max_abs": live_pad_max,
         "wte_fp32_master_pad_max_abs": master_pad_max,
     }
+
+
+def _snapshot_trainer_checkpoint_payload(
+    trainer: Any,
+    *,
+    meta: Mapping[str, Any] | None = None,
+) -> dict[str, np.ndarray]:
+    """Snapshot GPU/CPU ``Trainer`` parameters + optimizer state to contiguous host arrays (schema v1)."""
+    has_gpu = any(not isinstance(v, np.ndarray) for v in trainer.params.values())
+    if has_gpu:
+        import sleek
+
+        sleek.cuda.synchronize()
+
+    payload: dict[str, np.ndarray] = {}
+    param_dtypes: dict[str, str] = {}
+    for nm, val in trainer.params.items():
+        if isinstance(val, np.ndarray):
+            arr = np.ascontiguousarray(val).copy()
+            dt_name = str(val.dtype.name)
+        else:
+            dt_name = str(val.dtype.name)
+            arr = np.ascontiguousarray(val.cpu().numpy()).copy()
+        payload[f"param.{nm}"] = arr
+        param_dtypes[nm] = dt_name
+
+    opt = getattr(trainer, "optimizer", None)
+    if opt is not None:
+        for k, v in opt.state_dict().items():
+            payload[f"opt.{k}"] = np.ascontiguousarray(v)
+
+    meta_doc = {
+        "schema": 1,
+        "param_dtypes": param_dtypes,
+        "has_optimizer": opt is not None,
+        "meta": dict(meta or {}),
+    }
+    payload["__meta_json__"] = np.frombuffer(
+        json.dumps(meta_doc, sort_keys=True).encode("utf-8"), dtype=np.uint8
+    ).copy()
+    return payload
+
+
+def _atomic_write_npz_payload(path: Path, payload: Mapping[str, np.ndarray]) -> Path:
+    """Atomically serialize a host-resident ``.npz`` payload with ``fsync`` + ``os.replace``."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with tmp.open("wb") as fh:
+            np.savez(fh, **payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, out_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return out_path
+
+
+class _AsyncCheckpointWriter:
+    """Single-slot non-blocking background writer for periodic ``.npz`` checkpoints + Modal Volume commits.
+
+    Snapshots tensors synchronously to host RAM on the GPU thread (preserving exact step state),
+    then offloads ``np.savez`` + ``fsync`` + ``os.replace`` + ``vol_commit_fn()`` to a dedicated
+    worker thread so GPU training resumes immediately. Bounded to at most one in-flight snapshot and
+    cleanly joins + propagates any error on ``wait()`` / ``close()``.
+    """
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self._enabled = bool(enabled)
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="GPT2-AsyncCkpt")
+            if self._enabled
+            else None
+        )
+        self._pending: concurrent.futures.Future[Path] | None = None
+
+    def wait(self) -> Path | None:
+        if self._pending is None:
+            return None
+        fut = self._pending
+        self._pending = None
+        return fut.result()
+
+    def submit_trainer(
+        self,
+        trainer: Any,
+        path: Path,
+        *,
+        meta: Mapping[str, Any] | None = None,
+        vol_commit_fn: Any | None = None,
+    ) -> None:
+        self.wait()
+        out_path = Path(path)
+        if not self._enabled or self._pool is None:
+            _atomic_save_trainer(trainer, out_path, meta=dict(meta or {}))
+            print(
+                f"  [CKPT SAVED] {out_path.name} ({out_path.stat().st_size / (1 << 20):.1f} MiB)",
+                flush=True,
+            )
+            if callable(vol_commit_fn):
+                vol_commit_fn()
+            return
+
+        payload = _snapshot_trainer_checkpoint_payload(trainer, meta=meta)
+
+        def _bg_write() -> Path:
+            t_w = time.perf_counter()
+            saved = _atomic_write_npz_payload(out_path, payload)
+            sz_mib = saved.stat().st_size / float(1 << 20)
+            if callable(vol_commit_fn):
+                vol_commit_fn()
+            print(
+                f"  [CKPT SAVED] {saved.name} ({sz_mib:.1f} MiB, async {time.perf_counter() - t_w:.2f}s)",
+                flush=True,
+            )
+            return saved
+
+        self._pending = self._pool.submit(_bg_write)
+
+    def close(self) -> None:
+        try:
+            self.wait()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
 
 
 def _atomic_save_trainer(
@@ -638,7 +994,12 @@ def build_bundle(
     extra_attn_matrix: Sequence[tuple[int | None, bool | None, bool]] = (),
     calibrate_shapes: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Offline CPU-only precompilation ($0.00) for GPT-2 124M + ZipSR-AdamW v4 + Exact FP32/BF16 Eval."""
+    """Offline CPU-only warm-cache parallel precompilation ($0.00) for GPT-2 124M + ZipSR-AdamW v4 + Eval.
+
+    Compiles into persistent locked host caches (``~/.cache/sleek`` & ``~/.cache/sleek/ptx_cubins``)
+    in parallel across CPU workers, then hardlinks/copies ONLY the exact manifest-referenced cubins
+    and AOT ``.so`` entries into a clean air-gapped ``bundle_dir``.
+    """
     t0 = time.perf_counter()
     if bundle_dir.exists():
         shutil.rmtree(bundle_dir)
@@ -648,317 +1009,445 @@ def build_bundle(
     ptx_cache.mkdir(parents=True, exist_ok=True)
     sleek_home.mkdir(parents=True, exist_ok=True)
 
+    warm_home, warm_ptx = _resolve_warm_cache_dirs()
+    saved_env = {
+        k: os.environ.get(k)
+        for k in (
+            "CUDA_VISIBLE_DEVICES",
+            "SLEEK_PTX_CUBIN_CACHE",
+            "SLEEK_HOME",
+            "SLEEK_TARGET",
+            "SLEEK_DSL_BLOCK",
+            "SLEEK_PTX_OFFLINE",
+            "SLEEK_AOT_OFFLINE",
+            "SLEEK_PRECOMPILED_ONLY",
+            "SLEEK_PTXAS_ACF",
+        )
+    }
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    os.environ["SLEEK_PTX_CUBIN_CACHE"] = str(ptx_cache)
-    os.environ["SLEEK_HOME"] = str(sleek_home)
+    os.environ["SLEEK_PTX_CUBIN_CACHE"] = str(warm_ptx)
+    os.environ["SLEEK_HOME"] = str(warm_home)
     os.environ["SLEEK_TARGET"] = str(model_target)
     os.environ["SLEEK_DSL_BLOCK"] = "torch"
     for unset_k in ("SLEEK_PTX_OFFLINE", "SLEEK_AOT_OFFLINE", "SLEEK_PRECOMPILED_ONLY", "SLEEK_PTXAS_ACF"):
         os.environ.pop(unset_k, None)
 
-    import eval_gpt2_124m_exact as ev_mod
-    import sleek._native as _native_mod
-    import sleek.autograd as ag
-    import sleek.ptx as _ptx_rt
-    import sleek_ptx as _sleek_ptx_mod
-    from gpt2_124m_sleek import (
-        GRAD_CLIP,
-        GPT2Config,
-        build_gpt2_124m_loss_fn,
-        gpt2_124m_batch_specs,
-        gpt2_124m_param_groups,
-        init_gpt2_124m_params,
-        make_gpt2_124m_static_inputs,
-    )
-    from zipsr_adamw import ZipSRAdamW
-
-    _clear_all_compile_caches()
-
-    arms_tuple = tuple(dict.fromkeys(str(a) for a in arms))
-    for a in arms_tuple:
-        if a not in ("bf16", "mxfp8_hybrid"):
-            raise ValueError(f"Unsupported arm {a!r}; expected 'bf16' or 'mxfp8_hybrid'")
-
-    if calibrate_shapes is None:
-        eff_cal_shapes: tuple[tuple[int, int], ...] = (
-            DEFAULT_B200_CALIBRATE_SHAPES if int(batch_size) * int(micro_steps) == 512 else ()
+    try:
+        import eval_gpt2_124m_exact as ev_mod
+        import sleek.autograd as ag
+        import sleek.ptx as _ptx_rt
+        import sleek_ptx as _sleek_ptx_mod
+        from gpt2_124m_sleek import (
+            GRAD_CLIP,
+            GPT2Config,
+            build_gpt2_124m_loss_fn,
+            gpt2_124m_batch_specs,
+            gpt2_124m_param_groups,
+            init_gpt2_124m_params,
+            make_gpt2_124m_static_inputs,
         )
-    else:
-        eff_cal_shapes = tuple((int(b), int(m)) for b, m in calibrate_shapes)
-    precompile_shapes = tuple(dict.fromkeys([(int(batch_size), int(micro_steps)), *eff_cal_shapes]))
+        from zipsr_adamw import ZipSRAdamW
 
-    arm_reports: dict[str, Any] = {}
-    for arm in arms_tuple:
-        t_arm = time.perf_counter()
-        cfg = GPT2Config(
-            precision_mode=arm,
-            chunk_size=int(chunk_size),
-            recompute_logits=bool(recompute_logits),
+        _clear_all_compile_caches()
+
+        arms_tuple = tuple(dict.fromkeys(str(a) for a in arms))
+        for a in arms_tuple:
+            if a not in ("bf16", "mxfp8_hybrid"):
+                raise ValueError(f"Unsupported arm {a!r}; expected 'bf16' or 'mxfp8_hybrid'")
+
+        if calibrate_shapes is None:
+            eff_cal_shapes: tuple[tuple[int, int], ...] = (
+                DEFAULT_B200_CALIBRATE_SHAPES if int(batch_size) * int(micro_steps) == 512 else ()
+            )
+        else:
+            eff_cal_shapes = tuple((int(b), int(m)) for b, m in calibrate_shapes)
+        precompile_shapes = tuple(dict.fromkeys([(int(batch_size), int(micro_steps)), *eff_cal_shapes]))
+        has_multi_micro = any(ms > 1 for _, ms in precompile_shapes)
+
+        # Trace AutogradSteps on CPU up front (fast pure-Python) so compilation can run concurrently!
+        arm_plans: dict[str, dict[str, Any]] = {}
+        for arm in arms_tuple:
+            cfg = GPT2Config(
+                precision_mode=arm,
+                chunk_size=int(chunk_size),
+                recompute_logits=bool(recompute_logits),
+            )
+            cpu_params = init_gpt2_124m_params(cfg, seed=42, device="cpu")
+            p_specs: dict[str, tuple[tuple[int, ...], str]] = {
+                nm: (tuple(int(d) for d in arr.shape), "bfloat16" if arr.dtype == np.uint16 else str(arr.dtype.name))
+                for nm, arr in cpu_params.items()
+            }
+            p_set = set(p_specs.keys())
+            pg = gpt2_124m_param_groups(cpu_params, emb_state_fp32=True, cautious_2d_only=True)
+            traced_shapes: list[tuple[int, int, Any]] = []
+            for sh_bs, sh_ms in precompile_shapes:
+                static_in = make_gpt2_124m_static_inputs(cfg, int(sh_bs), device="cpu")
+                s_specs = {
+                    nm: (tuple(int(d) for d in arr.shape), str(arr.dtype.name)) for nm, arr in static_in.items()
+                }
+                b_specs = gpt2_124m_batch_specs(cfg, int(sh_bs))
+                loss_fn = build_gpt2_124m_loss_fn(cfg, int(sh_bs))
+
+                # Match Trainer._bind_loss_fn argument ordering identically!
+                kw_names = [*b_specs.keys(), *s_specs.keys(), *p_specs.keys()]
+                all_specs = {**b_specs, **s_specs, **p_specs}
+                argnums = tuple(i for i, nm in enumerate(kw_names) if nm in p_set)
+
+                def _traced_loss(*args: Any, _fn=loss_fn, _names=kw_names) -> Any:
+                    return _fn(**dict(zip(_names, args, strict=True)))
+
+                train_step = ag.value_and_grad(
+                    _traced_loss,
+                    specs=all_specs,
+                    argnums=argnums,
+                    name=f"gpt2_124m_{arm}_bs{sh_bs}_train",
+                    optimize=True,
+                    act_grad_dtype="bfloat16",
+                )
+                traced_shapes.append((int(sh_bs), int(sh_ms), train_step))
+            arm_plans[arm] = {
+                "p_specs": p_specs,
+                "pg": pg,
+                "traced_shapes": traced_shapes,
+            }
+
+        eval_cfg = GPT2Config(
+            precision_mode="bf16",
+            chunk_size=int(val_chunk_size),
+            recompute_logits=True,
         )
-        cpu_params = init_gpt2_124m_params(cfg, seed=42, device="cpu")
-        p_specs: dict[str, tuple[tuple[int, ...], str]] = {
+        ev_params = init_gpt2_124m_params(eval_cfg, seed=0, device="cpu")
+        ev_p_specs = {
             nm: (tuple(int(d) for d in arr.shape), "bfloat16" if arr.dtype == np.uint16 else str(arr.dtype.name))
-            for nm, arr in cpu_params.items()
+            for nm, arr in ev_params.items()
         }
-        p_set = set(p_specs.keys())
+        ev_static = make_gpt2_124m_static_inputs(eval_cfg, int(val_batch_size), device="cpu")
+        ev_s_specs = {nm: (tuple(int(d) for d in arr.shape), str(arr.dtype.name)) for nm, arr in ev_static.items()}
+        ev_b_specs = gpt2_124m_batch_specs(eval_cfg, int(val_batch_size))
+        ev_all_specs = {**ev_p_specs, **ev_s_specs, **ev_b_specs}
+        ev_loss_fn = build_gpt2_124m_loss_fn(eval_cfg, int(val_batch_size))
+        ev_step = ag.value_and_grad(
+            lambda *vs: ev_loss_fn(**{v.name: v for v in vs}),
+            specs=ev_all_specs,
+            argnums=(),
+            optimize=True,
+            act_grad_dtype="bfloat16",
+        )
 
-        grad_specs: dict[str, tuple[tuple[int, ...], str]] | None = None
-        shape_reports: list[dict[str, Any]] = []
-        for shape_idx, (sh_bs, sh_ms) in enumerate(precompile_shapes):
-            so_before = len(list(sleek_home.rglob("*.so")))
-            cubin_before = len(list(ptx_cache.rglob("*.cubin")))
-            static_in = make_gpt2_124m_static_inputs(cfg, int(sh_bs), device="cpu")
-            s_specs = {nm: (tuple(int(d) for d in arr.shape), str(arr.dtype.name)) for nm, arr in static_in.items()}
-            b_specs = gpt2_124m_batch_specs(cfg, int(sh_bs))
-            loss_fn = build_gpt2_124m_loss_fn(cfg, int(sh_bs))
+        arm_reports: dict[str, Any] = {}
+        fp32_eval_rep: dict[str, dict[str, dict[str, int]]] = {}
+        workers = _bundle_max_workers()
 
-            # Match Trainer._bind_loss_fn argument ordering identically!
-            kw_names = [*b_specs.keys(), *s_specs.keys(), *p_specs.keys()]
-            all_specs = {**b_specs, **s_specs, **p_specs}
-            argnums = tuple(i for i, nm in enumerate(kw_names) if nm in p_set)
+        with _WarmCacheTracker(warm_home, warm_ptx) as tracker:
 
-            def _traced_loss(*args: Any, _fn=loss_fn, _names=kw_names) -> Any:
-                return _fn(**dict(zip(_names, args, strict=True)))
-
-            train_step = ag.value_and_grad(
-                _traced_loss,
-                specs=all_specs,
-                argnums=argnums,
-                name=f"gpt2_124m_{arm}_bs{sh_bs}_train",
-                optimize=True,
-                act_grad_dtype="bfloat16",
-            )
-            cur_grad_specs = train_step.precompile(
-                target=str(model_target),
-                micro_steps=int(sh_ms),
-                allow_spill=False,
-                enable_pdl=bool(enable_pdl),
-                attn_nondet_dq=bool(attn_nondet_dq),
-                attn_fwd_cta_group=attn_fwd_cta_group,
-                attn_bwd_persistent=attn_bwd_persistent,
-            )
-            if shape_idx == 0:
-                grad_specs = cur_grad_specs
-                for ex_cg, ex_pers, ex_nd in extra_attn_matrix:
-                    if (ex_cg, ex_pers, bool(ex_nd)) == (
-                        attn_fwd_cta_group,
-                        attn_bwd_persistent,
-                        bool(attn_nondet_dq),
-                    ):
-                        continue
-                    train_step.precompile(
+            def _precompile_one_shape(
+                train_step: Any,
+                sh_bs: int,
+                sh_ms: int,
+                *,
+                include_extra_matrix: bool,
+            ) -> tuple[dict[str, tuple[tuple[int, ...], str]], dict[str, Any]]:
+                with tracker.scope() as sc:
+                    cur_grad_specs = train_step.precompile(
                         target=str(model_target),
                         micro_steps=int(sh_ms),
                         allow_spill=False,
                         enable_pdl=bool(enable_pdl),
-                        attn_nondet_dq=bool(ex_nd),
-                        attn_fwd_cta_group=ex_cg,
-                        attn_bwd_persistent=ex_pers,
+                        attn_nondet_dq=bool(attn_nondet_dq),
+                        attn_fwd_cta_group=attn_fwd_cta_group,
+                        attn_bwd_persistent=attn_bwd_persistent,
                     )
-            shape_reports.append(
-                {
+                    if include_extra_matrix:
+                        for ex_cg, ex_pers, ex_nd in extra_attn_matrix:
+                            if (ex_cg, ex_pers, bool(ex_nd)) == (
+                                attn_fwd_cta_group,
+                                attn_bwd_persistent,
+                                bool(attn_nondet_dq),
+                            ):
+                                continue
+                            train_step.precompile(
+                                target=str(model_target),
+                                micro_steps=int(sh_ms),
+                                allow_spill=False,
+                                enable_pdl=bool(enable_pdl),
+                                attn_nondet_dq=bool(ex_nd),
+                                attn_fwd_cta_group=ex_cg,
+                                attn_bwd_persistent=ex_pers,
+                            )
+                return cur_grad_specs, {
                     "batch_size": int(sh_bs),
                     "micro_steps": int(sh_ms),
-                    "new_aot_so": len(list(sleek_home.rglob("*.so"))) - so_before,
-                    "new_cubins": len(list(ptx_cache.rglob("*.cubin"))) - cubin_before,
+                    "so_set": set(sc["so"]),
+                    "ptx_set": set(sc["ptx"]),
                 }
-            )
-        assert grad_specs is not None
 
-        # Precompile ZipSR-AdamW v4 on zipsr_target (sm_100a for HW cvt.rs.bf16x2.f32)
-        # Note: when micro_steps > 1, Trainer accumulates gradients in FP32 accum_views!
-        opt_grad_specs = (
-            {nm: (sh, "float32") for nm, (sh, _dt) in grad_specs.items()}
-            if any(ms > 1 for _, ms in precompile_shapes)
-            else grad_specs
+            def _precompile_zipsr_for_arm(
+                arm: str,
+                p_specs: dict[str, tuple[tuple[int, ...], str]],
+                opt_grad_specs: dict[str, tuple[tuple[int, ...], str]],
+                pg: Mapping[str, Any],
+            ) -> tuple[int, bool, int]:
+                zc = ZipSRAdamW.precompile_kernels(
+                    p_specs,
+                    opt_grad_specs,
+                    target=str(zipsr_target),
+                    max_grad_norm=GRAD_CLIP,
+                    mode="zipsr",
+                    weight_mode="bf16_sr_noeco",
+                    allow_tail_kahan=True,
+                    stochastic_rounding=True,
+                    use_cautious=bool(pg["use_cautious"]),
+                    cautious_mode=str(pg["cautious_mode"]),
+                    cautious_2d_only=bool(pg["cautious_2d_only"]),
+                    cautious_exempt_tokens=tuple(pg["cautious_exempt_tokens"]),
+                    fp32_param_names=pg["fp32_param_names"],
+                    promote_native_fp32=bool(pg["promote_native_fp32"]),
+                    param_wd_scales=pg["param_wd_scales"],
+                    use_hw_cvt_rs=None,
+                    allow_spill=False,
+                    kernel_version="v4",
+                    use_pdl=bool(enable_pdl),
+                )
+                max_stack = 0
+                has_hw_cvt_rs = False
+                for val in zc.values():
+                    if isinstance(val, tuple) and len(val) == 4 and isinstance(val[2], dict):
+                        st_dict = val[2]
+                        max_stack = max(max_stack, int(st_dict.get("stack_bytes", 0)))
+                        if int(st_dict.get("spill_stores", 0)) != 0 or int(st_dict.get("spill_loads", 0)) != 0:
+                            raise RuntimeError(f"Spill detected in ZipSR {arm}@{zipsr_target}: {st_dict}")
+                        if isinstance(val[3], str) and "cvt.rs.bf16x2.f32" in val[3]:
+                            has_hw_cvt_rs = True
+                if max_stack != 0:
+                    raise RuntimeError(f"Stack bytes > 0 in ZipSR {arm}@{zipsr_target}: {max_stack}")
+                expect_hw = str(zipsr_target) in ("sm_100a", "sm_103a")
+                if expect_hw and not has_hw_cvt_rs:
+                    raise RuntimeError(f"Expected native cvt.rs.bf16x2.f32 in ZipSR {arm}@{zipsr_target}")
+                return len(zc), has_hw_cvt_rs, max_stack
+
+            def _precompile_fw_val() -> float:
+                t_fw = time.perf_counter()
+                ev_step.precompile(
+                    target=str(model_target),
+                    micro_steps=1,
+                    allow_spill=False,
+                    enable_pdl=bool(enable_pdl),
+                )
+                return time.perf_counter() - t_fw
+
+            def _precompile_fp32_eval() -> tuple[dict[str, dict[str, dict[str, int]]], float]:
+                t_fp32 = time.perf_counter()
+                rep = ev_mod.verify_all_kernels_compile((str(model_target),))
+                for kname, st_dict in rep[str(model_target)].items():
+                    if int(st_dict.get("stack_bytes", 0)) != 0:
+                        raise RuntimeError(f"Spill detected in exact FP32 eval kernel {kname}@{model_target}: {st_dict}")
+                return rep, time.perf_counter() - t_fp32
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, workers)) as pool:
+                fp32_fut = pool.submit(_precompile_fp32_eval)
+
+                arm_t0: dict[str, float] = {}
+                primary_shape_futs: dict[str, concurrent.futures.Future[Any]] = {}
+                zipsr_futs: dict[str, concurrent.futures.Future[tuple[int, bool, int]]] = {}
+
+                # Launch primary shape (shape_idx == 0) per arm concurrently with ZipSR + FP32 eval.
+                # Secondary calibrate shapes & forward-only eval (different BS) run right after primary
+                # shape populates _GLOBAL_AUTOGRAD_KERNEL_CACHE so dynamic-shape AOT .so hashes stay
+                # 100% deduplicated (zero duplicate M-baked .so entries!).
+                for arm in arms_tuple:
+                    arm_t0[arm] = time.perf_counter()
+                    ap = arm_plans[arm]
+                    sh_bs0, sh_ms0, train_step0 = ap["traced_shapes"][0]
+                    primary_shape_futs[arm] = pool.submit(
+                        _precompile_one_shape,
+                        train_step0,
+                        sh_bs0,
+                        sh_ms0,
+                        include_extra_matrix=True,
+                    )
+                    if has_multi_micro:
+                        # Trainer accumulates gradients in FP32 accum_views when micro_steps > 1
+                        opt_grad_specs = {nm: (sh, "float32") for nm, (sh, _dt) in ap["p_specs"].items()}
+                        zipsr_futs[arm] = pool.submit(
+                            _precompile_zipsr_for_arm,
+                            arm,
+                            ap["p_specs"],
+                            opt_grad_specs,
+                            ap["pg"],
+                        )
+
+                seen_so: set[Path] = set()
+                seen_ptx: set[str] = set()
+                for arm in arms_tuple:
+                    ap = arm_plans[arm]
+                    grad_specs, sh0_raw = primary_shape_futs[arm].result()
+                    shape_reports: list[dict[str, Any]] = []
+                    new_so0 = sh0_raw["so_set"] - seen_so
+                    new_ptx0 = sh0_raw["ptx_set"] - seen_ptx
+                    seen_so.update(sh0_raw["so_set"])
+                    seen_ptx.update(sh0_raw["ptx_set"])
+                    shape_reports.append(
+                        {
+                            "batch_size": sh0_raw["batch_size"],
+                            "micro_steps": sh0_raw["micro_steps"],
+                            "new_aot_so": len(new_so0),
+                            "new_cubins": len(new_ptx0),
+                        }
+                    )
+                    for sh_bs, sh_ms, train_step in ap["traced_shapes"][1:]:
+                        _, sh_raw = _precompile_one_shape(
+                            train_step,
+                            sh_bs,
+                            sh_ms,
+                            include_extra_matrix=False,
+                        )
+                        new_so = sh_raw["so_set"] - seen_so
+                        new_ptx = sh_raw["ptx_set"] - seen_ptx
+                        seen_so.update(sh_raw["so_set"])
+                        seen_ptx.update(sh_raw["ptx_set"])
+                        shape_reports.append(
+                            {
+                                "batch_size": sh_raw["batch_size"],
+                                "micro_steps": sh_raw["micro_steps"],
+                                "new_aot_so": len(new_so),
+                                "new_cubins": len(new_ptx),
+                            }
+                        )
+                    if arm in zipsr_futs:
+                        n_zc, has_hw_cvt_rs, max_stack = zipsr_futs[arm].result()
+                    else:
+                        n_zc, has_hw_cvt_rs, max_stack = _precompile_zipsr_for_arm(
+                            arm, ap["p_specs"], grad_specs, ap["pg"]
+                        )
+
+                    arm_elapsed = round(time.perf_counter() - arm_t0[arm], 2)
+                    arm_reports[arm] = {
+                        "model_target": str(model_target),
+                        "zipsr_target": str(zipsr_target),
+                        "zipsr_kernels": n_zc,
+                        "hw_cvt_rs_active": has_hw_cvt_rs,
+                        "max_stack_bytes": max_stack,
+                        "precompiled_shapes": shape_reports,
+                        "elapsed_s": arm_elapsed,
+                    }
+                    sh_summary = ", ".join(
+                        f"{r['batch_size']}x{r['micro_steps']}(+{r['new_aot_so']}so)" for r in shape_reports
+                    )
+                    print(
+                        f"  [PRECOMPILE {arm:12s}] model={model_target} zipsr={zipsr_target} "
+                        f"cvt.rs={has_hw_cvt_rs} stack=0B shapes=[{sh_summary}] ({arm_elapsed}s)",
+                        flush=True,
+                    )
+
+                fw_dt = _precompile_fw_val()
+                print(
+                    f"  [PRECOMPILE fw_val_bf16 ] bs={val_batch_size} cs={val_chunk_size} ({fw_dt:.2f}s)",
+                    flush=True,
+                )
+                fp32_eval_rep, fp32_dt = fp32_fut.result()
+                print(
+                    f"  [PRECOMPILE exact_fp32  ] 7 PTX kernels @ {model_target} stack=0B ({fp32_dt:.2f}s)",
+                    flush=True,
+                )
+
+            # Stage ONLY the exact manifest-referenced cubins and AOT .so entries into clean bundle_dir
+            n_cubins, n_sos = tracker.stage_into(ptx_cache, sleek_home)
+
+        # Pack kernel caches into a single tarball for fast Modal image layering
+        cache_tar = bundle_dir / "kernel_cache.tar.gz"
+        with tarfile.open(cache_tar, "w:gz") as tf:
+            tf.add(ptx_cache, arcname="ptx_cache")
+            tf.add(sleek_home, arcname="sleek_home")
+
+        # Stage dereferenced sleek + compiled _native*.so + sleek_ptx + libcute_dsl_runtime.so + experiment modules
+        pkg_dir = bundle_dir / "pkg"
+        sleek_src = Path(_ptx_rt.__file__).resolve().parent
+        shutil.copytree(
+            sleek_src,
+            pkg_dir / "sleek",
+            symlinks=False,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_dev"),
         )
-        pg = gpt2_124m_param_groups(cpu_params, emb_state_fp32=True, cautious_2d_only=True)
-        zc = ZipSRAdamW.precompile_kernels(
-            p_specs,
-            opt_grad_specs,
-            target=str(zipsr_target),
-            max_grad_norm=GRAD_CLIP,
-            mode="zipsr",
-            weight_mode="bf16_sr_noeco",
-            allow_tail_kahan=True,
-            stochastic_rounding=True,
-            use_cautious=bool(pg["use_cautious"]),
-            cautious_mode=str(pg["cautious_mode"]),
-            cautious_2d_only=bool(pg["cautious_2d_only"]),
-            cautious_exempt_tokens=tuple(pg["cautious_exempt_tokens"]),
-            fp32_param_names=pg["fp32_param_names"],
-            promote_native_fp32=bool(pg["promote_native_fp32"]),
-            param_wd_scales=pg["param_wd_scales"],
-            use_hw_cvt_rs=None,
-            allow_spill=False,
-            kernel_version="v4",
-            use_pdl=bool(enable_pdl),
+        native_so = _find_sleek_native_so_path()
+        shutil.copy2(native_so, pkg_dir / "sleek" / native_so.name)
+        ptx_src = Path(_sleek_ptx_mod.__file__).resolve().parent
+        shutil.copytree(
+            ptx_src,
+            pkg_dir / "sleek_ptx",
+            symlinks=False,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
 
-        max_stack = 0
-        has_hw_cvt_rs = False
-        for val in zc.values():
-            if isinstance(val, tuple) and len(val) == 4 and isinstance(val[2], dict):
-                st_dict = val[2]
-                max_stack = max(max_stack, int(st_dict.get("stack_bytes", 0)))
-                if int(st_dict.get("spill_stores", 0)) != 0 or int(st_dict.get("spill_loads", 0)) != 0:
-                    raise RuntimeError(f"Spill detected in ZipSR {arm}@{zipsr_target}: {st_dict}")
-                if isinstance(val[3], str) and "cvt.rs.bf16x2.f32" in val[3]:
-                    has_hw_cvt_rs = True
-        if max_stack != 0:
-            raise RuntimeError(f"Stack bytes > 0 in ZipSR {arm}@{zipsr_target}: {max_stack}")
-        expect_hw = str(zipsr_target) in ("sm_100a", "sm_103a")
-        if expect_hw and not has_hw_cvt_rs:
-            raise RuntimeError(f"Expected native cvt.rs.bf16x2.f32 in ZipSR {arm}@{zipsr_target}")
+        lib_dir = bundle_dir / "lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_find_cutlass_runtime_lib(), lib_dir / "libcute_dsl_runtime.so")
 
-        arm_reports[arm] = {
+        exp_dir = bundle_dir / "exp"
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        for fn in (
+            "zipsr_adamw.py",
+            "zipsr_v4_ext_ptx.py",
+            "host_polyak_ema.py",
+            "gpt2_124m_sleek.py",
+            "eval_gpt2_124m_exact.py",
+            "run_modal_gpt2_124m_wsd_4k.py",
+        ):
+            shutil.copy2(HERE / fn, exp_dir / fn)
+
+        meta: dict[str, Any] = {
+            "schema_version": "sleek_gpt2_124m_wsd_bundle.v1",
+            "built_utc": _now_utc_iso(),
+            "arms": list(arms_tuple),
             "model_target": str(model_target),
             "zipsr_target": str(zipsr_target),
-            "zipsr_kernels": len(zc),
-            "hw_cvt_rs_active": has_hw_cvt_rs,
-            "max_stack_bytes": max_stack,
-            "precompiled_shapes": shape_reports,
-            "elapsed_s": round(time.perf_counter() - t_arm, 2),
+            "dsl_version": _detect_dsl_version(),
+            "batch_size": int(batch_size),
+            "micro_steps": int(micro_steps),
+            "calibrate_shapes": [[int(b), int(m)] for b, m in precompile_shapes],
+            "chunk_size": int(chunk_size),
+            "recompute_logits": bool(recompute_logits),
+            "val_batch_size": int(val_batch_size),
+            "val_chunk_size": int(val_chunk_size),
+            "enable_pdl": bool(enable_pdl),
+            "attn_nondet_dq": bool(attn_nondet_dq),
+            "attn_fwd_cta_group": (None if attn_fwd_cta_group is None else int(attn_fwd_cta_group)),
+            "attn_bwd_persistent": (None if attn_bwd_persistent is None else bool(attn_bwd_persistent)),
+            "attn_matrix": [
+                [
+                    (None if cg is None else int(cg)),
+                    (None if ps is None else bool(ps)),
+                    bool(nd),
+                ]
+                for cg, ps, nd in dict.fromkeys(
+                    [
+                        (attn_fwd_cta_group, attn_bwd_persistent, bool(attn_nondet_dq)),
+                        *[(cg, ps, bool(nd)) for cg, ps, nd in extra_attn_matrix],
+                    ]
+                )
+            ],
+            "cubin_files": n_cubins,
+            "aot_so_files": n_sos,
+            "cache_tar_mib": round(cache_tar.stat().st_size / float(1 << 20), 2),
+            "arm_reports": arm_reports,
+            "fp32_eval_kernels": fp32_eval_rep[str(model_target)],
+            "build_wall_s": round(time.perf_counter() - t0, 2),
         }
-        sh_summary = ", ".join(f"{r['batch_size']}x{r['micro_steps']}(+{r['new_aot_so']}so)" for r in shape_reports)
+        _atomic_write_json(bundle_dir / "bundle_meta.json", meta)
+        # Remove unpacked cache dirs after tarring to keep bundle compact
+        shutil.rmtree(ptx_cache)
+        shutil.rmtree(sleek_home)
         print(
-            f"  [PRECOMPILE {arm:12s}] model={model_target} zipsr={zipsr_target} "
-            f"cvt.rs={has_hw_cvt_rs} stack=0B shapes=[{sh_summary}] ({arm_reports[arm]['elapsed_s']}s)",
+            f"Built GPT-2 124M bundle -> {bundle_dir} "
+            f"({n_cubins} cubins, {n_sos} AOT .so, cache={meta['cache_tar_mib']} MiB, wall={meta['build_wall_s']}s)",
             flush=True,
         )
-
-    # Precompile forward-only FineWebValEvaluator (BF16, argnums=())
-    t_fw = time.perf_counter()
-    eval_cfg = GPT2Config(
-        precision_mode="bf16",
-        chunk_size=int(val_chunk_size),
-        recompute_logits=True,
-    )
-    ev_params = init_gpt2_124m_params(eval_cfg, seed=0, device="cpu")
-    ev_p_specs = {
-        nm: (tuple(int(d) for d in arr.shape), "bfloat16" if arr.dtype == np.uint16 else str(arr.dtype.name))
-        for nm, arr in ev_params.items()
-    }
-    ev_static = make_gpt2_124m_static_inputs(eval_cfg, int(val_batch_size), device="cpu")
-    ev_s_specs = {nm: (tuple(int(d) for d in arr.shape), str(arr.dtype.name)) for nm, arr in ev_static.items()}
-    ev_b_specs = gpt2_124m_batch_specs(eval_cfg, int(val_batch_size))
-    ev_all_specs = {**ev_p_specs, **ev_s_specs, **ev_b_specs}
-    ev_loss_fn = build_gpt2_124m_loss_fn(eval_cfg, int(val_batch_size))
-    ev_step = ag.value_and_grad(
-        lambda *vs: ev_loss_fn(**{v.name: v for v in vs}),
-        specs=ev_all_specs,
-        argnums=(),
-        optimize=True,
-        act_grad_dtype="bfloat16",
-    )
-    ev_step.precompile(target=str(model_target), micro_steps=1, allow_spill=False, enable_pdl=bool(enable_pdl))
-    print(
-        f"  [PRECOMPILE fw_val_bf16 ] bs={val_batch_size} cs={val_chunk_size} ({time.perf_counter() - t_fw:.2f}s)",
-        flush=True,
-    )
-
-    # Precompile all 7 exact IEEE-754 FP32 evaluator pure-PTX kernels (0 B spills)
-    t_fp32 = time.perf_counter()
-    fp32_eval_rep = ev_mod.verify_all_kernels_compile((str(model_target),))
-    for kname, st_dict in fp32_eval_rep[str(model_target)].items():
-        if int(st_dict.get("stack_bytes", 0)) != 0:
-            raise RuntimeError(f"Spill detected in exact FP32 eval kernel {kname}@{model_target}: {st_dict}")
-    print(
-        f"  [PRECOMPILE exact_fp32  ] 7 PTX kernels @ {model_target} stack=0B ({time.perf_counter() - t_fp32:.2f}s)",
-        flush=True,
-    )
-
-    # Pack kernel caches into a single tarball for fast Modal image layering
-    cache_tar = bundle_dir / "kernel_cache.tar.gz"
-    with tarfile.open(cache_tar, "w:gz") as tf:
-        tf.add(ptx_cache, arcname="ptx_cache")
-        tf.add(sleek_home, arcname="sleek_home")
-
-    # Stage dereferenced sleek + compiled _native*.so + sleek_ptx + libcute_dsl_runtime.so + experiment modules
-    pkg_dir = bundle_dir / "pkg"
-    sleek_src = Path(_ptx_rt.__file__).resolve().parent
-    shutil.copytree(
-        sleek_src,
-        pkg_dir / "sleek",
-        symlinks=False,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_dev"),
-    )
-    native_so = Path(_native_mod.__file__).resolve()
-    shutil.copy2(native_so, pkg_dir / "sleek" / native_so.name)
-    ptx_src = Path(_sleek_ptx_mod.__file__).resolve().parent
-    shutil.copytree(
-        ptx_src,
-        pkg_dir / "sleek_ptx",
-        symlinks=False,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-
-    lib_dir = bundle_dir / "lib"
-    lib_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(_find_cutlass_runtime_lib(), lib_dir / "libcute_dsl_runtime.so")
-
-    exp_dir = bundle_dir / "exp"
-    exp_dir.mkdir(parents=True, exist_ok=True)
-    for fn in (
-        "zipsr_adamw.py",
-        "zipsr_v4_ext_ptx.py",
-        "host_polyak_ema.py",
-        "gpt2_124m_sleek.py",
-        "eval_gpt2_124m_exact.py",
-        "run_modal_gpt2_124m_wsd_4k.py",
-    ):
-        shutil.copy2(HERE / fn, exp_dir / fn)
-
-    n_cubins = len(list(ptx_cache.rglob("*.cubin")))
-    n_sos = len(list(sleek_home.rglob("*.so")))
-    meta: dict[str, Any] = {
-        "schema_version": "sleek_gpt2_124m_wsd_bundle.v1",
-        "built_utc": _now_utc_iso(),
-        "arms": list(arms_tuple),
-        "model_target": str(model_target),
-        "zipsr_target": str(zipsr_target),
-        "dsl_version": _detect_dsl_version(),
-        "batch_size": int(batch_size),
-        "micro_steps": int(micro_steps),
-        "calibrate_shapes": [[int(b), int(m)] for b, m in precompile_shapes],
-        "chunk_size": int(chunk_size),
-        "recompute_logits": bool(recompute_logits),
-        "val_batch_size": int(val_batch_size),
-        "val_chunk_size": int(val_chunk_size),
-        "enable_pdl": bool(enable_pdl),
-        "attn_nondet_dq": bool(attn_nondet_dq),
-        "attn_fwd_cta_group": (None if attn_fwd_cta_group is None else int(attn_fwd_cta_group)),
-        "attn_bwd_persistent": (None if attn_bwd_persistent is None else bool(attn_bwd_persistent)),
-        "attn_matrix": [
-            [
-                (None if cg is None else int(cg)),
-                (None if ps is None else bool(ps)),
-                bool(nd),
-            ]
-            for cg, ps, nd in dict.fromkeys(
-                [
-                    (attn_fwd_cta_group, attn_bwd_persistent, bool(attn_nondet_dq)),
-                    *[(cg, ps, bool(nd)) for cg, ps, nd in extra_attn_matrix],
-                ]
-            )
-        ],
-        "cubin_files": n_cubins,
-        "aot_so_files": n_sos,
-        "cache_tar_mib": round(cache_tar.stat().st_size / float(1 << 20), 2),
-        "arm_reports": arm_reports,
-        "fp32_eval_kernels": fp32_eval_rep[str(model_target)],
-        "build_wall_s": round(time.perf_counter() - t0, 2),
-    }
-    _atomic_write_json(bundle_dir / "bundle_meta.json", meta)
-    # Remove unpacked cache dirs after tarring to keep bundle compact
-    shutil.rmtree(ptx_cache)
-    shutil.rmtree(sleek_home)
-    print(
-        f"Built GPT-2 124M bundle -> {bundle_dir} "
-        f"({n_cubins} cubins, {n_sos} AOT .so, cache={meta['cache_tar_mib']} MiB, wall={meta['build_wall_s']}s)",
-        flush=True,
-    )
-    return meta
+        return meta
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # --------------------------------------------------------------------------- Stage 2: Air-Gapped GPU Worker
@@ -1077,6 +1566,7 @@ def _train_arm_wsd(
     wt103_bs: int,
     lm_head_chunk_tokens: int | None = None,
     vol_commit_fn: Any | None = None,
+    async_ckpt: bool = True,
 ) -> dict[str, Any]:
     """Execute shared-trunk WSD + forked C0/C1 (SR ± EMA) & C2/C3 (Tail-Kahan ± EMA) for one precision arm."""
     import sleek
@@ -1323,6 +1813,8 @@ def _train_arm_wsd(
         saved_ema_ckpts: dict[str, str] = {}
         ema_midpoint = (start_step + end_step) // 2
 
+        ckpt_writer = _AsyncCheckpointWriter(enabled=bool(async_ckpt))
+
         try:
             for expected_step in range(start_step, end_step + 1):
                 step_num, batches, r_state = prefetch.next_step()
@@ -1392,16 +1884,15 @@ def _train_arm_wsd(
                         flush=True,
                     )
 
-                # Periodic atomic trunk checkpointing + immediate volume commit
+                # Periodic atomic trunk checkpointing + volume commit (offloaded asynchronously to background thread)
                 if (
                     periodic_ckpt_every > 0
                     and periodic_ckpt_prefix is not None
                     and step_num % periodic_ckpt_every == 0
                     and step_num < end_step
                 ):
-                    sleek.cuda.synchronize()
                     p_ckpt = out_root / f"{periodic_ckpt_prefix}_s{step_num:04d}.npz"
-                    _atomic_save_trainer(
+                    ckpt_writer.submit_trainer(
                         trainer,
                         p_ckpt,
                         meta={
@@ -1411,13 +1902,8 @@ def _train_arm_wsd(
                             "reader_state": last_reader_state,
                             "seed": int(seed),
                         },
+                        vol_commit_fn=vol_commit_fn,
                     )
-                    print(
-                        f"  [CKPT SAVED] {p_ckpt.name} ({p_ckpt.stat().st_size / (1 << 20):.1f} MiB)",
-                        flush=True,
-                    )
-                    if callable(vol_commit_fn):
-                        vol_commit_fn()
 
                 if step_num in seg_eval_steps:
                     sleek.cuda.synchronize()
@@ -1497,6 +1983,7 @@ def _train_arm_wsd(
                 ema_pw.close()
             if ema_ed is not None:
                 ema_ed.close()
+            ckpt_writer.close()
 
         sleek.cuda.synchronize()
         reader.load_state_dict(last_reader_state)

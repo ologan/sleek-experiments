@@ -831,28 +831,35 @@ def train_one_run(
                     sleek.cuda.synchronize()
                     t_steady_0 = time.perf_counter()
 
+                want_print = (not cpu_smoke) and (step_idx in (0, 250, 500, 1000, 2000, 3000, 4500, n_steps - 1))
+                need_log = bool(
+                    want_grad or want_print or cpu_smoke or step_idx in (0, n_steps - 1) or (step_idx % 50 == 0)
+                )
                 t_s0 = time.perf_counter()
-                loss_val = float(trainer.step(batch_np))
+                loss_opt = trainer.step(batch_np, return_loss=need_log)
                 dt_step = time.perf_counter() - t_s0
                 train_wall_s += dt_step
 
                 total_train_bytes += int(packed.n_raw_bytes)
                 total_span_bytes += int(packed.n_span_bytes)
 
-                if not math.isfinite(loss_val):
-                    nan_count += 1
-                else:
-                    if first_loss is None:
-                        first_loss = loss_val
-                    last_loss = loss_val
-                    if prev_loss is not None:
-                        jump = loss_val - prev_loss
-                        max_loss_jump = max(max_loss_jump, jump)
-                        if jump > 0.5:
-                            num_loss_spikes += 1
-                    prev_loss = loss_val
+                loss_val: float | None = float(loss_opt) if loss_opt is not None else None
+                if loss_val is not None:
+                    if not math.isfinite(loss_val):
+                        nan_count += 1
+                    else:
+                        if first_loss is None:
+                            first_loss = loss_val
+                        last_loss = loss_val
+                        if prev_loss is not None:
+                            jump = loss_val - prev_loss
+                            max_loss_jump = max(max_loss_jump, jump)
+                            if jump > 0.5:
+                                num_loss_spikes += 1
+                        prev_loss = loss_val
 
                 if want_grad:
+                    assert loss_val is not None
                     snap = _extract_grad_snapshot(
                         trainer,
                         batch_np,
@@ -873,7 +880,8 @@ def train_one_run(
                             f"bytes={total_train_bytes:,} total_L2={snap['total_l2']:.4f}",
                             flush=True,
                         )
-                elif (not cpu_smoke) and (step_idx in (0, 250, 500, 1000, 2000, 3000, 4500, n_steps - 1)):
+                elif want_print:
+                    assert loss_val is not None
                     print(
                         f"  [{run_id}] step={step_idx:4d}/{n_steps} loss={loss_val:.4f} "
                         f"bytes={total_train_bytes:,}",

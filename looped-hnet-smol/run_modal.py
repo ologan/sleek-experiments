@@ -53,6 +53,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import ctypes
 import datetime as dt_mod
@@ -76,7 +77,7 @@ import time
 import traceback
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 
@@ -745,14 +746,206 @@ def _stage_corpora_slices(
 
 
 def _clear_sleek_compile_caches() -> None:
-    """Clear in-memory cubin/LRU caches via public APIs so every precompiled kernel hits the bundle cache."""
+    """Clear in-memory caches via public APIs so every precompiled kernel is tracked for clean bundle staging."""
     import sleek.autograd as ag
-    import sleek.ptx as ptx_rt
 
     ag.clear_autograd_kernel_cache()
-    cubin_mem = getattr(ptx_rt, "_CUBIN_MEM_CACHE", None)
-    if isinstance(cubin_mem, dict):
-        cubin_mem.clear()
+
+
+def _resolve_warm_cache_dirs() -> tuple[Path, Path]:
+    """Return persistent host ``(sleek_home, ptx_cubin_cache)`` directories without wiping them."""
+    raw_home = os.environ.get("SLEEK_HOME", "").strip()
+    warm_home = Path(raw_home).expanduser().resolve() if raw_home else (Path.home() / ".cache" / "sleek").resolve()
+    raw_ptx = os.environ.get("SLEEK_PTX_CUBIN_CACHE", "").strip()
+    if raw_ptx and raw_ptx.lower() not in ("0", "off", "none", "false", "no"):
+        warm_ptx = Path(raw_ptx).expanduser().resolve()
+    else:
+        base = os.environ.get("SLEEK_CACHE_DIR", "").strip() or str(warm_home)
+        warm_ptx = (Path(base).expanduser().resolve() / "ptx_cubins").resolve()
+    warm_home.mkdir(parents=True, exist_ok=True)
+    warm_ptx.mkdir(parents=True, exist_ok=True)
+    return warm_home, warm_ptx
+
+
+def _bundle_max_workers() -> int:
+    for key in ("GPU_GATE_CPUS", "SLEEK_CPU_LIMIT"):
+        raw = os.environ.get(key, "").strip()
+        if raw.isdigit() and int(raw) >= 1:
+            return min(int(raw), max(1, int(os.cpu_count() or 4)))
+    return min(7, max(1, int(os.cpu_count() or 4)))
+
+
+def _stage_file_hardlink_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+class _WarmCacheTracker:
+    """Track every PTX cubin key and AOT ``.so`` entry touched in persistent host caches during bundle build."""
+
+    def __init__(self, warm_home: Path, warm_ptx: Path) -> None:
+        self.warm_home = warm_home.resolve()
+        self.warm_ptx = warm_ptx.resolve()
+        self._lock = threading.Lock()
+        self.ptx_keys: set[str] = set()
+        self.aot_entry_dirs: set[Path] = set()
+        self.aot_so_files: set[Path] = set()
+        self._orig_ptx: Any = None
+        self._orig_aot: Any = None
+        self._orig_bwd: Any = None
+        self._wrapped_ptx: Any = None
+        self._wrapped_aot: Any = None
+        self._wrapped_bwd: Any = None
+        self._ptx_mod: Any = None
+        self._aot_mod: Any = None
+        self._bwd_mod: Any = None
+
+    def _record_ptx(self, ckey: str) -> None:
+        with self._lock:
+            self.ptx_keys.add(ckey)
+
+    def _record_aot_so(self, so_path: Path) -> None:
+        resolved = Path(so_path).resolve()
+        with self._lock:
+            self.aot_entry_dirs.add(resolved.parent)
+            self.aot_so_files.add(resolved)
+
+    def __enter__(self) -> Self:
+        import sleek.ptx as ptx_mod
+        import sleek.remote.aot_cache as aot_mod
+        import sleek.remote.attn_bwd as bwd_mod
+
+        self._ptx_mod = ptx_mod
+        self._aot_mod = aot_mod
+        self._bwd_mod = bwd_mod
+        orig_ptx = ptx_mod.compile_ptx_to_cubin
+        orig_aot = aot_mod.compile_program_aot
+        orig_bwd = bwd_mod.compile_attention_bwd_aot
+        self._orig_ptx = orig_ptx
+        self._orig_aot = orig_aot
+        self._orig_bwd = orig_bwd
+        tracker = self
+
+        def _tracked_ptx(
+            ptx_src: str,
+            target: str,
+            *,
+            allow_spill: bool = False,
+            acf_path: str | os.PathLike[str] | None = None,
+            lint: bool = False,
+            extra_flags: tuple[str, ...] = (),
+        ) -> tuple[bytes, dict[str, int]]:
+            eff_flags = tuple(str(f) for f in extra_flags)
+            _, acf_sha = ptx_mod.resolve_acf_provenance(acf_path)
+            parts: list[str] = [str(target)]
+            if acf_sha:
+                parts.append(acf_sha)
+            if eff_flags:
+                parts.append("\x1f".join(eff_flags))
+            parts.append(ptx_src)
+            ckey = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:24]
+            res = orig_ptx(
+                ptx_src,
+                target,
+                allow_spill=allow_spill,
+                acf_path=acf_path,
+                lint=lint,
+                extra_flags=extra_flags,
+            )
+            tracker._record_ptx(ckey)
+            return res
+
+        def _tracked_aot(*args: Any, **kwargs: Any) -> Any:
+            art = orig_aot(*args, **kwargs)
+            so_p = getattr(art, "so_path", None)
+            if so_p is not None:
+                tracker._record_aot_so(Path(so_p))
+            return art
+
+        def _tracked_bwd(*args: Any, **kwargs: Any) -> Any:
+            art = orig_bwd(*args, **kwargs)
+            stages = getattr(art, "stages", None)
+            if isinstance(stages, Mapping):
+                for st in stages.values():
+                    if isinstance(st, Mapping) and st.get("so_path"):
+                        tracker._record_aot_so(Path(st["so_path"]))
+            return art
+
+        self._wrapped_ptx = _tracked_ptx
+        self._wrapped_aot = _tracked_aot
+        self._wrapped_bwd = _tracked_bwd
+
+        ptx_mod.compile_ptx_to_cubin = _tracked_ptx  # type: ignore[assignment]
+        aot_mod.compile_program_aot = _tracked_aot  # type: ignore[assignment]
+        bwd_mod.compile_attention_bwd_aot = _tracked_bwd  # type: ignore[assignment]
+        for mod in list(sys.modules.values()):
+            md = getattr(mod, "__dict__", None)
+            if not isinstance(md, dict):
+                continue
+            if md.get("compile_ptx_to_cubin") is orig_ptx:
+                md["compile_ptx_to_cubin"] = _tracked_ptx
+            if md.get("compile_program_aot") is orig_aot:
+                md["compile_program_aot"] = _tracked_aot
+            if md.get("compile_attention_bwd_aot") is orig_bwd:
+                md["compile_attention_bwd_aot"] = _tracked_bwd
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._ptx_mod is not None and self._orig_ptx is not None:
+            self._ptx_mod.compile_ptx_to_cubin = self._orig_ptx
+        if self._aot_mod is not None and self._orig_aot is not None:
+            self._aot_mod.compile_program_aot = self._orig_aot
+        if self._bwd_mod is not None and self._orig_bwd is not None:
+            self._bwd_mod.compile_attention_bwd_aot = self._orig_bwd
+        for mod in list(sys.modules.values()):
+            md = getattr(mod, "__dict__", None)
+            if not isinstance(md, dict):
+                continue
+            if self._wrapped_ptx is not None and md.get("compile_ptx_to_cubin") is self._wrapped_ptx:
+                md["compile_ptx_to_cubin"] = self._orig_ptx
+            if self._wrapped_aot is not None and md.get("compile_program_aot") is self._wrapped_aot:
+                md["compile_program_aot"] = self._orig_aot
+            if self._wrapped_bwd is not None and md.get("compile_attention_bwd_aot") is self._wrapped_bwd:
+                md["compile_attention_bwd_aot"] = self._orig_bwd
+
+    def stage_into(self, ptx_dst: Path, sleek_home_dst: Path) -> tuple[int, int]:
+        """Hardlink/copy ONLY the tracked cubins and AOT ``.so`` entries into clean bundle dirs."""
+        ptx_dst.mkdir(parents=True, exist_ok=True)
+        sleek_home_dst.mkdir(parents=True, exist_ok=True)
+        n_cubins = 0
+        for ckey in sorted(self.ptx_keys):
+            src_bin = self.warm_ptx / f"{ckey}.cubin"
+            src_meta = self.warm_ptx / f"{ckey}.json"
+            if not (src_bin.is_file() and src_meta.is_file()):
+                raise FileNotFoundError(
+                    f"Tracked warm-cache PTX artifact missing: {src_bin} / {src_meta}"
+                )
+            _stage_file_hardlink_or_copy(src_bin, ptx_dst / src_bin.name)
+            _stage_file_hardlink_or_copy(src_meta, ptx_dst / src_meta.name)
+            n_cubins += 1
+
+        n_sos = 0
+        for edir in sorted(self.aot_entry_dirs):
+            if not edir.is_dir():
+                raise FileNotFoundError(f"Tracked warm-cache AOT entry missing: {edir}")
+            try:
+                rel = edir.relative_to(self.warm_home)
+            except ValueError:
+                rel = Path("cache") / "aot" / edir.parent.name / edir.name
+            dst_edir = sleek_home_dst / rel
+            dst_edir.mkdir(parents=True, exist_ok=True)
+            for fp in sorted(edir.iterdir()):
+                if not fp.is_file() or fp.name.endswith(".lock") or ".tmp." in fp.name:
+                    continue
+                _stage_file_hardlink_or_copy(fp, dst_edir / fp.name)
+                if fp.suffix == ".so":
+                    n_sos += 1
+        return n_cubins, n_sos
 
 
 def _make_gate1_bf16_gemm_program() -> Any:
@@ -782,10 +975,9 @@ def _gate1_clc_gemm_shapes(batch_size: int) -> list[tuple[str, int, int, int]]:
 
 
 def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
-    """Precompile every pure-PTX kernel for ``decode_2d``, ``hnet-repro`` (+ v3), and ``model.py`` (+ v3)."""
+    """Precompile every pure-PTX kernel for ``decode_2d``, ``hnet-repro`` (+ v3), and ``model.py`` (+ v3) in parallel."""
     import decode_2d
     import model as mdl_mod
-    import sleek_ptx as sleek_ptx_mod
     from sleek.algorithms import gated_ema_step_ptx, prefix_chunk_indices_ptx
     from sleek.dsl.block_mask import (
         emit_doc_block_csr_bwd_pack_ptx,
@@ -793,132 +985,69 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
         emit_doc_block_csr_fwd_ptx,
         emit_doc_block_state_ptx,
     )
-    from sleek.ptx import compile_ptx_to_cubin
+    from sleek.ptx import CompilePtxSpec, compile_ptx_batch
     from sleek.ssm import causal_conv1d_step_ptx, ssd_step_ptx
 
-    compiled_log: list[dict[str, Any]] = []
-
-    def _compile_one(label: str, ptx_src: str) -> None:
-        reports = sleek_ptx_mod.lint_text(ptx_src)
-        verdict = sleek_ptx_mod.verdict(reports)
-        if verdict not in ("pass", "vacuous"):
-            raise RuntimeError(f"fence_lint failed for {label}@{target}: {verdict} ({reports})")
-        cubin, st = compile_ptx_to_cubin(ptx_src, target=target, allow_spill=False, lint=True)
-        if int(st.get("stack_bytes", 0)) != 0:
-            raise RuntimeError(f"PTX spill for {label}@{target}: {st}")
-        if int(st.get("spill_stores", 0)) != 0 or int(st.get("spill_loads", 0)) != 0:
-            raise RuntimeError(f"PTX spill load/store for {label}@{target}: {st}")
-        compiled_log.append(
-            {
-                "name": label,
-                "target": target,
-                "regs": int(st.get("regs", 0)),
-                "stack_bytes": 0,
-                "smem_bytes": int(st.get("smem_bytes", 0)),
-                "cubin_bytes": len(cubin),
-                "fence_lint": verdict,
-            }
-        )
-
-    # 1. decode_2d pure-PTX helpers (all 18 Phase-2B + R109-v3 kernels) + Mamba-2 / Conv1d / EMA decode steps
-    d2_rep = decode_2d.compile_all_decode_2d_v3_ptx(targets=(target,))
-    for kname, per_t in d2_rep.items():
-        st = per_t[target]
-        assert int(st["stack_bytes"]) == 0, (kname, st)
-        compiled_log.append(
-            {
-                "name": f"decode_2d/{kname}",
-                "target": target,
-                "regs": int(st["regs"]),
-                "stack_bytes": 0,
-                "smem_bytes": int(st["smem_bytes"]),
-                "cubin_bytes": int(st["cubin_bytes"]),
-                "fence_lint": "pass",
-            }
-        )
-
-    _compile_one(
-        "decode_2d/causal_conv1d_step_bf16_k4_silu",
-        causal_conv1d_step_ptx(
-            target,
-            kernel_size=4,
-            dtype="bfloat16",
-            state_dtype="bfloat16",
-            weight_dtype="bfloat16",
-            has_bias=True,
-            bias_dtype="bfloat16",
-            silu=True,
-            has_reset=False,
-        ),
-    )
-    for p_dim in (32, 64):
-        _compile_one(
-            f"decode_2d/ssd_step_p{p_dim}_n16_bf16dt_sp_D_z",
-            ssd_step_ptx(
-                target,
-                headdim=p_dim,
-                dstate=16,
-                dt_dtype="bfloat16",
-                has_dt_bias=True,
-                dt_bias_dtype="float32",
-                dt_softplus=True,
-                has_dt_limit=False,
-                has_D=True,
-                d_dtype="float32",
-                has_z=True,
-            ),
-        )
-    for odt in ("bfloat16", "float32"):
-        _compile_one(
-            f"decode_2d/gated_ema_step_bf16_f32_{odt}_sp",
-            gated_ema_step_ptx(
-                target,
-                x_dtype="bfloat16",
-                p_dtype="float32",
-                out_dtype=odt,
-                scalar_p=True,
-            ),
-        )
-
-    # 2. hnet-repro pure-PTX helpers (base + full BF16/FP32 bwd + 16 Mamba-2 v3 kernels) + chunk/doc-mask ops
     hr_mods = mdl_mod.load_hnet_repro_modules()
     hr_ptx = hr_mods["ptx_helpers"]
     hr_mb = hr_mods["mamba2_block"]
-    hr_rep = hr_ptx.compile_all_hnet_ptx_helpers(targets=(target,))
-    for kname, st in hr_rep[target].items():
-        assert int(st["stack_bytes"]) == 0, (kname, st)
-        compiled_log.append(
-            {
-                "name": f"hnet_repro/{kname}",
-                "target": target,
-                "regs": int(st["regs"]),
-                "stack_bytes": 0,
-                "smem_bytes": int(st["smem_bytes"]),
-                "cubin_bytes": int(st.get("cubin_bytes", 0)),
-                "fence_lint": "pass",
-            }
+
+    # 1. Collect all direct pure-PTX emitters (single lint inside compile_ptx_batch, zero duplicate lint_text!)
+    direct_items: list[tuple[str, str]] = [
+        (
+            "decode_2d/causal_conv1d_step_bf16_k4_silu",
+            causal_conv1d_step_ptx(
+                target,
+                kernel_size=4,
+                dtype="bfloat16",
+                state_dtype="bfloat16",
+                weight_dtype="bfloat16",
+                has_bias=True,
+                bias_dtype="bfloat16",
+                silu=True,
+                has_reset=False,
+            ),
         )
-    m2v3_rep = hr_mb.compile_all_mamba2_v3_ptx(targets=(target,), include_fallbacks=True)
-    for kname, per_t in m2v3_rep.items():
-        st = per_t[target]
-        assert int(st["stack_bytes"]) == 0, (kname, st)
-        compiled_log.append(
-            {
-                "name": f"mamba2_v3/{kname}",
-                "target": target,
-                "regs": int(st["regs"]),
-                "stack_bytes": 0,
-                "smem_bytes": int(st["smem_bytes"]),
-                "cubin_bytes": int(st["cubin_bytes"]),
-                "fence_lint": "pass",
-            }
+    ]
+    for p_dim in (32, 64):
+        direct_items.append(
+            (
+                f"decode_2d/ssd_step_p{p_dim}_n16_bf16dt_sp_D_z",
+                ssd_step_ptx(
+                    target,
+                    headdim=p_dim,
+                    dstate=16,
+                    dt_dtype="bfloat16",
+                    has_dt_bias=True,
+                    dt_bias_dtype="float32",
+                    dt_softplus=True,
+                    has_dt_limit=False,
+                    has_D=True,
+                    d_dtype="float32",
+                    has_z=True,
+                ),
+            )
         )
+    for odt in ("bfloat16", "float32"):
+        direct_items.append(
+            (
+                f"decode_2d/gated_ema_step_bf16_f32_{odt}_sp",
+                gated_ema_step_ptx(
+                    target,
+                    x_dtype="bfloat16",
+                    p_dtype="float32",
+                    out_dtype=odt,
+                    scalar_p=True,
+                ),
+            )
+        )
+
     # Cover every BF16/FP32 gradient combination that dynamic autograd lowering can pass
     kn_rb, ptx_rb = hr_ptx.router_prob_bwd_ptx(target, dcos_dtype="bfloat16")
-    _compile_one(f"hnet_repro/{kn_rb}", ptx_rb)
+    direct_items.append((f"hnet_repro/{kn_rb}", ptx_rb))
     for mc in (False, True):
         kn_sf, ptx_sf = hr_ptx.ste_modulate_fwd_ptx(target, z_dtype="float32", multiply_c=mc)
-        _compile_one(f"hnet_repro/{kn_sf}", ptx_sf)
+        direct_items.append((f"hnet_repro/{kn_sf}", ptx_sf))
     for zdt in ("bfloat16", "float32"):
         for dydt in ("bfloat16", "float32"):
             for dzdt in ("bfloat16", "float32"):
@@ -926,24 +1055,30 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
                     kn_sb, ptx_sb = hr_ptx.ste_modulate_bwd_ptx(
                         target, z_dtype=zdt, dy_dtype=dydt, dz_dtype=dzdt, multiply_c=mc
                     )
-                    _compile_one(f"hnet_repro/{kn_sb}", ptx_sb)
+                    direct_items.append((f"hnet_repro/{kn_sb}", ptx_sb))
     for a_dt, b_dt in (("bfloat16", "float32"), ("float32", "bfloat16")):
         kn_sp, ptx_sp = hr_ptx.split_channels_3_ptx(target, in_dtype=a_dt, out_dtype=b_dt)
-        _compile_one(f"hnet_repro/{kn_sp}", ptx_sp)
+        direct_items.append((f"hnet_repro/{kn_sp}", ptx_sp))
         kn_cc, ptx_cc = hr_ptx.concat_channels_3_ptx(target, in_dtype=a_dt, out_dtype=b_dt)
-        _compile_one(f"hnet_repro/{kn_cc}", ptx_cc)
+        direct_items.append((f"hnet_repro/{kn_cc}", ptx_cc))
 
     for ff in (True, False):
-        _compile_one(
-            f"hnet_repro/prefix_chunk_ff{int(ff)}",
-            prefix_chunk_indices_ptx(target, force_first=ff),
+        direct_items.append(
+            (
+                f"hnet_repro/prefix_chunk_ff{int(ff)}",
+                prefix_chunk_indices_ptx(target, force_first=ff),
+            )
         )
-    _compile_one("block_mask/doc_block_state", emit_doc_block_state_ptx(target))
-    _compile_one("block_mask/doc_block_csr_fwd", emit_doc_block_csr_fwd_ptx(target))
-    _compile_one("block_mask/doc_block_csr_bwd_rank", emit_doc_block_csr_bwd_rank_ptx(target))
-    _compile_one("block_mask/doc_block_csr_bwd_pack", emit_doc_block_csr_bwd_pack_ptx(target))
+    direct_items.extend(
+        [
+            ("block_mask/doc_block_state", emit_doc_block_state_ptx(target)),
+            ("block_mask/doc_block_csr_fwd", emit_doc_block_csr_fwd_ptx(target)),
+            ("block_mask/doc_block_csr_bwd_rank", emit_doc_block_csr_bwd_rank_ptx(target)),
+            ("block_mask/doc_block_csr_bwd_pack", emit_doc_block_csr_bwd_pack_ptx(target)),
+        ]
+    )
 
-    # 3. looped-hnet-smol/model.py r104_* + R109-v3 custom_vjp pure-PTX helpers (BF16 + FP32)
+    # looped-hnet-smol/model.py r104_* custom_vjp pure-PTX helpers (BF16 + FP32)
     r104_emitters: list[tuple[str, str]] = [
         mdl_mod._gather_rope_by_pos_ptx(target),
         mdl_mod._compose_byte_offsets_ptx(target),
@@ -982,9 +1117,174 @@ def _precompile_all_pure_ptx(target: str) -> list[dict[str, Any]]:
                     mdl_mod._row_scale_bwd_ptx(target, h_dt=a_dt, dy_dt=b_dt, dh_dt=c_dt)
                 )
     for kname, ptx_src in r104_emitters:
-        _compile_one(f"r104_model/{kname}", ptx_src)
+        direct_items.append((f"r104_model/{kname}", ptx_src))
 
-    mv3_rep = mdl_mod.compile_all_model_v3_ptx(targets=(target,))
+    # 2. Dry-collect every emitter from the 4 module audit helpers so ALL 170+ PTX kernels compile in ONE batch!
+    #    Thread-scoped stubs ensure concurrent threads calling these modules still hit their real compile_ptx_to_cubin.
+    helper_mods = (decode_2d, hr_ptx, hr_mb, mdl_mod)
+    owner_tid = threading.get_ident()
+    saved_bindings: list[tuple[Any, Any]] = [(m, m.compile_ptx_to_cubin) for m in helper_mods]
+    collected_mod_specs: list[CompilePtxSpec] = []
+    _dummy_stats = {
+        "regs": 0,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0,
+        "smem_bytes": 0,
+        "cmem_bytes": 0,
+    }
+
+    def _make_scoped_collect_stub(orig_fn: Any) -> Any:
+        def _collect_stub(
+            ptx_src: str,
+            target: str,
+            *,
+            allow_spill: bool = False,
+            acf_path: str | os.PathLike[str] | None = None,
+            lint: bool = False,
+            extra_flags: tuple[str, ...] = (),
+        ) -> tuple[bytes, dict[str, int]]:
+            if threading.get_ident() != owner_tid:
+                return orig_fn(
+                    ptx_src,
+                    target,
+                    allow_spill=allow_spill,
+                    acf_path=acf_path,
+                    lint=lint,
+                    extra_flags=extra_flags,
+                )
+            collected_mod_specs.append(
+                CompilePtxSpec(
+                    ptx_src=ptx_src,
+                    target=str(target),
+                    allow_spill=bool(allow_spill),
+                    acf_path=acf_path,
+                    lint=bool(lint),
+                    extra_flags=tuple(str(f) for f in extra_flags),
+                )
+            )
+            return b"", dict(_dummy_stats)
+
+        return _collect_stub
+
+    try:
+        for m, orig_fn in saved_bindings:
+            m.compile_ptx_to_cubin = _make_scoped_collect_stub(orig_fn)
+        decode_2d.compile_all_decode_2d_v3_ptx(targets=(target,))
+        hr_ptx.compile_all_hnet_ptx_helpers(targets=(target,))
+        hr_mb.compile_all_mamba2_v3_ptx(targets=(target,), include_fallbacks=True)
+        mdl_mod.compile_all_model_v3_ptx(targets=(target,))
+    finally:
+        for m, orig_fn in saved_bindings:
+            m.compile_ptx_to_cubin = orig_fn
+
+    direct_specs = [
+        CompilePtxSpec(ptx_src=ptx_src, target=target, allow_spill=False, lint=True) for _, ptx_src in direct_items
+    ]
+    all_specs = [*collected_mod_specs, *direct_specs]
+    all_results = compile_ptx_batch(all_specs)
+
+    n_mod = len(collected_mod_specs)
+    compiled_mod_map: dict[tuple[str, str, tuple[str, ...]], tuple[bytes, dict[str, int]]] = {}
+    for sp, (cubin, st) in zip(collected_mod_specs, all_results[:n_mod], strict=True):
+        if int(st.get("stack_bytes", 0)) != 0 or int(st.get("spill_stores", 0)) != 0 or int(st.get("spill_loads", 0)) != 0:
+            raise RuntimeError(f"PTX spill detected on {sp.target}: {st}")
+        compiled_mod_map[(sp.ptx_src, sp.target, sp.extra_flags)] = (cubin, st)
+
+    # 3. Replay module helpers against the in-memory compiled_mod_map (0 duplicate lint/compile/disk reads)
+    def _make_scoped_replay_stub(orig_fn: Any) -> Any:
+        def _replay_stub(
+            ptx_src: str,
+            target: str,
+            *,
+            allow_spill: bool = False,
+            acf_path: str | os.PathLike[str] | None = None,
+            lint: bool = False,
+            extra_flags: tuple[str, ...] = (),
+        ) -> tuple[bytes, dict[str, int]]:
+            if threading.get_ident() != owner_tid:
+                return orig_fn(
+                    ptx_src,
+                    target,
+                    allow_spill=allow_spill,
+                    acf_path=acf_path,
+                    lint=lint,
+                    extra_flags=extra_flags,
+                )
+            cubin, st = compiled_mod_map[(ptx_src, str(target), tuple(str(f) for f in extra_flags))]
+            return cubin, dict(st)
+
+        return _replay_stub
+
+    try:
+        for m, orig_fn in saved_bindings:
+            m.compile_ptx_to_cubin = _make_scoped_replay_stub(orig_fn)
+        d2_rep = decode_2d.compile_all_decode_2d_v3_ptx(targets=(target,))
+        hr_rep = hr_ptx.compile_all_hnet_ptx_helpers(targets=(target,))
+        m2v3_rep = hr_mb.compile_all_mamba2_v3_ptx(targets=(target,), include_fallbacks=True)
+        mv3_rep = mdl_mod.compile_all_model_v3_ptx(targets=(target,))
+    finally:
+        for m, orig_fn in saved_bindings:
+            m.compile_ptx_to_cubin = orig_fn
+
+    compiled_log: list[dict[str, Any]] = []
+    for kname, per_t in d2_rep.items():
+        st = per_t[target]
+        assert int(st["stack_bytes"]) == 0, (kname, st)
+        compiled_log.append(
+            {
+                "name": f"decode_2d/{kname}",
+                "target": target,
+                "regs": int(st["regs"]),
+                "stack_bytes": 0,
+                "smem_bytes": int(st["smem_bytes"]),
+                "cubin_bytes": int(st["cubin_bytes"]),
+                "fence_lint": "pass",
+            }
+        )
+    for kname, st in hr_rep[target].items():
+        assert int(st["stack_bytes"]) == 0, (kname, st)
+        compiled_log.append(
+            {
+                "name": f"hnet_repro/{kname}",
+                "target": target,
+                "regs": int(st["regs"]),
+                "stack_bytes": 0,
+                "smem_bytes": int(st["smem_bytes"]),
+                "cubin_bytes": int(st.get("cubin_bytes", 0)),
+                "fence_lint": "pass",
+            }
+        )
+    for kname, per_t in m2v3_rep.items():
+        st = per_t[target]
+        assert int(st["stack_bytes"]) == 0, (kname, st)
+        compiled_log.append(
+            {
+                "name": f"mamba2_v3/{kname}",
+                "target": target,
+                "regs": int(st["regs"]),
+                "stack_bytes": 0,
+                "smem_bytes": int(st["smem_bytes"]),
+                "cubin_bytes": int(st["cubin_bytes"]),
+                "fence_lint": "pass",
+            }
+        )
+    for (label, _), (cubin, st) in zip(direct_items, all_results[n_mod:], strict=True):
+        if int(st.get("stack_bytes", 0)) != 0:
+            raise RuntimeError(f"PTX spill for {label}@{target}: {st}")
+        if int(st.get("spill_stores", 0)) != 0 or int(st.get("spill_loads", 0)) != 0:
+            raise RuntimeError(f"PTX spill load/store for {label}@{target}: {st}")
+        compiled_log.append(
+            {
+                "name": label,
+                "target": target,
+                "regs": int(st.get("regs", 0)),
+                "stack_bytes": 0,
+                "smem_bytes": int(st.get("smem_bytes", 0)),
+                "cubin_bytes": len(cubin),
+                "fence_lint": "pass",
+            }
+        )
     for kname, per_t in mv3_rep.items():
         st = per_t[target]
         assert int(st["stack_bytes"]) == 0, (kname, st)
@@ -1160,6 +1460,8 @@ def build_bundle(
     )
 
     # 4. Precompile ALL sm_100f PTX cubins + dynamic_doc_attention + AutogradStep + AdamW on CPU
+    #    using persistent warm host caches and staging ONLY exact manifest-referenced artifacts!
+    warm_home, warm_ptx = _resolve_warm_cache_dirs()
     saved_env = {
         k: os.environ.get(k)
         for k in (
@@ -1175,8 +1477,8 @@ def build_bundle(
         )
     }
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    os.environ["SLEEK_HOME"] = str(home_dir)
-    os.environ["SLEEK_PTX_CUBIN_CACHE"] = str(ptx_dir)
+    os.environ["SLEEK_HOME"] = str(warm_home)
+    os.environ["SLEEK_PTX_CUBIN_CACHE"] = str(warm_ptx)
     os.environ["SLEEK_TARGET"] = str(target)
     os.environ["SLEEK_DSL_BLOCK"] = "torch"
     for unset_k in ("SLEEK_PTX_OFFLINE", "SLEEK_AOT_OFFLINE", "SLEEK_PRECOMPILED_ONLY", "SLEEK_PTXAS_ACF"):
@@ -1195,7 +1497,7 @@ def build_bundle(
         bs: int,
         ag_dt: str,
         with_opt: bool = True,
-    ) -> None:
+    ) -> dict[str, Any]:
         tv0 = time.perf_counter()
         mdl = mdl_mod.LoopedHNetSmolModel(cfg)
         p_specs = mdl.param_specs(dtype="bfloat16")
@@ -1236,155 +1538,195 @@ def build_bundle(
             )
             n_opt = len(opt_cache)
         dt_v = round(time.perf_counter() - tv0, 2)
-        variant_precompile_log.append(
-            {
-                "variant": label,
-                "name": cfg.name,
-                "batch_size": int(bs),
-                "act_grad_dtype": str(ag_dt),
-                "with_opt": bool(with_opt),
-                "unique_params": cfg.parameter_count(),
-                "theoretical_mflops_per_byte": round(cfg.flops_per_byte()["mflops_per_byte"], 3),
-                "actual_gpu_mflops_per_byte": round(cfg.actual_gpu_flops_per_byte()["mflops_per_byte"], 3),
-                "adamw_kernels": n_opt,
-                "elapsed_s": dt_v,
-            }
-        )
+        rec = {
+            "variant": label,
+            "name": cfg.name,
+            "batch_size": int(bs),
+            "act_grad_dtype": str(ag_dt),
+            "with_opt": bool(with_opt),
+            "unique_params": cfg.parameter_count(),
+            "theoretical_mflops_per_byte": round(cfg.flops_per_byte()["mflops_per_byte"], 3),
+            "actual_gpu_mflops_per_byte": round(cfg.actual_gpu_flops_per_byte()["mflops_per_byte"], 3),
+            "adamw_kernels": n_opt,
+            "elapsed_s": dt_v,
+        }
         print(
             f"  -> {label:<28s} BS={bs:<2d} ag_dt={ag_dt:<8s} ({cfg.parameter_count() / 1e6:5.2f}M) "
             f"precompiled in {dt_v:.2f}s",
             flush=True,
         )
+        return rec
 
     try:
         import model as mdl_mod
+        import sleek
         import sleek.autograd as ag
         import sleek.ptx as ptx_rt
         import sleek_ptx as sleek_ptx_mod
         from sleek.dsl.attention import AttentionVariant
 
-        import sleek
-
         _clear_sleek_compile_caches()
+        workers = _bundle_max_workers()
 
-        print(f"[PRECOMPILE 1/3] Compiling pure-PTX kernels (base + R109-v3) for {target}...", flush=True)
-        ptx_log = _precompile_all_pure_ptx(target)
-
-        print(f"[PRECOMPILE 2/3] Compiling dynamic_doc_attention (head_dim=128) for {target}...", flush=True)
-        attn_variant = AttentionVariant(
-            name="hnet_dyn_doc_d128_c",
-            head_dim=128,
-            causal=True,
-            block_mask=True,
-            doc_mask=True,
-            batched=True,
-        )
-        compiled_attn = sleek.compile(attn_variant, target=target, allow_spill=False)
-        bwd_art, _ = compiled_attn._ensure_bwd(nondet_dq=False, cta_group=None, load_objects=False)
-        attn_meta = {
-            "name": compiled_attn.name,
-            "target": compiled_attn.target,
-            "q_block_size": int(compiled_attn.q_block_size),
-            "kv_block_size": int(compiled_attn.kv_block_size),
-            "fwd_regs": compiled_attn.artifact.regs,
-            "fwd_stack_bytes": int(compiled_attn.artifact.stack_bytes or 0),
-            "bwd_cta_group": int(bwd_art.cta_group),
-            "bwd_regs": bwd_art.regs,
-            "bwd_stack_bytes": int(bwd_art.stack_bytes or 0),
-        }
-
-        if mode == "gate1_opt":
+        with _WarmCacheTracker(warm_home, warm_ptx) as tracker:
             print(
-                f"[PRECOMPILE 3/3] Gate 1 Opt: static + CLC GEMMs, MXFP8 byte-proj, BS={GATE1_OPT_BATCH_SIZES} "
-                f"fp32/bf16 act_grad graphs for {target}...",
+                f"[PRECOMPILE 1/3] Compiling pure-PTX kernels (base + R109-v3) & dynamic_doc_attention "
+                f"in parallel for {target} (workers={workers})...",
                 flush=True,
             )
-            gemm_prog = _make_gate1_bf16_gemm_program()
-            k_static = sleek.compile(gemm_prog, target=target, pins=None, allow_spill=False)
-            k_clc = sleek.compile(
-                gemm_prog, target=target, pins={"tcgen05.tile_schedule": "clc"}, allow_spill=False
-            )
-            clc_gemm_log = {
-                "static_name": k_static.name,
-                "clc_name": k_clc.name,
-                "clc_pins": {"tcgen05.tile_schedule": "clc"},
-                "shapes_per_bs": {str(bs): _gate1_clc_gemm_shapes(bs) for bs in GATE1_OPT_BATCH_SIZES},
-            }
-            hr_mb = mdl_mod.load_hnet_repro_modules()["mamba2_block"]
-            for pname, prog in hr_mb.mxfp8_linear_programs().items():
-                sleek.compile(prog, target=target, allow_spill=False)
-                mxfp8_log.append(pname)
 
-            for bs in GATE1_OPT_BATCH_SIZES:
-                c_base = _build_b200_v3_config(
-                    "looped_hnet1_smol_v3",
-                    batch_size=bs,
-                    steps=20,
-                    v3_depth_mode=v3_depth_mode,
-                    v3_overrides=v3_overrides,
-                    m_cap_ratio=1.5,
+            def _compile_dyn_attn() -> dict[str, Any]:
+                attn_variant = AttentionVariant(
+                    name="hnet_dyn_doc_d128_c",
+                    head_dim=128,
+                    causal=True,
+                    block_mask=True,
+                    doc_mask=True,
+                    batched=True,
                 )
-                _precompile_step_and_opt(f"gate1_bs{bs}_base_fp32", c_base, bs=bs, ag_dt="float32")
-                _precompile_step_and_opt(f"gate1_bs{bs}_bf16", c_base, bs=bs, ag_dt="bfloat16")
-                c_m125 = _build_b200_v3_config(
-                    "looped_hnet1_smol_v3",
-                    batch_size=bs,
-                    steps=20,
-                    v3_depth_mode=v3_depth_mode,
-                    v3_overrides=v3_overrides,
-                    m_cap_ratio=1.25,
-                )
-                _precompile_step_and_opt(f"gate1_bs{bs}_mcap125", c_m125, bs=bs, ag_dt="bfloat16")
-                c_mx = _build_b200_v3_config(
-                    "looped_hnet1_smol_v3",
-                    batch_size=bs,
-                    steps=20,
-                    v3_depth_mode=v3_depth_mode,
-                    v3_overrides=v3_overrides,
-                    m_cap_ratio=1.25,
-                    use_mxfp8_byte_proj=True,
-                )
-                _precompile_step_and_opt(f"gate1_bs{bs}_mxfp8", c_mx, bs=bs, ag_dt="bfloat16")
-                c_bpe = _build_b200_v3_config("bpe_smol", batch_size=bs, steps=20)
-                _precompile_step_and_opt(f"gate1_bs{bs}_bpe16k", c_bpe, bs=bs, ag_dt="bfloat16")
-        elif mode == "crossover_v3":
-            byte_steps = max(1, round(float(target_bytes) / float(int(batch_size) * 2048)))
-            print(
-                f"[PRECOMPILE 3/3] Crossover v3: 3 LR-matched models (BS={batch_size}, ag_dt={act_grad_dtype}, "
-                f"r_test={B200_V3_R_TEST_VALUES}) for {target}...",
-                flush=True,
-            )
-            for variant in B200_V3_CROSSOVER_VARIANTS:
-                cfg = _build_b200_v3_config(
-                    variant,
-                    batch_size=batch_size,
-                    steps=byte_steps,
-                    v3_depth_mode=v3_depth_mode,
-                    v3_overrides=v3_overrides,
-                    m_cap_ratio=v3_mcap_ratio,
-                )
-                _precompile_step_and_opt(f"v3_{variant}", cfg, bs=batch_size, ag_dt=act_grad_dtype)
-                if variant == "looped_hnet1_smol_v3":
-                    mdl_v3 = mdl_mod.LoopedHNetSmolModel(cfg)
-                    for rv in B200_V3_R_TEST_VALUES:
-                        em = mdl_v3.build_eval_model_with_depth(int(rv), include_z_loss=False)
-                        _precompile_step_and_opt(
-                            f"v3_looped_eval_r{rv}",
-                            em.cfg,
-                            bs=batch_size,
-                            ag_dt=act_grad_dtype,
-                            with_opt=False,
+                compiled_attn = sleek.compile(attn_variant, target=target, allow_spill=False)
+                bwd_art, _ = compiled_attn._ensure_bwd(nondet_dq=False, cta_group=None, load_objects=False)
+                return {
+                    "name": compiled_attn.name,
+                    "target": compiled_attn.target,
+                    "q_block_size": int(compiled_attn.q_block_size),
+                    "kv_block_size": int(compiled_attn.kv_block_size),
+                    "fwd_regs": compiled_attn.artifact.regs,
+                    "fwd_stack_bytes": int(compiled_attn.artifact.stack_bytes or 0),
+                    "bwd_cta_group": int(bwd_art.cta_group),
+                    "bwd_regs": bwd_art.regs,
+                    "bwd_stack_bytes": int(bwd_art.stack_bytes or 0),
+                }
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, workers)) as pool:
+                ptx_fut = pool.submit(_precompile_all_pure_ptx, target)
+                attn_fut = pool.submit(_compile_dyn_attn)
+
+                variant_specs: list[tuple[str, Any, int, str, bool]] = []
+                if mode == "gate1_opt":
+                    print(
+                        f"[PRECOMPILE 3/3] Gate 1 Opt: static + CLC GEMMs, MXFP8 byte-proj, BS={GATE1_OPT_BATCH_SIZES} "
+                        f"fp32/bf16 act_grad graphs for {target}...",
+                        flush=True,
+                    )
+                    gemm_prog = _make_gate1_bf16_gemm_program()
+                    k_static_fut = pool.submit(sleek.compile, gemm_prog, target=target, pins=None, allow_spill=False)
+                    k_clc_fut = pool.submit(
+                        sleek.compile,
+                        gemm_prog,
+                        target=target,
+                        pins={"tcgen05.tile_schedule": "clc"},
+                        allow_spill=False,
+                    )
+                    hr_mb = mdl_mod.load_hnet_repro_modules()["mamba2_block"]
+                    mxfp8_progs = list(hr_mb.mxfp8_linear_programs().items())
+                    mx_futs = [
+                        (pname, pool.submit(sleek.compile, prog, target=target, allow_spill=False))
+                        for pname, prog in mxfp8_progs
+                    ]
+
+                    for bs in GATE1_OPT_BATCH_SIZES:
+                        bs_specs: list[tuple[str, Any, int, str, bool]] = []
+                        c_base = _build_b200_v3_config(
+                            "looped_hnet1_smol_v3",
+                            batch_size=bs,
+                            steps=20,
+                            v3_depth_mode=v3_depth_mode,
+                            v3_overrides=v3_overrides,
+                            m_cap_ratio=1.5,
                         )
-        else:
-            active_variants = B200_V2_CROSSOVER_VARIANTS if v2_crossover else B200_ISO_FLOP_VARIANTS
-            print(
-                f"[PRECOMPILE 3/3] Precompiling AutogradStep + AdamW kernels for all {len(active_variants)} "
-                f"b200_60m Iso-FLOP variants (BS={batch_size}, target={target}, v2_crossover={v2_crossover})...",
-                flush=True,
-            )
-            for variant in active_variants:
-                cfg = _build_b200_variant_config(variant, batch_size=batch_size, steps=steps, v2_recipe=v2_recipe)
-                _precompile_step_and_opt(variant, cfg, bs=batch_size, ag_dt="float32")
+                        bs_specs.append((f"gate1_bs{bs}_base_fp32", c_base, bs, "float32", True))
+                        bs_specs.append((f"gate1_bs{bs}_bf16", c_base, bs, "bfloat16", True))
+                        c_m125 = _build_b200_v3_config(
+                            "looped_hnet1_smol_v3",
+                            batch_size=bs,
+                            steps=20,
+                            v3_depth_mode=v3_depth_mode,
+                            v3_overrides=v3_overrides,
+                            m_cap_ratio=1.25,
+                        )
+                        bs_specs.append((f"gate1_bs{bs}_mcap125", c_m125, bs, "bfloat16", True))
+                        c_mx = _build_b200_v3_config(
+                            "looped_hnet1_smol_v3",
+                            batch_size=bs,
+                            steps=20,
+                            v3_depth_mode=v3_depth_mode,
+                            v3_overrides=v3_overrides,
+                            m_cap_ratio=1.25,
+                            use_mxfp8_byte_proj=True,
+                        )
+                        bs_specs.append((f"gate1_bs{bs}_mxfp8", c_mx, bs, "bfloat16", True))
+                        c_bpe = _build_b200_v3_config("bpe_smol", batch_size=bs, steps=20)
+                        bs_specs.append((f"gate1_bs{bs}_bpe16k", c_bpe, bs, "bfloat16", True))
+                        v_futs = [
+                            pool.submit(_precompile_step_and_opt, lbl, c, bs=b, ag_dt=dt, with_opt=wo)
+                            for lbl, c, b, dt, wo in bs_specs
+                        ]
+                        for vf in v_futs:
+                            variant_precompile_log.append(vf.result())
+                    k_static = k_static_fut.result()
+                    k_clc = k_clc_fut.result()
+                    clc_gemm_log = {
+                        "static_name": k_static.name,
+                        "clc_name": k_clc.name,
+                        "clc_pins": {"tcgen05.tile_schedule": "clc"},
+                        "shapes_per_bs": {str(bs): _gate1_clc_gemm_shapes(bs) for bs in GATE1_OPT_BATCH_SIZES},
+                    }
+                    for pname, mf in mx_futs:
+                        mf.result()
+                        mxfp8_log.append(pname)
+                elif mode == "crossover_v3":
+                    byte_steps = max(1, round(float(target_bytes) / float(int(batch_size) * 2048)))
+                    print(
+                        f"[PRECOMPILE 3/3] Crossover v3: 3 LR-matched models (BS={batch_size}, ag_dt={act_grad_dtype}, "
+                        f"r_test={B200_V3_R_TEST_VALUES}) for {target}...",
+                        flush=True,
+                    )
+                    for variant in B200_V3_CROSSOVER_VARIANTS:
+                        cfg = _build_b200_v3_config(
+                            variant,
+                            batch_size=batch_size,
+                            steps=byte_steps,
+                            v3_depth_mode=v3_depth_mode,
+                            v3_overrides=v3_overrides,
+                            m_cap_ratio=v3_mcap_ratio,
+                        )
+                        variant_specs.append((f"v3_{variant}", cfg, batch_size, act_grad_dtype, True))
+                        if variant == "looped_hnet1_smol_v3":
+                            mdl_v3 = mdl_mod.LoopedHNetSmolModel(cfg)
+                            for rv in B200_V3_R_TEST_VALUES:
+                                em = mdl_v3.build_eval_model_with_depth(int(rv), include_z_loss=False)
+                                variant_specs.append(
+                                    (f"v3_looped_eval_r{rv}", em.cfg, batch_size, act_grad_dtype, False)
+                                )
+                    v_futs = [
+                        pool.submit(_precompile_step_and_opt, lbl, c, bs=b, ag_dt=dt, with_opt=wo)
+                        for lbl, c, b, dt, wo in variant_specs
+                    ]
+                    for vf in v_futs:
+                        variant_precompile_log.append(vf.result())
+                else:
+                    active_variants = B200_V2_CROSSOVER_VARIANTS if v2_crossover else B200_ISO_FLOP_VARIANTS
+                    print(
+                        f"[PRECOMPILE 3/3] Precompiling AutogradStep + AdamW kernels for all {len(active_variants)} "
+                        f"b200_60m Iso-FLOP variants (BS={batch_size}, target={target}, v2_crossover={v2_crossover})...",
+                        flush=True,
+                    )
+                    for variant in active_variants:
+                        cfg = _build_b200_variant_config(variant, batch_size=batch_size, steps=steps, v2_recipe=v2_recipe)
+                        variant_specs.append((variant, cfg, batch_size, "float32", True))
+                    v_futs = [
+                        pool.submit(_precompile_step_and_opt, lbl, c, bs=b, ag_dt=dt, with_opt=wo)
+                        for lbl, c, b, dt, wo in variant_specs
+                    ]
+                    for vf in v_futs:
+                        variant_precompile_log.append(vf.result())
+
+                ptx_log = ptx_fut.result()
+                attn_meta = attn_fut.result()
+
+            # Stage ONLY the exact manifest-referenced cubins + AOT .so entries into clean bundle_dir
+            tracker.stage_into(ptx_dir, home_dir)
 
         # 5. Stage dereferenced sleek + _native*.so + sleek_ptx
         sleek_src = Path(ptx_rt.__file__).resolve().parent
@@ -1583,9 +1925,8 @@ def _evaluate_paired_split(
 ) -> dict[str, Any]:
     """Evaluate held-out Cartesia normalized BPB + all-batch masked ``RouterHealthAccumulator`` stats."""
     import diagnostics as diag
-    from data_pipeline import compute_bpb
-
     import sleek
+    from data_pipeline import compute_bpb
 
     if not batches:
         return {"bpb": None, "lm_loss": None, "eval_batches": 0, "eval_step_ms": None, "router_health": None}
@@ -1713,7 +2054,6 @@ def _run_b200_part_a_iso_flop(
     """Part A: Scaled-up ``b200_60m`` Iso-FLOP training & held-out multi-domain BPB."""
     import data_pipeline as dp
     import model as mdl_mod
-
     import sleek
 
     active_variants = B200_V2_CROSSOVER_VARIANTS if v2_crossover else B200_ISO_FLOP_VARIANTS
@@ -2130,9 +2470,8 @@ def _eval_b200_r_test_sweep(
 ) -> dict[str, Any]:
     """Run zero-backward ``CUDAGraph`` ``r_test`` sweep on B200 with ``RouterHealthAccumulator``."""
     import model as mdl_mod
-    import sleek.autograd as ag
-
     import sleek
+    import sleek.autograd as ag
 
     dt_map = {
         "float32": sleek.float32,
@@ -2299,7 +2638,6 @@ def run_worker_b200_gate1_opt(
     import data_pipeline as dp
     import decode_2d
     import model as mdl_mod
-
     import sleek
     from sleek import cuda
 
@@ -2571,7 +2909,6 @@ def run_worker_b200_crossover_v3(
     import data_pipeline as dp
     import decode_2d
     import model as mdl_mod
-
     import sleek
     from sleek import cuda
 
@@ -3041,7 +3378,6 @@ def run_worker_b300(
 
     import data_pipeline as dp
     import model as mdl_mod
-
     import sleek
     from sleek import cuda
 
@@ -3633,7 +3969,6 @@ def _run_dry_run_v3(
     import model as mdl_mod
     import sleek.ptx as ptx_rt
     import sleek_ptx as sleek_ptx_mod
-
     from sleek import dsl
 
     if target != "sm_100f":

@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ctypes
 import dataclasses
 import datetime as dt_mod
@@ -356,7 +357,7 @@ def precompile_bundle(
     model_target: str = "sm_100f",
     zipsr_target: str = "sm_100a",
 ) -> dict[str, Any]:
-    """Offline CPU-only precompilation for B200 (``sm_100f`` v3 model + ``sm_100a`` ZipSR v2)."""
+    """Offline CPU-only warm-cache parallel precompilation for B200 (``sm_100f`` v3 model + ``sm_100a`` ZipSR v2)."""
     t0 = time.perf_counter()
     lhns_modal = _load_lhns_modal()
     study = _load_study_mod()
@@ -369,153 +370,184 @@ def precompile_bundle(
     ptx_cache.mkdir(parents=True, exist_ok=True)
     sleek_home.mkdir(parents=True, exist_ok=True)
 
+    warm_home, warm_ptx = lhns_modal._resolve_warm_cache_dirs()
+    saved_env = {
+        k: os.environ.get(k)
+        for k in (
+            "CUDA_VISIBLE_DEVICES",
+            "SLEEK_PTX_CUBIN_CACHE",
+            "SLEEK_HOME",
+            "SLEEK_TARGET",
+            "SLEEK_DSL_BLOCK",
+            "SLEEK_PTX_OFFLINE",
+            "SLEEK_AOT_OFFLINE",
+            "SLEEK_PRECOMPILED_ONLY",
+        )
+    }
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    os.environ["SLEEK_PTX_CUBIN_CACHE"] = str(ptx_cache)
-    os.environ["SLEEK_HOME"] = str(sleek_home)
+    os.environ["SLEEK_PTX_CUBIN_CACHE"] = str(warm_ptx)
+    os.environ["SLEEK_HOME"] = str(warm_home)
     os.environ["SLEEK_TARGET"] = str(model_target)
     os.environ["SLEEK_DSL_BLOCK"] = "torch"
     os.environ.pop("SLEEK_PTX_OFFLINE", None)
     os.environ.pop("SLEEK_AOT_OFFLINE", None)
     os.environ.pop("SLEEK_PRECOMPILED_ONLY", None)
 
-    import model as mdl_mod
-    import sleek
-    import sleek.autograd as ag
-    from sleek.dsl.attention import AttentionVariant
+    try:
+        import model as mdl_mod
+        import sleek
+        import sleek.autograd as ag
+        from sleek.dsl.attention import AttentionVariant
 
-    lhns_modal._clear_sleek_compile_caches()
-    _clear_zipsr_compile_caches(study)
+        lhns_modal._clear_sleek_compile_caches()
+        _clear_zipsr_compile_caches(study)
 
-    # 1. Precompile ALL base + v3 Mamba-2 + v3 model pure-PTX helpers (sm_100f, 0 B spills)
-    ptx_log = lhns_modal._precompile_all_pure_ptx(model_target)
-    hr_mods = mdl_mod.load_hnet_repro_modules()
-    m2_v3_rep = hr_mods["mamba2_block"].compile_all_mamba2_v3_ptx(targets=(model_target,), include_fallbacks=True)
-    for kname, per_t in m2_v3_rep.items():
-        if int(per_t[model_target].get("stack_bytes", 0)) != 0:
-            raise RuntimeError(f"Spill in Mamba-2 v3 PTX {kname}@{model_target}: {per_t[model_target]}")
-    mdl_v3_rep = mdl_mod.compile_all_model_v3_ptx(targets=(model_target,))
-    for kname, per_t in mdl_v3_rep.items():
-        if int(per_t[model_target].get("stack_bytes", 0)) != 0:
-            raise RuntimeError(f"Spill in Model v3 PTX {kname}@{model_target}: {per_t[model_target]}")
-
-    # 2. Precompile dynamic_doc_attention + AutogradStep (train with act_grad_dtype & eval) for b200_60m v3
-    cfg = _build_b200_v3_cfg(
-        steps=steps,
-        batch_size=batch_size,
-        depth_mode=depth_mode,
-        v3_overrides=v3_overrides,
-    )
-    mdl = mdl_mod.LoopedHNetSmolModel(cfg)
-    p_specs = mdl.param_specs(dtype="bfloat16")
-    compiled_attn = sleek.compile(
-        AttentionVariant(
-            name=f"hnet_dyn_doc_d{int(cfg.head_dim)}_c",
-            head_dim=int(cfg.head_dim),
-            causal=True,
-            block_mask=True,
-            doc_mask=True,
-            batched=True,
-        ),
-        target=model_target,
-        allow_spill=False,
-    )
-    compiled_attn._ensure_bwd(nondet_dq=False, cta_group=None, load_objects=False)
-
-    b_specs = mdl.batch_specs(batch_size=batch_size, use_embedding_segments=True)
-    all_specs = {**b_specs, **p_specs}
-    arg_names = list(all_specs.keys())
-    p_set = set(p_specs.keys())
-    argnums = tuple(idx for idx, nm in enumerate(arg_names) if nm in p_set)
-    loss_fn = mdl.make_loss_fn(
-        batch_size=batch_size,
-        dtype="bfloat16",
-        use_embedding_segments=True,
-        return_aux=True,
-    )
-
-    def _pos_fn(*args: Any) -> Any:
-        return loss_fn(**dict(zip(arg_names, args, strict=True)))
-
-    train_step = ag.value_and_grad(
-        _pos_fn,
-        specs=all_specs,
-        argnums=argnums,
-        name=f"r109_train_{cfg.name}",
-        optimize=True,
-        act_grad_dtype=str(act_grad_dtype),
-    )
-    train_step.precompile(target=model_target, allow_spill=False)
-
-    eval_step = ag.value_and_grad(
-        _pos_fn,
-        specs=all_specs,
-        argnums=(),
-        name=f"r109_eval_{cfg.name}",
-        optimize=True,
-    )
-    eval_step.precompile(target=model_target, allow_spill=False)
-
-    g_specs = {
-        nm: (
-            tuple(int(d) for d in train_step.step_graph.specs[f"d_{nm}"].shape),
-            str(train_step.step_graph.specs[f"d_{nm}"].dtype),
+        cfg = _build_b200_v3_cfg(
+            steps=steps,
+            batch_size=batch_size,
+            depth_mode=depth_mode,
+            v3_overrides=v3_overrides,
         )
-        for nm in train_step.wrt_names
-    }
-
-    # 3. Precompile AdamW + fused 2-launch PDL MT grad-clip for sm_100f
-    ag.AdamW.precompile_kernels(
-        p_specs,
-        g_specs,
-        target=model_target,
-        max_grad_norm=float(cfg.max_grad_norm),
-        master_weights=True,
-        stochastic_rounding=False,
-        allow_spill=False,
-    )
-
-    # 4. Precompile ZipSR v2 (ULP Kahan, 2-pass PDL per_tensor Cautious, fused clip, FP32-master MT) for sm_100a
-    zipsr_precompile_stats: dict[str, Any] = {}
-    for arm in B200_R109_ARMS:
-        spec = study.optimizer_spec(arm)
-        if spec["kind"] != "zipsr":
-            continue
-        zc = study.ZipSRAdamW.precompile_kernels(
-            p_specs,
-            g_specs,
-            target=zipsr_target,
-            max_grad_norm=float(cfg.max_grad_norm),
-            mode="zipsr",
-            weight_mode=str(spec["weight_mode"]),
-            stochastic_rounding=(spec["weight_mode"] != "bf16_int8_kahan"),
-            use_cautious=bool(spec["use_cautious"]),
-            cautious_mode=str(spec.get("cautious_mode", "per_tensor")),
-            cautious_2d_only=True,
-            cautious_exempt_tokens=tuple(spec["cautious_exempt_tokens"]),
-            fp32_param_tokens=tuple(spec["fp32_param_tokens"]),
-            promote_native_fp32=bool(spec["promote_native_fp32"]),
-            param_lr_scales=mdl.param_lr_scales(),
-            param_wd_scales=mdl.param_wd_scales(),
-            use_hw_cvt_rs=None,
-            allow_spill=False,
-            kernel_version="v4",
-            use_pdl=bool(enable_pdl),
+        mdl = mdl_mod.LoopedHNetSmolModel(cfg)
+        p_specs = mdl.param_specs(dtype="bfloat16")
+        b_specs = mdl.batch_specs(batch_size=batch_size, use_embedding_segments=True)
+        all_specs = {**b_specs, **p_specs}
+        arg_names = list(all_specs.keys())
+        p_set = set(p_specs.keys())
+        argnums = tuple(idx for idx, nm in enumerate(arg_names) if nm in p_set)
+        loss_fn = mdl.make_loss_fn(
+            batch_size=batch_size,
+            dtype="bfloat16",
+            use_embedding_segments=True,
+            return_aux=True,
         )
-        arm_st: dict[str, Any] = {"kernels": len(zc), "cvt_rs_hw": False, "max_stack_bytes": 0}
-        for v in zc.values():
-            if isinstance(v, tuple) and len(v) == 4 and isinstance(v[2], dict):
-                arm_st["max_stack_bytes"] = max(arm_st["max_stack_bytes"], int(v[2].get("stack_bytes", 0)))
-                if isinstance(v[3], str) and "cvt.rs.bf16x2.f32" in v[3]:
-                    arm_st["cvt_rs_hw"] = True
-        if arm_st["max_stack_bytes"] != 0:
-            raise RuntimeError(f"Spill detected in {arm}@{zipsr_target}: {arm_st}")
-        if spec["weight_mode"] == "bf16_sr_noeco" and not arm_st["cvt_rs_hw"]:
-            raise RuntimeError(f"Expected native cvt.rs.bf16x2.f32 in {arm}@{zipsr_target}")
-        zipsr_precompile_stats[arm] = arm_st
-        print(
-            f"[precompile] {arm:38s}@{zipsr_target}: kernels={arm_st['kernels']} "
-            f"cvt_rs_hw={arm_st['cvt_rs_hw']} stack=0B"
+
+        def _pos_fn(*args: Any) -> Any:
+            return loss_fn(**dict(zip(arg_names, args, strict=True)))
+
+        train_step = ag.value_and_grad(
+            _pos_fn,
+            specs=all_specs,
+            argnums=argnums,
+            name=f"r109_train_{cfg.name}",
+            optimize=True,
+            act_grad_dtype=str(act_grad_dtype),
         )
+        eval_step = ag.value_and_grad(
+            _pos_fn,
+            specs=all_specs,
+            argnums=(),
+            name=f"r109_eval_{cfg.name}",
+            optimize=True,
+        )
+        g_specs = {
+            nm: (
+                tuple(int(d) for d in train_step.step_graph.specs[f"d_{nm}"].shape),
+                str(train_step.step_graph.specs[f"d_{nm}"].dtype),
+            )
+            for nm in train_step.wrt_names
+        }
+        lr_scales = mdl.param_lr_scales()
+        wd_scales = mdl.param_wd_scales()
+        workers = lhns_modal._bundle_max_workers()
+
+        def _compile_attn() -> None:
+            compiled_attn = sleek.compile(
+                AttentionVariant(
+                    name=f"hnet_dyn_doc_d{int(cfg.head_dim)}_c",
+                    head_dim=int(cfg.head_dim),
+                    causal=True,
+                    block_mask=True,
+                    doc_mask=True,
+                    batched=True,
+                ),
+                target=model_target,
+                allow_spill=False,
+            )
+            compiled_attn._ensure_bwd(nondet_dq=False, cta_group=None, load_objects=False)
+
+        def _compile_zipsr_arm(arm: str, spec: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+            zc = study.ZipSRAdamW.precompile_kernels(
+                p_specs,
+                g_specs,
+                target=zipsr_target,
+                max_grad_norm=float(cfg.max_grad_norm),
+                mode="zipsr",
+                weight_mode=str(spec["weight_mode"]),
+                stochastic_rounding=(spec["weight_mode"] != "bf16_int8_kahan"),
+                use_cautious=bool(spec["use_cautious"]),
+                cautious_mode=str(spec.get("cautious_mode", "per_tensor")),
+                cautious_2d_only=True,
+                cautious_exempt_tokens=tuple(spec["cautious_exempt_tokens"]),
+                fp32_param_tokens=tuple(spec["fp32_param_tokens"]),
+                promote_native_fp32=bool(spec["promote_native_fp32"]),
+                param_lr_scales=lr_scales,
+                param_wd_scales=wd_scales,
+                use_hw_cvt_rs=None,
+                allow_spill=False,
+                kernel_version="v4",
+                use_pdl=bool(enable_pdl),
+            )
+            arm_st: dict[str, Any] = {"kernels": len(zc), "cvt_rs_hw": False, "max_stack_bytes": 0}
+            for v in zc.values():
+                if isinstance(v, tuple) and len(v) == 4 and isinstance(v[2], dict):
+                    arm_st["max_stack_bytes"] = max(arm_st["max_stack_bytes"], int(v[2].get("stack_bytes", 0)))
+                    if isinstance(v[3], str) and "cvt.rs.bf16x2.f32" in v[3]:
+                        arm_st["cvt_rs_hw"] = True
+            if arm_st["max_stack_bytes"] != 0:
+                raise RuntimeError(f"Spill detected in {arm}@{zipsr_target}: {arm_st}")
+            if spec["weight_mode"] == "bf16_sr_noeco" and not arm_st["cvt_rs_hw"]:
+                raise RuntimeError(f"Expected native cvt.rs.bf16x2.f32 in {arm}@{zipsr_target}")
+            return arm, arm_st
+
+        with lhns_modal._WarmCacheTracker(warm_home, warm_ptx) as tracker:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, workers)) as pool:
+                # 1. ALL base + v3 Mamba-2 + v3 model pure-PTX helpers (already compiled once inside _precompile_all_pure_ptx!)
+                ptx_fut = pool.submit(lhns_modal._precompile_all_pure_ptx, model_target)
+                # 2. dynamic_doc_attention + train/eval AutogradStep + AdamW + ZipSR v2 arms concurrently
+                attn_fut = pool.submit(_compile_attn)
+                train_fut = pool.submit(train_step.precompile, target=model_target, allow_spill=False)
+                eval_fut = pool.submit(eval_step.precompile, target=model_target, allow_spill=False)
+                adamw_fut = pool.submit(
+                    ag.AdamW.precompile_kernels,
+                    p_specs,
+                    g_specs,
+                    target=model_target,
+                    max_grad_norm=float(cfg.max_grad_norm),
+                    master_weights=True,
+                    stochastic_rounding=False,
+                    allow_spill=False,
+                )
+                zipsr_futs: list[concurrent.futures.Future[tuple[str, dict[str, Any]]]] = []
+                for arm in B200_R109_ARMS:
+                    spec = study.optimizer_spec(arm)
+                    if spec["kind"] != "zipsr":
+                        continue
+                    zipsr_futs.append(pool.submit(_compile_zipsr_arm, arm, spec))
+
+                ptx_log = ptx_fut.result()
+                attn_fut.result()
+                train_fut.result()
+                eval_fut.result()
+                adamw_fut.result()
+
+                zipsr_precompile_stats: dict[str, Any] = {}
+                for zf in zipsr_futs:
+                    arm, arm_st = zf.result()
+                    zipsr_precompile_stats[arm] = arm_st
+                    print(
+                        f"[precompile] {arm:38s}@{zipsr_target}: kernels={arm_st['kernels']} "
+                        f"cvt_rs_hw={arm_st['cvt_rs_hw']} stack=0B"
+                    )
+
+            # Stage ONLY the exact manifest-referenced cubins and AOT .so entries into clean bundle_dir
+            tracker.stage_into(ptx_cache, sleek_home)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     # 5. Stage experiment sources, sleek package, libcute_dsl_runtime.so, and r109_corpora_300m slices
     exps_dst = bundle_dir / "exps"
@@ -595,7 +627,7 @@ def precompile_bundle(
             "cubin_count": len(cubins),
             "aot_so_count": len(aot_sos),
         },
-        "ptx_helper_count": len(ptx_log) + len(m2_v3_rep) + len(mdl_v3_rep),
+        "ptx_helper_count": len(ptx_log),
         "zipsr_precompile": zipsr_precompile_stats,
         "precompile_wall_s": round(wall_s, 2),
         "dsl_version": lhns_modal._detect_cutlass_dsl_version(),
@@ -798,7 +830,6 @@ def _run_remote_b200_worker(
             sys.path.insert(0, p)
 
     import sleek
-    import sleek.ptx as ptx_mod
 
     if "torch" in sys.modules:
         raise RuntimeError("Zero-PyTorch invariant violated at Modal worker start!")
