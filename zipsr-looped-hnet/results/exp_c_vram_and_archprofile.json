@@ -1,0 +1,503 @@
+{
+  "schema_version": 1,
+  "updated_utc": "2026-12-23T05:39:26Z",
+  "experiment": "exp_c_vram_and_archprofile",
+  "cpu_smoke": false,
+  "vram_3b_matrix": [
+    {
+      "variant": "bpe_smol",
+      "device": "b200",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 36.902,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 70.109,
+      "fits": true
+    },
+    {
+      "variant": "bpe_smol",
+      "device": "b200",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 24.601,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 57.809,
+      "fits": true
+    },
+    {
+      "variant": "bpe_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 9.043,
+      "optimizer_bytes_per_param": 2.941,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 42.25,
+      "fits": true
+    },
+    {
+      "variant": "bpe_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 6.142,
+      "optimizer_bytes_per_param": 1.997,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 39.35,
+      "fits": true
+    },
+    {
+      "variant": "bpe_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 36.902,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 70.109,
+      "fits": false
+    },
+    {
+      "variant": "bpe_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 24.601,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 57.809,
+      "fits": false
+    },
+    {
+      "variant": "bpe_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 9.043,
+      "optimizer_bytes_per_param": 2.941,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 42.25,
+      "fits": false
+    },
+    {
+      "variant": "bpe_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 3075098624,
+      "params_gb": 6.15,
+      "grads_gb": 12.3,
+      "optimizer_gb": 6.142,
+      "optimizer_bytes_per_param": 1.997,
+      "slab_peak_gb": 14.754,
+      "total_vram_gb": 39.35,
+      "fits": false
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "b200",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 34.411,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 64.301,
+      "fits": true
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "b200",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 22.941,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 52.83,
+      "fits": true
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 6.029,
+      "optimizer_bytes_per_param": 2.103,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 35.919,
+      "fits": true
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 3.075,
+      "optimizer_bytes_per_param": 1.072,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 32.964,
+      "fits": true
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 34.411,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 64.301,
+      "fits": false
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 22.941,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 52.83,
+      "fits": false
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 6.029,
+      "optimizer_bytes_per_param": 2.103,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 35.919,
+      "fits": false
+    },
+    {
+      "variant": "hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 2867578624,
+      "params_gb": 5.735,
+      "grads_gb": 11.47,
+      "optimizer_gb": 3.075,
+      "optimizer_bytes_per_param": 1.072,
+      "slab_peak_gb": 12.682,
+      "total_vram_gb": 32.964,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "b200",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 4.412,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 10.327,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "b200",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 2.941,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 8.856,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 0.794,
+      "optimizer_bytes_per_param": 2.159,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 6.709,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 0.417,
+      "optimizer_bytes_per_param": 1.134,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 6.332,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 4.412,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 10.327,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 2.941,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 8.856,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 0.794,
+      "optimizer_bytes_per_param": 2.159,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 6.709,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet1_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 367644416,
+      "params_gb": 0.735,
+      "grads_gb": 1.471,
+      "optimizer_gb": 0.417,
+      "optimizer_bytes_per_param": 1.134,
+      "slab_peak_gb": 3.707,
+      "total_vram_gb": 6.332,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "b200",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 4.843,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 11.455,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "b200",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 3.229,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 9.841,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 0.916,
+      "optimizer_bytes_per_param": 2.269,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 7.527,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "b200",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 0.507,
+      "optimizer_bytes_per_param": 1.256,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 7.119,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_fp32_master",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 4.843,
+      "optimizer_bytes_per_param": 12.0,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 11.455,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "rtx5090",
+      "optimizer": "adamw_bf16_sr",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 3.229,
+      "optimizer_bytes_per_param": 8.0,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 9.841,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_int8_kahan",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 0.916,
+      "optimizer_bytes_per_param": 2.269,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 7.527,
+      "fits": true
+    },
+    {
+      "variant": "looped_hnet2_smol",
+      "device": "rtx5090",
+      "optimizer": "zipsr_bf16_sr_noeco",
+      "unique_params": 403611424,
+      "params_gb": 0.807,
+      "grads_gb": 1.614,
+      "optimizer_gb": 0.507,
+      "optimizer_bytes_per_param": 1.256,
+      "slab_peak_gb": 4.189,
+      "total_vram_gb": 7.119,
+      "fits": true
+    }
+  ],
+  "official_archprofile_check": {
+    "available": true,
+    "zipsr_version": "0.2.7",
+    "arch_profile_registered": "hnet_smol",
+    "build_zipsr_adamw_accepts_profile_kwarg": false,
+    "num_groups": 5,
+    "groups": [
+      {
+        "group_idx": 0,
+        "fp32_state": true,
+        "cautious_exempt": false,
+        "weight_decay": 0.0,
+        "dtypes": [
+          "torch.float32"
+        ],
+        "params": [
+          "s0_enc0_A_log",
+          "s0_enc0_D",
+          "s0_enc0_dt_bias"
+        ]
+      },
+      {
+        "group_idx": 1,
+        "fp32_state": false,
+        "cautious_exempt": false,
+        "weight_decay": 0.1,
+        "dtypes": [
+          "torch.float32"
+        ],
+        "params": [
+          "s0_enc0_in_proj.weight",
+          "core_l0_wq.weight",
+          "core_l0_wup.weight"
+        ]
+      },
+      {
+        "group_idx": 2,
+        "fp32_state": false,
+        "cautious_exempt": true,
+        "weight_decay": 0.1,
+        "dtypes": [
+          "torch.float32"
+        ],
+        "params": [
+          "byte_embed.weight",
+          "lm_head.weight"
+        ]
+      },
+      {
+        "group_idx": 3,
+        "fp32_state": true,
+        "cautious_exempt": false,
+        "weight_decay": 0.0,
+        "dtypes": [
+          "torch.float32"
+        ],
+        "params": [
+          "s0_enc0_norm.weight",
+          "core_l0_norm1.weight",
+          "final_norm.weight"
+        ]
+      },
+      {
+        "group_idx": 4,
+        "fp32_state": true,
+        "cautious_exempt": true,
+        "weight_decay": 0.1,
+        "dtypes": [
+          "torch.float32"
+        ],
+        "params": [
+          "s0_router.W_q.weight",
+          "s0_router.W_k.weight"
+        ]
+      }
+    ],
+    "router_fp32_protected": true,
+    "core_4bit_cautious": true
+  }
+}

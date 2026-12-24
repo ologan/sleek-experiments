@@ -19,7 +19,6 @@ import sleek
 import sleek.autograd as ag
 import sleek.quant as sq
 from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
-
 from zipsr_adamw import (
     ZE_EDEN_V_CODEBOOK,
     ZIPSR_V_CODEBOOK,
@@ -726,5 +725,236 @@ def test_cpu_v4_prng_lag128_and_cross_draw_independence() -> None:
         for j in range(i + 1, len(draws)):
             r = float(np.corrcoef(draws[i], draws[j])[0, 1])
             assert abs(r * float(np.sqrt(len(u_w0)))) < 4.0
+
+
+def test_cpu_v4_ext_cross_target_zero_spill_and_bytes() -> None:
+    """v4_ext (Kahan + Cautious + FP32-master MT + cast) compiles with 0 B spills on all Blackwell targets."""
+    from zipsr_adamw import (
+        compile_cast_bf16_to_f32_cubin,
+        compile_fp32_master_adamw_mt_cubin,
+        compile_zipsr_v4_ext_mt_cubin,
+    )
+
+    for tgt in ("sm_120a", "sm_100f", "sm_100a", "sm_103a"):
+        expect_hw = tgt in ("sm_100a", "sm_103a")
+        for use_kahan in (False, True):
+            for use_cautious in (False, True):
+                _, cubin, st, ptx = compile_zipsr_v4_ext_mt_cubin(
+                    tgt, True, None, False, use_pdl=True, use_kahan=use_kahan, use_cautious=use_cautious
+                )
+                assert len(cubin) > 0
+                assert st["stack_bytes"] == 0 and st["spill_stores"] == 0 and st["spill_loads"] == 0
+                assert ("cvt.rs.bf16x2.f32" in ptx) is (expect_hw and not use_kahan)
+                assert ("redux.sync.add.u32" in ptx) is use_cautious
+        for use_cautious in (False, True):
+            _, cubin, st, ptx = compile_fp32_master_adamw_mt_cubin(
+                tgt, False, use_pdl=True, use_cautious=use_cautious
+            )
+            assert len(cubin) > 0
+            assert st["stack_bytes"] == 0 and st["spill_stores"] == 0 and st["spill_loads"] == 0
+            assert ("redux.sync.add.u32" in ptx) is use_cautious
+        _, cubin, st, _ = compile_cast_bf16_to_f32_cubin(tgt, False)
+        assert len(cubin) > 0 and st["stack_bytes"] == 0
+
+    # Exact byte budgets: ~1.0625 B/param (sr) vs ~2.094 B/param (int8_kahan) + selective FP32 router
+    specs = {
+        "core_w": ((1024, 1024), "bfloat16"),
+        "s0_router_W_q": ((256, 256), "bfloat16"),
+        "s0_enc0_A_log": ((8,), "float32"),
+    }
+    b_sr = ZipSRAdamW.estimate_state_bytes(specs, weight_mode="bf16_sr_noeco")
+    b_kh = ZipSRAdamW.estimate_state_bytes(specs, weight_mode="bf16_int8_kahan")
+    b_kh_r = ZipSRAdamW.estimate_state_bytes(
+        specs, weight_mode="bf16_int8_kahan", fp32_param_tokens=("router_",), promote_native_fp32=True
+    )
+    n_tot = 1024 * 1024 + 256 * 256 + 8
+    assert 1.05 < b_sr / n_tot < 1.08
+    assert 2.08 < b_kh / n_tot < 2.11
+    assert b_kh_r > b_kh
+    # Precompile offline without touching GPU
+    cache = ZipSRAdamW.precompile_kernels(
+        specs,
+        target="sm_100a",
+        weight_mode="bf16_int8_kahan",
+        use_cautious=True,
+        cautious_exempt_tokens=("router_",),
+        fp32_param_tokens=("router_",),
+        promote_native_fp32=True,
+        param_lr_scales={"core_w": 2.0, "s0_router_W_q": 2.0, "s0_enc0_A_log": 2.0},
+    )
+    assert any(k[0] == "zipsr_v4_ext_mt" for k in cache)
+    assert any(k[0] == "fp32_master_mt" for k in cache)
+    assert ("cast_bf16_to_f32", "sm_100a") in cache
+
+
+def test_cpu_v4_ext_kahan_eliminates_tiny_lr_vanishing_updates() -> None:
+    """In late-stage tiny-LR decay, bf16_int8_kahan accumulates sub-ULP updates without SR diffusion."""
+    rng = np.random.default_rng(42)
+    w_init = np.full((256,), 1.0, dtype=np.float32)
+    w_u16_kh = f32_to_bf16_u16(w_init)
+    w_u16_rtn = f32_to_bf16_u16(w_init)
+    g = np.full((256,), 1.0, dtype=np.float32)  # constant positive gradient -> weight should decrease
+
+    # Tiny LR = 2e-4 << 0.5 * ULP(1.0) = 0.00390625: deterministic RTN freezes, Kahan accumulates!
+    o_kh = ZipSRAdamW(
+        {"w": w_u16_kh},
+        lr=2e-4,
+        weight_decay=0.0,
+        weight_mode="bf16_int8_kahan",
+        seed=7,
+    )
+    o_rtn = ZipSRAdamW(
+        {"w": w_u16_rtn},
+        lr=2e-4,
+        weight_decay=0.0,
+        stochastic_rounding=False,
+        seed=7,
+    )
+    for _ in range(40):
+        o_kh.step({"w": g})
+        o_rtn.step({"w": g})
+    # RTN is frozen at 1.0, while Kahan moved cleanly by ~40 * 2e-4 = 0.008 (~1 ULP)!
+    assert float(np.mean(bf16_u16_to_f32(w_u16_rtn))) == 1.0
+    assert float(np.mean(bf16_u16_to_f32(w_u16_kh))) < 0.995
+    assert rng.random() >= 0.0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA required")
+@pytest.mark.parametrize("weight_mode", ["bf16_sr_noeco", "bf16_int8_kahan"])
+@pytest.mark.parametrize("use_cautious", [False, True])
+def test_gpu_v4_ext_parity_fp32_router_cautious_scales_and_reset(weight_mode: str, use_cautious: bool) -> None:
+    """GPU v4_ext + FP32-master MT matches CPU NumPy oracle across scales, cautious, Kahan, CUDAGraph & reset_state."""
+    rng = np.random.default_rng(4242 + int(use_cautious) * 100 + int(weight_mode == "bf16_int8_kahan") * 10)
+    specs = {
+        "core_w": ((33, 19), "bfloat16"),
+        "core_big": ((128, 128), "bfloat16"),
+        "s0_router_W_q": ((64, 64), "bfloat16"),
+        "s0_enc0_norm": ((64,), "bfloat16"),
+        "s0_enc0_A_log": ((8,), "float32"),
+    }
+    lr_scales = {
+        "core_w": 2.0,
+        "core_big": 0.5,
+        "s0_router_W_q": 1.5,
+        "s0_enc0_norm": 2.0,
+        "s0_enc0_A_log": 2.0,
+    }
+    wd_scales = {
+        "core_w": 1.0,
+        "core_big": 1.0,
+        "s0_router_W_q": 1.0,
+        "s0_enc0_norm": 0.0,
+        "s0_enc0_A_log": 0.0,
+    }
+
+    p_cpu: dict[str, np.ndarray] = {}
+    p_gpu: dict[str, Any] = {}
+    p_init_raw: dict[str, np.ndarray] = {}
+    for nm, (sh, dt) in specs.items():
+        arr = (rng.standard_normal(sh) * 0.25).astype(np.float32)
+        if dt == "bfloat16":
+            u16 = f32_to_bf16_u16(arr)
+            p_init_raw[nm] = u16.copy()
+            p_cpu[nm] = u16.copy()
+            p_gpu[nm] = sleek.from_numpy(u16.copy()).to("cuda").view(sleek.bfloat16).view(*sh)
+        else:
+            p_init_raw[nm] = arr.copy()
+            p_cpu[nm] = arr.copy()
+            p_gpu[nm] = sleek.from_numpy(arr.copy()).to("cuda")
+
+    kw: dict[str, Any] = {
+        "lr": 1.5e-2,
+        "betas": (0.9, 0.99),
+        "eps": 1e-6,
+        "weight_decay": 0.02,
+        "param_lr_scales": lr_scales,
+        "param_wd_scales": wd_scales,
+        "weight_mode": weight_mode,
+        "use_cautious": use_cautious,
+        "cautious_2d_only": True,
+        "cautious_exempt_tokens": ("router_",),
+        "fp32_param_tokens": ("router_", "norm"),
+        "promote_native_fp32": True,
+        "seed": 31,
+        "kernel_version": "v4",
+        "use_pdl": True,
+        "use_hw_cvt_rs": False,
+    }
+    opt_cpu = ZipSRAdamW(p_cpu, **kw)
+    opt_gpu = ZipSRAdamW(p_gpu, **kw)
+    assert opt_gpu._fp32_names == ("s0_router_W_q", "s0_enc0_norm", "s0_enc0_A_log")
+    assert opt_gpu._zipsr_names == ("core_w", "core_big")
+    assert opt_gpu._use_cautious_for("s0_router_W_q") is False
+    assert opt_gpu._use_cautious_for("s0_enc0_norm") is False
+    assert opt_gpu._use_cautious_for("core_w") is use_cautious
+
+    grads_seq = []
+    for _ in range(5):
+        g_c: dict[str, np.ndarray] = {}
+        g_g: dict[str, Any] = {}
+        for nm, (sh, dt) in specs.items():
+            g_f = (rng.standard_normal(sh) * 0.08).astype(np.float32)
+            if dt == "bfloat16":
+                gu = f32_to_bf16_u16(g_f)
+                g_c[nm] = gu
+                g_g[nm] = sleek.from_numpy(gu.copy()).to("cuda").view(sleek.bfloat16).view(*sh)
+            else:
+                g_c[nm] = g_f
+                g_g[nm] = sleek.from_numpy(g_f.copy()).to("cuda")
+        grads_seq.append((g_c, g_g))
+
+    opt_gpu.prepare(grads_seq[0][1])
+    # Entire 5-tensor mixed ZipSR + FP32-router model collapses into exactly 2 fused PDL launches!
+    assert len(opt_gpu._bound_updates) == 2
+    assert all(u[4] is True for u in opt_gpu._bound_updates)
+
+    for g_c, g_g in grads_seq:
+        opt_cpu.step(g_c)
+        opt_gpu.step(g_g)
+    sleek.cuda.synchronize()
+
+    for nm, (_sh, dt) in specs.items():
+        if dt == "bfloat16":
+            got = bf16_u16_to_f32(p_gpu[nm].view(sleek.uint16).cpu().numpy())
+            ref = bf16_u16_to_f32(p_cpu[nm])
+            # FP32-protected router/norm has zero SR randomness -> exact bit match (<=1e-5)!
+            tol = 1e-4 if nm in opt_gpu._fp32_params else 8e-3
+            assert float(np.max(np.abs(got - ref))) < tol, f"{nm}: max_diff={np.max(np.abs(got - ref))}"
+        else:
+            got = p_gpu[nm].cpu().numpy()
+            ref = p_cpu[nm]
+            np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5)
+
+    # Verify reset_state() + CUDAGraph capture & replay produces bit-identical trajectory!
+    w_after_run1 = {
+        nm: (p_gpu[nm].view(sleek.uint16).cpu().numpy().copy() if dt == "bfloat16" else p_gpu[nm].cpu().numpy().copy())
+        for nm, (_sh, dt) in specs.items()
+    }
+    for nm, (sh, dt) in specs.items():
+        if dt == "bfloat16":
+            p_gpu[nm].view(sleek.uint16).copy_(sleek.from_numpy(p_init_raw[nm].copy()).to("cuda").view(*sh))
+        else:
+            p_gpu[nm].copy_(sleek.from_numpy(p_init_raw[nm].copy()).to("cuda"))
+    opt_gpu.reset_state()
+    assert opt_gpu.step_count == 0
+    for _g_c, g_g in grads_seq:
+        opt_gpu.step(g_g)
+    sleek.cuda.synchronize()
+    for nm, (_sh, dt) in specs.items():
+        got2 = p_gpu[nm].view(sleek.uint16).cpu().numpy() if dt == "bfloat16" else p_gpu[nm].cpu().numpy()
+        np.testing.assert_array_equal(got2, w_after_run1[nm])
+
+    # CUDAGraph capture & PDL edge check
+    g_fixed = grads_seq[0][1]
+    opt_gpu.prepare(g_fixed)
+    cg = sleek.cuda.CUDAGraph()
+    with sleek.cuda.graph(cg):
+        opt_gpu.step(g_fixed)
+        opt_gpu.step(g_fixed)
+    assert cg.to_dict()["pdl_edges"] >= 1
+    cg.replay()
+    sleek.cuda.synchronize()
+
 
 

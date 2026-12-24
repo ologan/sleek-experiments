@@ -27,9 +27,12 @@ Compresses AdamW optimizer state from ``12.0 B/param`` (FP32 master + m + v) dow
 from __future__ import annotations
 
 import functools
+import importlib.util
 import math
 import struct
-from collections.abc import Callable, Iterable
+import sys
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -39,6 +42,59 @@ import sleek.quant as sq
 from sleek.arena import Arena, Layout
 from sleek.ptx import get_native_kernel, resolve_stream, resolve_target
 from sleek.quant import bf16_u16_to_f32, f32_to_bf16_u16
+
+
+def _load_v4_ext_mod() -> Any:
+    mod_name = "zipsr_v4_ext_ptx"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    path = Path(__file__).resolve().with_name("zipsr_v4_ext_ptx.py")
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not locate {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_v4_ext = _load_v4_ext_mod()
+ZIPSR_V4_EXT_BLOCKS_PER_WARP = _v4_ext.ZIPSR_V4_EXT_BLOCKS_PER_WARP
+compile_cast_bf16_to_f32_cubin = _v4_ext.compile_cast_bf16_to_f32_cubin
+compile_fp32_master_adamw_mt_cubin = _v4_ext.compile_fp32_master_adamw_mt_cubin
+compile_zipsr_v4_ext_mt_cubin = _v4_ext.compile_zipsr_v4_ext_mt_cubin
+fp32_master_step_numpy_param = _v4_ext.fp32_master_step_numpy_param
+generate_fp32_master_adamw_mt_ptx = _v4_ext.generate_fp32_master_adamw_mt_ptx
+generate_zipsr_v4_ext_ptx = _v4_ext.generate_zipsr_v4_ext_ptx
+zipsr_v4_ext_step_numpy_param = _v4_ext.zipsr_v4_ext_step_numpy_param
+
+
+def _resolve_fp32_param_set(
+    param_specs: Mapping[str, tuple[tuple[int, ...], str]],
+    *,
+    fp32_param_tokens: tuple[str, ...] = (),
+    fp32_param_names: set[str] | tuple[str, ...] | list[str] | None = None,
+    promote_native_fp32: bool = False,
+) -> frozenset[str]:
+    names = set(fp32_param_names or ())
+    toks = tuple(str(t).lower() for t in fp32_param_tokens if t)
+    out: set[str] = set()
+    for nm, (_sh, dt) in param_specs.items():
+        if nm in names or (promote_native_fp32 and str(dt) == "float32"):
+            out.add(nm)
+        elif toks:
+            nm_l = nm.lower()
+            if any(tok in nm_l for tok in toks):
+                out.add(nm)
+    return frozenset(out)
+
+
+def _is_cautious_exempt(name: str, exempt_tokens: tuple[str, ...]) -> bool:
+    if not exempt_tokens:
+        return False
+    nm_l = name.lower()
+    return any(tok.lower() in nm_l for tok in exempt_tokens if tok)
 
 if TYPE_CHECKING:
     TorchZipSRAdamW: Any
@@ -2684,12 +2740,21 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
+        param_lr_scales: Mapping[str, float] | None = None,
+        param_wd_scales: Mapping[str, float] | None = None,
         max_grad_norm: float | None = None,
         mode: str = "zipsr",
+        weight_mode: str = "bf16_sr_noeco",
         block_size: int = ZIPSR_BLOCK_SIZE,
         stochastic_rounding: bool = True,
         sr_first_moment: bool = False,
         sr_param_names: set[str] | tuple[str, ...] | list[str] | None = None,
+        use_cautious: bool = False,
+        cautious_2d_only: bool = True,
+        cautious_exempt_tokens: tuple[str, ...] | list[str] = (),
+        fp32_param_tokens: tuple[str, ...] | list[str] = (),
+        fp32_param_names: set[str] | tuple[str, ...] | list[str] | None = None,
+        promote_native_fp32: bool = False,
         seed: int = 0,
         use_hw_cvt_rs: bool | None = None,
         target: str | None = None,
@@ -2702,6 +2767,10 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             raise ValueError(f"ZipSRAdamW currently supports block_size={ZIPSR_BLOCK_SIZE}, got {block_size}")
         if mode not in ("zipsr", "ze_eden", "naive_rtn"):
             raise ValueError(f"ZipSRAdamW mode must be 'zipsr', 'ze_eden', or 'naive_rtn', got {mode!r}")
+        if weight_mode not in ("bf16_sr_noeco", "bf16_int8_kahan"):
+            raise ValueError(
+                f"ZipSRAdamW weight_mode must be 'bf16_sr_noeco' or 'bf16_int8_kahan', got {weight_mode!r}"
+            )
         if kernel_version not in ("v1", "v2", "v3", "v4"):
             raise ValueError(f"ZipSRAdamW kernel_version must be 'v1', 'v2', 'v3', or 'v4', got {kernel_version!r}")
 
@@ -2712,6 +2781,8 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             betas=betas,
             eps=eps,
             weight_decay=weight_decay,
+            param_lr_scales=param_lr_scales,
+            param_wd_scales=param_wd_scales,
             max_grad_norm=max_grad_norm,
             seed=seed,
             use_hw_cvt_rs=use_hw_cvt_rs,
@@ -2719,14 +2790,24 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             locality_domain=locality_domain,
         )
         self.mode = str(mode)
+        self.weight_mode = str(weight_mode)
+        self.use_kahan = self.weight_mode == "bf16_int8_kahan"
         self.block_size = int(block_size)
-        self.stochastic_rounding = bool(stochastic_rounding)
+        self.stochastic_rounding = bool(stochastic_rounding) and (not self.use_kahan)
         self.sr_first_moment = bool(sr_first_moment)
         self.sr_param_names = frozenset(sr_param_names or ())
+        self.use_cautious = bool(use_cautious)
+        self.cautious_2d_only = bool(cautious_2d_only)
+        self.cautious_exempt_tokens = tuple(str(t) for t in cautious_exempt_tokens)
+        self.fp32_param_tokens = tuple(str(t) for t in fp32_param_tokens)
+        self.fp32_param_names = frozenset(fp32_param_names or ())
+        self.promote_native_fp32 = bool(promote_native_fp32)
         self.kernel_version = str(kernel_version)
         self.use_pdl = bool(use_pdl)
         self._mt_desc_buf: Any = None
         self._mt_ends_buf: Any = None
+        self._fp32_desc_buf: Any = None
+        self._fp32_ends_buf: Any = None
 
         if self.is_numpy:
             self.target = target or "cpu"
@@ -2734,60 +2815,179 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             prefer_arch = (target is None) and (use_hw_cvt_rs is not False)
             self.target = str(resolve_target(target, prefer_arch_specific=prefer_arch))
 
+        p_specs: dict[str, tuple[tuple[int, ...], str]] = {
+            k: (
+                tuple(int(d) for d in v.shape),
+                ("bfloat16" if (self.is_numpy and v.dtype == np.uint16) else str(v.dtype.name)),
+            )
+            for k, v in self.params.items()
+        }
+        self._fp32_params: frozenset[str] = _resolve_fp32_param_set(
+            p_specs,
+            fp32_param_tokens=self.fp32_param_tokens,
+            fp32_param_names=self.fp32_param_names,
+            promote_native_fp32=self.promote_native_fp32,
+        )
+        self._fp32_names: tuple[str, ...] = tuple(nm for nm in self.param_names if nm in self._fp32_params)
+        self._fp32_bf16_names: tuple[str, ...] = tuple(
+            nm for nm in self._fp32_names if p_specs[nm][1] != "float32"
+        )
+        self._zipsr_names: tuple[str, ...] = tuple(nm for nm in self.param_names if nm not in self._fp32_params)
+
         self._n_blocks: dict[str, int] = {}
         for nm, p in self.params.items():
             numel = int(p.size) if self.is_numpy else int(p.numel())
             self._n_blocks[nm] = max(1, (numel + self.block_size - 1) // self.block_size)
 
+        self.q_arena: Any = None
+        self.scale_arena: Any = None
+        self.kahan_q_arena: Any = None
+        self.fp32_mv_arena: Any = None
+        self.fp32_master_arena: Any = None
+
         if self.is_numpy:
             self._np_mq = {
-                nm: np.full(nb * (self.block_size // 2), 0x77, dtype=np.uint8)
-                for nm, nb in self._n_blocks.items()
+                nm: np.full(self._n_blocks[nm] * (self.block_size // 2), 0x77, dtype=np.uint8)
+                for nm in self._zipsr_names
             }
             self._np_vq = {
-                nm: np.zeros(nb * (self.block_size // 2), dtype=np.uint8)
-                for nm, nb in self._n_blocks.items()
+                nm: np.zeros(self._n_blocks[nm] * (self.block_size // 2), dtype=np.uint8)
+                for nm in self._zipsr_names
             }
-            self._np_sm = {nm: np.zeros(nb, dtype=np.float32) for nm, nb in self._n_blocks.items()}
-            self._np_sv = {nm: np.zeros(nb, dtype=np.float32) for nm, nb in self._n_blocks.items()}
-            self.q_arena = None
-            self.scale_arena = None
+            self._np_sm = {nm: np.zeros(self._n_blocks[nm], dtype=np.float32) for nm in self._zipsr_names}
+            self._np_sv = {nm: np.zeros(self._n_blocks[nm], dtype=np.float32) for nm in self._zipsr_names}
+            self._np_cq = (
+                {nm: np.zeros(self._n_blocks[nm] * self.block_size, dtype=np.uint8) for nm in self._zipsr_names}
+                if self.use_kahan
+                else {}
+            )
+            self._np_sc = (
+                {nm: np.zeros(self._n_blocks[nm], dtype=np.float32) for nm in self._zipsr_names}
+                if self.use_kahan
+                else {}
+            )
+            self._np_fp32_m = {nm: np.zeros(self.params[nm].shape, dtype=np.float32) for nm in self._fp32_names}
+            self._np_fp32_v = {nm: np.zeros(self.params[nm].shape, dtype=np.float32) for nm in self._fp32_names}
+            self._np_fp32_master: dict[str, np.ndarray] = {}
+            for nm in self._fp32_names:
+                p_arr = self.params[nm]
+                if p_arr.dtype == np.uint16:
+                    self._np_fp32_master[nm] = bf16_u16_to_f32(p_arr).astype(np.float32)
+                elif p_arr.dtype == np.float32:
+                    self._np_fp32_master[nm] = p_arr
+                else:
+                    self._np_fp32_master[nm] = np.asarray(p_arr, dtype=np.float32).copy()
             self.state_bytes = self.estimate_state_bytes(
-                {k: (tuple(int(d) for d in v.shape), str(v.dtype.name)) for k, v in self.params.items()},
+                p_specs,
                 max_grad_norm=self.max_grad_norm,
+                weight_mode=self.weight_mode,
+                fp32_param_tokens=self.fp32_param_tokens,
+                fp32_param_names=self.fp32_param_names,
+                promote_native_fp32=self.promote_native_fp32,
             )
             return
 
-        # Packed 4-bit uint8 Arena (m_q, v_q): 64 bytes per 128-element block
-        q_items = [(nm, (self._n_blocks[nm] * (self.block_size // 2),)) for nm in self.param_names]
-        self.q_layout = Layout([("q", q_items)], align=16)
-        self.q_arena = Arena(
-            self.q_layout,
-            {"m_q": sleek.uint8, "v_q": sleek.uint8},
-            device="cuda",
-            locality_domain=self.locality_domain,
-        )
-        self.q_arena.storage("m_q").fill_(0x77)
-        self.q_arena.storage("v_q").fill_(0)
+        # Packed 4-bit uint8 Arena (m_q, v_q) + Per-block FP32 scales (+ optional int8 Kahan residual)
+        if self._zipsr_names:
+            q_items = [(nm, (self._n_blocks[nm] * (self.block_size // 2),)) for nm in self._zipsr_names]
+            self.q_layout = Layout([("q", q_items)], align=16)
+            self.q_arena = Arena(
+                self.q_layout,
+                {"m_q": sleek.uint8, "v_q": sleek.uint8},
+                device="cuda",
+                locality_domain=self.locality_domain,
+            )
+            self.q_arena.storage("m_q").fill_(0x77)
+            self.q_arena.storage("v_q").fill_(0)
 
-        # Per-block FP32 scales Arena (s_m, s_v): 4 bytes per 128-element block
-        sc_blk_items = [(nm, (self._n_blocks[nm],)) for nm in self.param_names]
-        self.scale_layout = Layout([("scales", sc_blk_items)], align=16)
-        self.scale_arena = Arena(
-            self.scale_layout,
-            {"s_m": sleek.float32, "s_v": sleek.float32},
-            device="cuda",
-            locality_domain=self.locality_domain,
-        )
-        self.scale_arena.storage("s_m").fill_(0.0)
-        self.scale_arena.storage("s_v").fill_(0.0)
+            sc_blk_items = [(nm, (self._n_blocks[nm],)) for nm in self._zipsr_names]
+            self.scale_layout = Layout([("scales", sc_blk_items)], align=16)
+            scale_slots: dict[str, Any] = {"s_m": sleek.float32, "s_v": sleek.float32}
+            if self.use_kahan:
+                scale_slots["s_c"] = sleek.float32
+            self.scale_arena = Arena(
+                self.scale_layout,
+                scale_slots,
+                device="cuda",
+                locality_domain=self.locality_domain,
+            )
+            self.scale_arena.storage("s_m").fill_(0.0)
+            self.scale_arena.storage("s_v").fill_(0.0)
+            if self.use_kahan:
+                self.scale_arena.storage("s_c").fill_(0.0)
+                kq_items = [(nm, (self._n_blocks[nm] * self.block_size,)) for nm in self._zipsr_names]
+                self.kahan_q_layout = Layout([("kahan_q", kq_items)], align=16)
+                self.kahan_q_arena = Arena(
+                    self.kahan_q_layout,
+                    {"c_q": sleek.uint8},
+                    device="cuda",
+                    locality_domain=self.locality_domain,
+                )
+                self.kahan_q_arena.storage("c_q").fill_(0)
+
+        # Selective FP32-master AdamW Arena for protected params (routers, norms, embeds, SSM scalars)
+        if self._fp32_names:
+            mv_items = [(nm, tuple(int(d) for d in self.params[nm].shape)) for nm in self._fp32_names]
+            self.fp32_mv_layout = Layout([("fp32_mv", mv_items)], align=16)
+            self.fp32_mv_arena = Arena(
+                self.fp32_mv_layout,
+                {"m": sleek.float32, "v": sleek.float32},
+                device="cuda",
+                locality_domain=self.locality_domain,
+            )
+            self.fp32_mv_arena.storage("m").fill_(0.0)
+            self.fp32_mv_arena.storage("v").fill_(0.0)
+
+        if self._fp32_bf16_names:
+            ms_items = [(nm, tuple(int(d) for d in self.params[nm].shape)) for nm in self._fp32_bf16_names]
+            self.fp32_master_layout = Layout([("fp32_master", ms_items)], align=16)
+            self.fp32_master_arena = Arena(
+                self.fp32_master_layout,
+                {"master": sleek.float32},
+                device="cuda",
+                locality_domain=self.locality_domain,
+            )
+            self._sync_fp32_masters_from_params_gpu()
 
         self._init_gpu_scalars(alloc_step_u32=True)
 
         self.state_bytes = self.estimate_state_bytes(
-            {k: (tuple(int(d) for d in v.shape), str(v.dtype.name)) for k, v in self.params.items()},
+            p_specs,
             max_grad_norm=self.max_grad_norm,
+            weight_mode=self.weight_mode,
+            fp32_param_tokens=self.fp32_param_tokens,
+            fp32_param_names=self.fp32_param_names,
+            promote_native_fp32=self.promote_native_fp32,
         )
+
+    def _sync_fp32_masters_from_params_gpu(self) -> None:
+        if not self._fp32_bf16_names or self.fp32_master_arena is None:
+            return
+        kname, cubin, _, _ = compile_cast_bf16_to_f32_cubin(self.target, self.allow_spill)
+        nk_cast = get_native_kernel("zipsr_exp", ("cast_bf16_to_f32", self.target), kname, cubin)
+        for nm in self._fp32_bf16_names:
+            p = self.params[nm]
+            dst = self.fp32_master_arena.view("master", nm)
+            numel = int(p.numel())
+            grid_x = (numel + 255) // 256
+            nk_cast.launch((grid_x, 1, 1), (256, 1, 1), [p, dst, ("u32", numel)])
+
+    def _has_non_unit_scales(self) -> bool:
+        return any(v != 1.0 for v in self.param_lr_scales.values()) or any(
+            v != 1.0 for v in self.param_wd_scales.values()
+        )
+
+    def _needs_v4_ext(self) -> bool:
+        return bool(
+            self.use_kahan or self.use_cautious or self._fp32_names or self._has_non_unit_scales()
+        )
+
+    def _use_cautious_for(self, name: str) -> bool:
+        if not self.use_cautious:
+            return False
+        if self.cautious_2d_only and len(self.params[name].shape) < 2:
+            return False
+        return not _is_cautious_exempt(name, self.cautious_exempt_tokens)
 
     @staticmethod
     def estimate_state_bytes(
@@ -2795,21 +2995,54 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         *,
         max_grad_norm: float | None = None,
         block_size: int = ZIPSR_BLOCK_SIZE,
+        weight_mode: str = "bf16_sr_noeco",
+        fp32_param_tokens: tuple[str, ...] | list[str] = (),
+        fp32_param_names: set[str] | tuple[str, ...] | list[str] | None = None,
+        promote_native_fp32: bool = False,
     ) -> int:
-        """Exact GPU optimizer state bytes (packed 4-bit m_q/v_q + FP32 block scales + scalars)."""
+        """Exact GPU optimizer state bytes across ZipSR 4-bit, optional int8 Kahan, and selective FP32."""
+        use_kahan = str(weight_mode) == "bf16_int8_kahan"
+        fp32_set = _resolve_fp32_param_set(
+            param_specs,
+            fp32_param_tokens=tuple(str(t) for t in fp32_param_tokens),
+            fp32_param_names=fp32_param_names,
+            promote_native_fp32=promote_native_fp32,
+        )
         q_items = []
         s_items = []
-        for nm, (sh, _dt) in param_specs.items():
+        kq_items = []
+        fp32_mv_items = []
+        fp32_ms_items = []
+        for nm, (sh, dt) in param_specs.items():
+            if nm in fp32_set:
+                fp32_mv_items.append((nm, tuple(int(d) for d in sh)))
+                if str(dt) != "float32":
+                    fp32_ms_items.append((nm, tuple(int(d) for d in sh)))
+                continue
             numel = int(math.prod(sh)) if sh else 1
             nb = max(1, (numel + int(block_size) - 1) // int(block_size))
             q_items.append((nm, (nb * (int(block_size) // 2),)))
             s_items.append((nm, (nb,)))
-        q_layout = Layout([("q", q_items)], align=16)
-        s_layout = Layout([("scales", s_items)], align=16)
+            if use_kahan:
+                kq_items.append((nm, (nb * int(block_size),)))
+        total = 0
+        if q_items:
+            q_layout = Layout([("q", q_items)], align=16)
+            s_layout = Layout([("scales", s_items)], align=16)
+            total += int(q_layout.total) * 2 + int(s_layout.total) * 4 * (3 if use_kahan else 2)
+            if use_kahan:
+                kq_layout = Layout([("kahan_q", kq_items)], align=16)
+                total += int(kq_layout.total)
+        if fp32_mv_items:
+            mv_layout = Layout([("fp32_mv", fp32_mv_items)], align=16)
+            total += int(mv_layout.total) * 4 * 2
+        if fp32_ms_items:
+            ms_layout = Layout([("fp32_master", fp32_ms_items)], align=16)
+            total += int(ms_layout.total) * 4
         sc_bytes = ag.StaticArenaOptimizer.estimate_scalar_and_clip_bytes(
             param_specs, max_grad_norm=max_grad_norm, has_step_u32=True
         )
-        return int(q_layout.total) * 2 + int(s_layout.total) * 4 * 2 + sc_bytes
+        return total + sc_bytes
 
     def explain(self) -> str:
         """Pure-CPU summary showing exact byte budget and compression vs FP32-master AdamW."""
@@ -2817,14 +3050,71 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         fp32_master_state = total_elems * 12
         ratio = fp32_master_state / max(1, self.state_bytes)
         clip_s = f", max_grad_norm={self.max_grad_norm:g}" if self.max_grad_norm is not None else ""
+        ext_parts: list[str] = []
+        if self.use_kahan:
+            ext_parts.append("weight_mode='bf16_int8_kahan'")
+        if self.use_cautious:
+            n_caut = sum(1 for nm in self.param_names if self._use_cautious_for(nm))
+            ext_parts.append(f"cautious={n_caut}/{len(self.param_names)}")
+        if self._fp32_names:
+            fp32_elems = sum(
+                int(self.params[nm].size) if self.is_numpy else int(self.params[nm].numel())
+                for nm in self._fp32_names
+            )
+            ext_parts.append(f"fp32_params={len(self._fp32_names)} ({100.0 * fp32_elems / max(1, total_elems):.2f}%)")
+        ext_s = (", " + ", ".join(ext_parts)) if ext_parts else ""
+        grp_s = self._param_groups_explain_suffix()
         return (
             f"ZipSRAdamW(mode={self.mode!r}, params={len(self.param_names)}, elems={total_elems:,}, "
             f"lr={self.lr:g}, betas=({self.beta1:g}, {self.beta2:g}), wd={self.weight_decay:g}, "
             f"eps={self.eps:g}{clip_s}, stochastic_rounding={self.stochastic_rounding}, "
-            f"sr_first_moment={self.sr_first_moment}, block_size={self.block_size}, target={self.target!r})\n"
+            f"sr_first_moment={self.sr_first_moment}{ext_s}{grp_s}, block_size={self.block_size}, target={self.target!r})\n"
             f"  optimizer_state : {self.state_bytes:,} B ({self.state_bytes / (1 << 20):.3f} MiB, "
             f"{self.bytes_per_param:.3f} B/param vs 12.000 B/param FP32-master AdamW -> {ratio:.2f}x smaller)"
         )
+
+    def reset_state(self) -> None:
+        """Reset all optimizer moments, scales, Kahan residuals, FP32 masters, and step counters in-place."""
+        self.step_count = 0
+        self._last_np_grad_norm = 0.0
+        if self.is_numpy:
+            for nm in self._zipsr_names:
+                self._np_mq[nm].fill(0x77)
+                self._np_vq[nm].fill(0)
+                self._np_sm[nm].fill(0.0)
+                self._np_sv[nm].fill(0.0)
+                if self.use_kahan:
+                    self._np_cq[nm].fill(0)
+                    self._np_sc[nm].fill(0.0)
+            for nm in self._fp32_names:
+                self._np_fp32_m[nm].fill(0.0)
+                self._np_fp32_v[nm].fill(0.0)
+                p_arr = self.params[nm]
+                if p_arr.dtype == np.uint16:
+                    self._np_fp32_master[nm][...] = bf16_u16_to_f32(p_arr).astype(np.float32)
+                elif p_arr.dtype == np.float32:
+                    self._np_fp32_master[nm] = p_arr
+                else:
+                    self._np_fp32_master[nm][...] = np.asarray(p_arr, dtype=np.float32)
+            return
+
+        if self.q_arena is not None:
+            self.q_arena.storage("m_q").fill_(0x77)
+            self.q_arena.storage("v_q").fill_(0)
+        if self.scale_arena is not None:
+            self.scale_arena.storage("s_m").fill_(0.0)
+            self.scale_arena.storage("s_v").fill_(0.0)
+            if self.use_kahan:
+                self.scale_arena.storage("s_c").fill_(0.0)
+        if self.kahan_q_arena is not None:
+            self.kahan_q_arena.storage("c_q").fill_(0)
+        if self.fp32_mv_arena is not None:
+            self.fp32_mv_arena.storage("m").fill_(0.0)
+            self.fp32_mv_arena.storage("v").fill_(0.0)
+        if self.fp32_master_arena is not None:
+            self._sync_fp32_masters_from_params_gpu()
+        self._load_gpu_scalar_state({}, step_val=0, lr_val=self.lr)
+        sleek.cuda.synchronize()
 
     def _use_sr_m(self, name: str) -> bool:
         return self.sr_first_moment or (name in self.sr_param_names)
@@ -2839,75 +3129,150 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         clip_ops = self._build_clip_ops(grads, target=self.target)
         self._bound_tick = self._build_tick_u32_callable(target=self.target)
 
+        has_f32_zipsr_grad = any(str(grads[nm].dtype.name) == "float32" for nm in self._zipsr_names)
+        use_ext = (self._needs_v4_ext() or has_f32_zipsr_grad) and self.kernel_version == "v4"
         updates: list[tuple[sleek.NativeKernel, tuple[int, int, int], tuple[int, int, int], list[Any], bool]] = []
         mt_names: list[str] = []
         per_tensor_names: list[str] = []
-        for nm in self.param_names:
+        for nm in self._zipsr_names:
             p = self.params[nm]
             g = grads[nm]
-            if _is_mt_fast_path(self.kernel_version, self.mode, str(p.dtype.name), str(g.dtype.name), self._use_sr_m(nm)):
+            dt_p = str(p.dtype.name)
+            dt_g = str(g.dtype.name)
+            sr_m = self._use_sr_m(nm)
+            if (
+                use_ext
+                and self.mode == "zipsr"
+                and dt_p == "bfloat16"
+                and dt_g in ("bfloat16", "float32")
+                and not sr_m
+            ) or ((not use_ext) and _is_mt_fast_path(self.kernel_version, self.mode, dt_p, dt_g, sr_m)):
                 mt_names.append(nm)
             else:
                 per_tensor_names.append(nm)
 
         min_mt = 1 if self.kernel_version == "v4" else 2
         if len(mt_names) >= min_mt:
-            desc_bytes = bytearray()
-            blk_ends: list[int] = []
-            cur_blk = 0
-            for nm in mt_names:
-                p = self.params[nm]
-                g = grads[nm]
-                n_blocks = self._n_blocks[nm]
-                desc_bytes.extend(
-                    struct.pack(
-                        "<6Q4I",
-                        int(p.data_ptr()),
-                        int(g.data_ptr()),
-                        int(self.q_arena.view("m_q", nm).data_ptr()),
-                        int(self.q_arena.view("v_q", nm).data_ptr()),
-                        int(self.scale_arena.view("s_m", nm).data_ptr()),
-                        int(self.scale_arena.view("s_v", nm).data_ptr()),
-                        cur_blk,
-                        int(p.numel()),
-                        int(self._param_ids[nm]),
-                        0,
+            if use_ext:
+                desc_bytes = bytearray()
+                blk_ends: list[int] = []
+                cur_blk = 0
+                for nm in mt_names:
+                    p = self.params[nm]
+                    g = grads[nm]
+                    n_blocks = self._n_blocks[nm]
+                    cq_ptr = int(self.kahan_q_arena.view("c_q", nm).data_ptr()) if self.use_kahan else 0
+                    sc_ptr = int(self.scale_arena.view("s_c", nm).data_ptr()) if self.use_kahan else 0
+                    flags = (1 if self._use_cautious_for(nm) else 0) | (2 if str(g.dtype.name) == "float32" else 0)
+                    desc_bytes.extend(
+                        struct.pack(
+                            "<8Q4I2f2I",
+                            int(p.data_ptr()),
+                            int(g.data_ptr()),
+                            int(self.q_arena.view("m_q", nm).data_ptr()),
+                            int(self.q_arena.view("v_q", nm).data_ptr()),
+                            int(self.scale_arena.view("s_m", nm).data_ptr()),
+                            int(self.scale_arena.view("s_v", nm).data_ptr()),
+                            cq_ptr,
+                            sc_ptr,
+                            cur_blk,
+                            int(p.numel()),
+                            int(self._param_ids[nm]),
+                            flags,
+                            float(self.lr_scale_for(nm)),
+                            float(self.wd_scale_for(nm)),
+                            0,
+                            0,
+                        )
                     )
-                )
-                cur_blk += n_blocks
-                blk_ends.append(cur_blk)
-            self._mt_desc_buf = sleek.from_numpy(np.frombuffer(desc_bytes, dtype=np.uint8).copy()).to("cuda")
-            self._mt_ends_buf = sleek.from_numpy(np.asarray(blk_ends, dtype=np.uint32)).to("cuda")
-            if self.kernel_version == "v4":
-                kname, cubin, _, _ = compile_zipsr_v4_mt_cubin(
+                    cur_blk += n_blocks
+                    blk_ends.append(cur_blk)
+                self._mt_desc_buf = sleek.from_numpy(np.frombuffer(desc_bytes, dtype=np.uint8).copy()).to("cuda")
+                self._mt_ends_buf = sleek.from_numpy(np.asarray(blk_ends, dtype=np.uint32)).to("cuda")
+                kname, cubin, _, _ = compile_zipsr_v4_ext_mt_cubin(
                     self.target,
                     self.stochastic_rounding,
                     self.use_hw_cvt_rs,
                     self.allow_spill,
+                    blocks_per_warp=ZIPSR_V4_EXT_BLOCKS_PER_WARP,
                     use_pdl=self.use_pdl,
+                    use_kahan=self.use_kahan,
+                    use_cautious=self.use_cautious,
                 )
                 nk_mt = get_native_kernel(
                     "zipsr_exp",
-                    ("zipsr_v4_mt", self.target, self.stochastic_rounding, self.use_hw_cvt_rs, self.use_pdl),
+                    (
+                        "zipsr_v4_ext_mt",
+                        self.target,
+                        self.stochastic_rounding,
+                        self.use_hw_cvt_rs,
+                        self.use_pdl,
+                        self.use_kahan,
+                        self.use_cautious,
+                    ),
                     kname,
                     cubin,
                 )
                 mt_pdl = self.use_pdl
+                blks_per_cta = 4 * ZIPSR_V4_EXT_BLOCKS_PER_WARP
             else:
-                kname, cubin, _, _ = compile_zipsr_v3_mt_cubin(
-                    self.target,
-                    self.stochastic_rounding,
-                    self.use_hw_cvt_rs,
-                    self.allow_spill,
-                )
-                nk_mt = get_native_kernel(
-                    "zipsr_exp",
-                    ("zipsr_v3_mt", self.target, self.stochastic_rounding, self.use_hw_cvt_rs),
-                    kname,
-                    cubin,
-                )
-                mt_pdl = False
-            blks_per_cta = 4 * ZIPSR_V3_BLOCKS_PER_WARP
+                desc_bytes = bytearray()
+                blk_ends = []
+                cur_blk = 0
+                for nm in mt_names:
+                    p = self.params[nm]
+                    g = grads[nm]
+                    n_blocks = self._n_blocks[nm]
+                    desc_bytes.extend(
+                        struct.pack(
+                            "<6Q4I",
+                            int(p.data_ptr()),
+                            int(g.data_ptr()),
+                            int(self.q_arena.view("m_q", nm).data_ptr()),
+                            int(self.q_arena.view("v_q", nm).data_ptr()),
+                            int(self.scale_arena.view("s_m", nm).data_ptr()),
+                            int(self.scale_arena.view("s_v", nm).data_ptr()),
+                            cur_blk,
+                            int(p.numel()),
+                            int(self._param_ids[nm]),
+                            0,
+                        )
+                    )
+                    cur_blk += n_blocks
+                    blk_ends.append(cur_blk)
+                self._mt_desc_buf = sleek.from_numpy(np.frombuffer(desc_bytes, dtype=np.uint8).copy()).to("cuda")
+                self._mt_ends_buf = sleek.from_numpy(np.asarray(blk_ends, dtype=np.uint32)).to("cuda")
+                if self.kernel_version == "v4":
+                    kname, cubin, _, _ = compile_zipsr_v4_mt_cubin(
+                        self.target,
+                        self.stochastic_rounding,
+                        self.use_hw_cvt_rs,
+                        self.allow_spill,
+                        use_pdl=self.use_pdl,
+                    )
+                    nk_mt = get_native_kernel(
+                        "zipsr_exp",
+                        ("zipsr_v4_mt", self.target, self.stochastic_rounding, self.use_hw_cvt_rs, self.use_pdl),
+                        kname,
+                        cubin,
+                    )
+                    mt_pdl = self.use_pdl
+                else:
+                    kname, cubin, _, _ = compile_zipsr_v3_mt_cubin(
+                        self.target,
+                        self.stochastic_rounding,
+                        self.use_hw_cvt_rs,
+                        self.allow_spill,
+                    )
+                    nk_mt = get_native_kernel(
+                        "zipsr_exp",
+                        ("zipsr_v3_mt", self.target, self.stochastic_rounding, self.use_hw_cvt_rs),
+                        kname,
+                        cubin,
+                    )
+                    mt_pdl = False
+                blks_per_cta = 4 * ZIPSR_V3_BLOCKS_PER_WARP
+
             grid_x = (cur_blk + blks_per_cta - 1) // blks_per_cta
             mt_args: list[Any] = [
                 self._mt_desc_buf,
@@ -2928,7 +3293,7 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             ]
             updates.append((nk_mt, (grid_x, 1, 1), (128, 1, 1), mt_args, mt_pdl))
         else:
-            per_tensor_names = list(self.param_names)
+            per_tensor_names = list(self._zipsr_names)
 
         for nm in per_tensor_names:
             p = self.params[nm]
@@ -2980,12 +3345,87 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                 ("u32", numel),
                 ("u32", self.seed),
                 ("u32", self._param_ids[nm]),
-                ("f32", self.weight_decay),
+                ("f32", self.effective_wd_for(nm)),
                 ("f32", self.beta1),
                 ("f32", self.beta2),
                 ("f32", self.eps),
             ]
             updates.append((nk, (grid_x, 1, 1), (128, 1, 1), args, eff_pdl))
+
+        # Selective FP32-master AdamW fused multi-tensor PDL launch
+        if self._fp32_names:
+            f_desc = bytearray()
+            f_ends: list[int] = []
+            f_cur = 0
+            any_fp32_caut = False
+            for nm in self._fp32_names:
+                p = self.params[nm]
+                g = grads[nm]
+                dt_p = str(p.dtype.name)
+                dt_g = str(g.dtype.name)
+                if dt_p not in ("bfloat16", "float32") or dt_g not in ("bfloat16", "float32"):
+                    raise ValueError(f"FP32-protected ZipSR param {nm!r} requires bf16/fp32, got {dt_p}/{dt_g}")
+                p_is_bf16 = dt_p == "bfloat16"
+                g_is_bf16 = dt_g == "bfloat16"
+                caut_on = self._use_cautious_for(nm)
+                any_fp32_caut = any_fp32_caut or caut_on
+                flags = (1 if caut_on else 0) | (2 if p_is_bf16 else 0) | (4 if g_is_bf16 else 0)
+                w_ptr = (
+                    int(self.fp32_master_arena.view("master", nm).data_ptr())
+                    if p_is_bf16
+                    else int(p.data_ptr())
+                )
+                n_blocks = self._n_blocks[nm]
+                f_desc.extend(
+                    struct.pack(
+                        "<5Q4I2f",
+                        int(p.data_ptr()),
+                        int(g.data_ptr()),
+                        w_ptr,
+                        int(self.fp32_mv_arena.view("m", nm).data_ptr()),
+                        int(self.fp32_mv_arena.view("v", nm).data_ptr()),
+                        f_cur,
+                        int(p.numel()),
+                        flags,
+                        0,
+                        float(self.lr_scale_for(nm)),
+                        float(self.wd_scale_for(nm)),
+                    )
+                )
+                f_cur += n_blocks
+                f_ends.append(f_cur)
+            self._fp32_desc_buf = sleek.from_numpy(np.frombuffer(f_desc, dtype=np.uint8).copy()).to("cuda")
+            self._fp32_ends_buf = sleek.from_numpy(np.asarray(f_ends, dtype=np.uint32)).to("cuda")
+            fkname, fcubin, _, _ = compile_fp32_master_adamw_mt_cubin(
+                self.target,
+                self.allow_spill,
+                blocks_per_warp=ZIPSR_V4_EXT_BLOCKS_PER_WARP,
+                use_pdl=self.use_pdl,
+                use_cautious=any_fp32_caut,
+            )
+            nk_fp32 = get_native_kernel(
+                "zipsr_exp",
+                ("fp32_master_mt", self.target, self.use_pdl, any_fp32_caut),
+                fkname,
+                fcubin,
+            )
+            f_blks_per_cta = 4 * ZIPSR_V4_EXT_BLOCKS_PER_WARP
+            f_grid_x = (f_cur + f_blks_per_cta - 1) // f_blks_per_cta
+            f_args: list[Any] = [
+                self._fp32_desc_buf,
+                self._fp32_ends_buf,
+                ("u32", len(self._fp32_names)),
+                ("u32", f_cur),
+                self._s_lr,
+                self._s_inv_bc1,
+                self._s_inv_bc2,
+                self._s_clip_scale,
+                ("f32", self.weight_decay),
+                ("f32", self.beta1),
+                ("f32", self.beta2),
+                ("f32", self.eps),
+            ]
+            updates.append((nk_fp32, (f_grid_x, 1, 1), (128, 1, 1), f_args, self.use_pdl))
 
         self._bound_clip_ops = clip_ops
         self._bound_updates = updates
@@ -2999,9 +3439,18 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         target: str | None = None,
         max_grad_norm: float | None = None,
         mode: str = "zipsr",
+        weight_mode: str = "bf16_sr_noeco",
         stochastic_rounding: bool = True,
         sr_first_moment: bool = False,
         sr_param_names: set[str] | tuple[str, ...] | list[str] | None = None,
+        use_cautious: bool = False,
+        cautious_2d_only: bool = True,
+        cautious_exempt_tokens: tuple[str, ...] | list[str] = (),
+        fp32_param_tokens: tuple[str, ...] | list[str] = (),
+        fp32_param_names: set[str] | tuple[str, ...] | list[str] | None = None,
+        promote_native_fp32: bool = False,
+        param_lr_scales: Mapping[str, float] | None = None,
+        param_wd_scales: Mapping[str, float] | None = None,
         use_hw_cvt_rs: bool | None = None,
         allow_spill: bool = False,
         kernel_version: str = "v4",
@@ -3013,6 +3462,22 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         cache: dict[tuple[Any, ...], Any] = {}
         g_specs = grad_specs or param_specs
         sr_set = frozenset(sr_param_names or ())
+        use_kahan = str(weight_mode) == "bf16_int8_kahan"
+        eff_sr = bool(stochastic_rounding) and (not use_kahan)
+        fp32_set = _resolve_fp32_param_set(
+            param_specs,
+            fp32_param_tokens=tuple(str(t) for t in fp32_param_tokens),
+            fp32_param_names=fp32_param_names,
+            promote_native_fp32=promote_native_fp32,
+        )
+        has_scales = bool(
+            (param_lr_scales and any(float(v) != 1.0 for v in param_lr_scales.values()))
+            or (param_wd_scales and any(float(v) != 1.0 for v in param_wd_scales.values()))
+        )
+        has_f32_zipsr_grad = any(g_specs[nm][1] == "float32" for nm in param_specs if nm not in fp32_set)
+        use_ext = bool(use_kahan or use_cautious or fp32_set or has_scales or has_f32_zipsr_grad) and (
+            kernel_version == "v4"
+        )
 
         ag.StaticArenaOptimizer.precompile_shared_kernels(
             cache,
@@ -3025,19 +3490,24 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         )
         mt_count = 0
         for nm, (_psh, dt_p) in param_specs.items():
+            if nm in fp32_set:
+                continue
             _gsh, dt_g = g_specs[nm]
             sr_m = bool(sr_first_moment) or (nm in sr_set)
+            if use_ext and mode == "zipsr" and dt_p == "bfloat16" and dt_g in ("bfloat16", "float32") and not sr_m:
+                mt_count += 1
+                continue
             if _is_mt_fast_path(kernel_version, mode, dt_p, dt_g, sr_m):
                 mt_count += 1
             eff_pdl = bool(use_pdl and _is_v4_fast_path(kernel_version, mode, dt_p, dt_g, sr_m))
-            key = ("zipsr", eff_target, dt_p, dt_g, mode, bool(stochastic_rounding), sr_m, use_hw_cvt_rs)
+            key = ("zipsr", eff_target, dt_p, dt_g, mode, eff_sr, sr_m, use_hw_cvt_rs)
             if key not in cache:
                 cache[key] = compile_zipsr_cubin(
                     eff_target,
                     dt_p,
                     dt_g,
                     mode,
-                    bool(stochastic_rounding),
+                    eff_sr,
                     sr_m,
                     use_hw_cvt_rs,
                     allow_spill,
@@ -3046,27 +3516,67 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                 )
         min_mt = 1 if kernel_version == "v4" else 2
         if mt_count >= min_mt:
-            if kernel_version == "v4":
-                mt_key = ("zipsr_v4_mt", eff_target, bool(stochastic_rounding), use_hw_cvt_rs, bool(use_pdl))
+            if use_ext:
+                mt_key = (
+                    "zipsr_v4_ext_mt",
+                    eff_target,
+                    eff_sr,
+                    use_hw_cvt_rs,
+                    bool(use_pdl),
+                    use_kahan,
+                    bool(use_cautious),
+                )
+                cache[mt_key] = compile_zipsr_v4_ext_mt_cubin(
+                    eff_target,
+                    eff_sr,
+                    use_hw_cvt_rs,
+                    allow_spill,
+                    blocks_per_warp=ZIPSR_V4_EXT_BLOCKS_PER_WARP,
+                    use_pdl=bool(use_pdl),
+                    use_kahan=use_kahan,
+                    use_cautious=bool(use_cautious),
+                )
+            elif kernel_version == "v4":
+                mt_key = ("zipsr_v4_mt", eff_target, eff_sr, use_hw_cvt_rs, bool(use_pdl))
                 cache[mt_key] = compile_zipsr_v4_mt_cubin(
                     eff_target,
-                    bool(stochastic_rounding),
+                    eff_sr,
                     use_hw_cvt_rs,
                     allow_spill,
                     use_pdl=bool(use_pdl),
                 )
             else:
-                mt_key = ("zipsr_v3_mt", eff_target, bool(stochastic_rounding), use_hw_cvt_rs)
+                mt_key = ("zipsr_v3_mt", eff_target, eff_sr, use_hw_cvt_rs)
                 cache[mt_key] = compile_zipsr_v3_mt_cubin(
                     eff_target,
-                    bool(stochastic_rounding),
+                    eff_sr,
                     use_hw_cvt_rs,
                     allow_spill,
+                )
+        if fp32_set:
+            exempt_t = tuple(str(t) for t in cautious_exempt_tokens)
+            any_fp32_caut = bool(use_cautious) and any(
+                (not cautious_2d_only or len(param_specs[nm][0]) >= 2)
+                and (not _is_cautious_exempt(nm, exempt_t))
+                for nm in fp32_set
+            )
+            cache[("fp32_master_mt", eff_target, bool(use_pdl), any_fp32_caut)] = (
+                compile_fp32_master_adamw_mt_cubin(
+                    eff_target,
+                    allow_spill,
+                    blocks_per_warp=ZIPSR_V4_EXT_BLOCKS_PER_WARP,
+                    use_pdl=bool(use_pdl),
+                    use_cautious=any_fp32_caut,
+                )
+            )
+            if any(param_specs[nm][1] != "float32" for nm in fp32_set):
+                cache[("cast_bf16_to_f32", eff_target)] = compile_cast_bf16_to_f32_cubin(
+                    eff_target, allow_spill
                 )
         return cache
 
     def state_dict(self) -> dict[str, np.ndarray]:
-        """Serialize packed 4-bit states, scales, and step counters to pure NumPy arrays (zero pickle)."""
+        """Serialize packed 4-bit states, optional Kahan residuals, FP32 masters, and step counters."""
         if self.is_numpy:
             b1p = float(self.beta1**self.step_count) if self.step_count > 0 else 1.0
             b2p = float(self.beta2**self.step_count) if self.step_count > 0 else 1.0
@@ -3077,23 +3587,41 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                 "b2p": np.array([b2p], dtype=np.float32),
                 "grad_norm": np.array([self._last_np_grad_norm], dtype=np.float32),
             }
-            for nm in self.param_names:
+            for nm in self._zipsr_names:
                 out[f"m_q.{nm}"] = self._np_mq[nm].copy()
                 out[f"v_q.{nm}"] = self._np_vq[nm].copy()
                 out[f"s_m.{nm}"] = self._np_sm[nm].copy()
                 out[f"s_v.{nm}"] = self._np_sv[nm].copy()
+                if self.use_kahan:
+                    out[f"c_q.{nm}"] = self._np_cq[nm].copy()
+                    out[f"s_c.{nm}"] = self._np_sc[nm].copy()
+            for nm in self._fp32_names:
+                out[f"fp32_m.{nm}"] = self._np_fp32_m[nm].copy()
+                out[f"fp32_v.{nm}"] = self._np_fp32_v[nm].copy()
+                if nm in self._fp32_bf16_names:
+                    out[f"fp32_master.{nm}"] = self._np_fp32_master[nm].copy()
             return out
 
         out = self._gpu_scalar_state_dict()
-        for nm in self.param_names:
+        for nm in self._zipsr_names:
             out[f"m_q.{nm}"] = np.ascontiguousarray(self.q_arena.view("m_q", nm).cpu().numpy(), dtype=np.uint8).copy()
             out[f"v_q.{nm}"] = np.ascontiguousarray(self.q_arena.view("v_q", nm).cpu().numpy(), dtype=np.uint8).copy()
             out[f"s_m.{nm}"] = np.ascontiguousarray(self.scale_arena.view("s_m", nm).cpu().numpy(), dtype=np.float32).copy()
             out[f"s_v.{nm}"] = np.ascontiguousarray(self.scale_arena.view("s_v", nm).cpu().numpy(), dtype=np.float32).copy()
+            if self.use_kahan:
+                out[f"c_q.{nm}"] = np.ascontiguousarray(self.kahan_q_arena.view("c_q", nm).cpu().numpy(), dtype=np.uint8).copy()
+                out[f"s_c.{nm}"] = np.ascontiguousarray(self.scale_arena.view("s_c", nm).cpu().numpy(), dtype=np.float32).copy()
+        for nm in self._fp32_names:
+            out[f"fp32_m.{nm}"] = np.ascontiguousarray(self.fp32_mv_arena.view("m", nm).cpu().numpy(), dtype=np.float32).copy()
+            out[f"fp32_v.{nm}"] = np.ascontiguousarray(self.fp32_mv_arena.view("v", nm).cpu().numpy(), dtype=np.float32).copy()
+            if nm in self._fp32_bf16_names:
+                out[f"fp32_master.{nm}"] = np.ascontiguousarray(
+                    self.fp32_master_arena.view("master", nm).cpu().numpy(), dtype=np.float32
+                ).copy()
         return out
 
     def load_state_dict(self, state: dict[str, np.ndarray]) -> None:
-        """Restore packed 4-bit states in-place into existing static Arena buffers (CUDAGraph-safe)."""
+        """Restore packed 4-bit, Kahan, and FP32 states in-place into static Arenas (CUDAGraph-safe)."""
         if "step_count" not in state or "lr" not in state:
             raise ValueError("ZipSRAdamW.load_state_dict: missing required 'step_count' or 'lr'")
         step_val = int(np.asarray(state["step_count"]).reshape(-1)[0])
@@ -3101,24 +3629,40 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
         self.step_count = step_val
         self.lr = lr_val
 
-        for nm in self.param_names:
-            for prefix in ("m_q", "v_q", "s_m", "s_v"):
+        for nm in self._zipsr_names:
+            req = ("m_q", "v_q", "s_m", "s_v", "c_q", "s_c") if self.use_kahan else ("m_q", "v_q", "s_m", "s_v")
+            for prefix in req:
                 key = f"{prefix}.{nm}"
                 if key not in state:
                     raise ValueError(f"ZipSRAdamW.load_state_dict: missing {key!r}")
+        for nm in self._fp32_names:
+            for prefix in ("fp32_m", "fp32_v"):
+                key = f"{prefix}.{nm}"
+                if key not in state:
+                    raise ValueError(f"ZipSRAdamW.load_state_dict: missing {key!r}")
+            if nm in self._fp32_bf16_names and f"fp32_master.{nm}" not in state:
+                raise ValueError(f"ZipSRAdamW.load_state_dict: missing 'fp32_master.{nm}'")
 
         if self.is_numpy:
             if "grad_norm" in state:
                 self._last_np_grad_norm = float(np.asarray(state["grad_norm"]).reshape(-1)[0])
-            for nm in self.param_names:
+            for nm in self._zipsr_names:
                 self._np_mq[nm][...] = np.asarray(state[f"m_q.{nm}"], dtype=np.uint8)
                 self._np_vq[nm][...] = np.asarray(state[f"v_q.{nm}"], dtype=np.uint8)
                 self._np_sm[nm][...] = np.asarray(state[f"s_m.{nm}"], dtype=np.float32)
                 self._np_sv[nm][...] = np.asarray(state[f"s_v.{nm}"], dtype=np.float32)
+                if self.use_kahan:
+                    self._np_cq[nm][...] = np.asarray(state[f"c_q.{nm}"], dtype=np.uint8)
+                    self._np_sc[nm][...] = np.asarray(state[f"s_c.{nm}"], dtype=np.float32)
+            for nm in self._fp32_names:
+                self._np_fp32_m[nm][...] = np.asarray(state[f"fp32_m.{nm}"], dtype=np.float32)
+                self._np_fp32_v[nm][...] = np.asarray(state[f"fp32_v.{nm}"], dtype=np.float32)
+                if nm in self._fp32_bf16_names:
+                    self._np_fp32_master[nm][...] = np.asarray(state[f"fp32_master.{nm}"], dtype=np.float32)
             return
 
         self._load_gpu_scalar_state(state, step_val=step_val, lr_val=lr_val)
-        for nm in self.param_names:
+        for nm in self._zipsr_names:
             self.q_arena.view("m_q", nm).copy_(
                 sleek.from_numpy(np.ascontiguousarray(state[f"m_q.{nm}"], dtype=np.uint8)).to("cuda")
             )
@@ -3131,10 +3675,28 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             self.scale_arena.view("s_v", nm).copy_(
                 sleek.from_numpy(np.ascontiguousarray(state[f"s_v.{nm}"], dtype=np.float32)).to("cuda")
             )
+            if self.use_kahan:
+                self.kahan_q_arena.view("c_q", nm).copy_(
+                    sleek.from_numpy(np.ascontiguousarray(state[f"c_q.{nm}"], dtype=np.uint8)).to("cuda")
+                )
+                self.scale_arena.view("s_c", nm).copy_(
+                    sleek.from_numpy(np.ascontiguousarray(state[f"s_c.{nm}"], dtype=np.float32)).to("cuda")
+                )
+        for nm in self._fp32_names:
+            self.fp32_mv_arena.view("m", nm).copy_(
+                sleek.from_numpy(np.ascontiguousarray(state[f"fp32_m.{nm}"], dtype=np.float32)).to("cuda")
+            )
+            self.fp32_mv_arena.view("v", nm).copy_(
+                sleek.from_numpy(np.ascontiguousarray(state[f"fp32_v.{nm}"], dtype=np.float32)).to("cuda")
+            )
+            if nm in self._fp32_bf16_names:
+                self.fp32_master_arena.view("master", nm).copy_(
+                    sleek.from_numpy(np.ascontiguousarray(state[f"fp32_master.{nm}"], dtype=np.float32)).to("cuda")
+                )
         sleek.cuda.synchronize()
 
     def step(self, grads: dict[str, Any], *, lr: float | None = None) -> None:
-        """Apply one 4-bit ZipSR-AdamW step in-place (100% ``CUDAGraph``-capturable)."""
+        """Apply one 4-bit ZipSR-AdamW (+ optional Kahan / selective FP32) step in-place."""
         if lr is not None and float(lr) != self.lr:
             self.set_lr(float(lr))
 
@@ -3147,14 +3709,70 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
             inv_bc2 = float(np.float32(1.0) / (np.float32(1.0) - np.float32(b2p)))
             inv_bc2_next = float(np.float32(1.0) / (np.float32(1.0) - np.float32(b2p * self.beta2)))
             clip_scale = self._compute_np_clip_scale(grads, dtype=np.float32)
-            for nm in self.param_names:
-                zipsr_step_numpy_param(
+            use_ext = self._needs_v4_ext() and self.kernel_version == "v4"
+            for nm in self._zipsr_names:
+                if use_ext and self.mode == "zipsr" and not self._use_sr_m(nm):
+                    zipsr_v4_ext_step_numpy_param(
+                        self.params[nm],
+                        grads[nm],
+                        self._np_mq[nm],
+                        self._np_vq[nm],
+                        self._np_sm[nm],
+                        self._np_sv[nm],
+                        lr=self.lr,
+                        beta1=self.beta1,
+                        beta2=self.beta2,
+                        eps=self.eps,
+                        weight_decay=self.weight_decay,
+                        inv_bc1=inv_bc1,
+                        inv_bc2=inv_bc2,
+                        inv_bc2_next=inv_bc2_next,
+                        clip_scale=clip_scale,
+                        step_u32=t,
+                        seed=self.seed,
+                        param_id=self._param_ids[nm],
+                        stochastic_rounding=self.stochastic_rounding,
+                        lr_scale=self.lr_scale_for(nm),
+                        wd_scale=self.wd_scale_for(nm),
+                        use_cautious=self._use_cautious_for(nm),
+                        use_kahan=self.use_kahan,
+                        cq=(self._np_cq[nm] if self.use_kahan else None),
+                        sc=(self._np_sc[nm] if self.use_kahan else None),
+                        is_bf16_u16=(self.params[nm].dtype == np.uint16),
+                    )
+                else:
+                    zipsr_step_numpy_param(
+                        self.params[nm],
+                        grads[nm],
+                        self._np_mq[nm],
+                        self._np_vq[nm],
+                        self._np_sm[nm],
+                        self._np_sv[nm],
+                        lr=self.lr * self.lr_scale_for(nm),
+                        beta1=self.beta1,
+                        beta2=self.beta2,
+                        eps=self.eps,
+                        weight_decay=self.effective_wd_for(nm),
+                        inv_bc1=inv_bc1,
+                        inv_bc2=inv_bc2,
+                        inv_bc2_next=inv_bc2_next,
+                        clip_scale=clip_scale,
+                        step_u32=t,
+                        seed=self.seed,
+                        param_id=self._param_ids[nm],
+                        mode=self.mode,
+                        stochastic_rounding=self.stochastic_rounding,
+                        sr_first_moment=self._use_sr_m(nm),
+                        is_bf16_u16=(self.params[nm].dtype == np.uint16),
+                        kernel_version=self.kernel_version,
+                    )
+            for nm in self._fp32_names:
+                fp32_master_step_numpy_param(
                     self.params[nm],
                     grads[nm],
-                    self._np_mq[nm],
-                    self._np_vq[nm],
-                    self._np_sm[nm],
-                    self._np_sv[nm],
+                    self._np_fp32_master[nm],
+                    self._np_fp32_m[nm],
+                    self._np_fp32_v[nm],
                     lr=self.lr,
                     beta1=self.beta1,
                     beta2=self.beta2,
@@ -3162,16 +3780,11 @@ class ZipSRAdamW(ag.StaticArenaOptimizer):
                     weight_decay=self.weight_decay,
                     inv_bc1=inv_bc1,
                     inv_bc2=inv_bc2,
-                    inv_bc2_next=inv_bc2_next,
                     clip_scale=clip_scale,
-                    step_u32=t,
-                    seed=self.seed,
-                    param_id=self._param_ids[nm],
-                    mode=self.mode,
-                    stochastic_rounding=self.stochastic_rounding,
-                    sr_first_moment=self._use_sr_m(nm),
+                    lr_scale=self.lr_scale_for(nm),
+                    wd_scale=self.wd_scale_for(nm),
+                    use_cautious=self._use_cautious_for(nm),
                     is_bf16_u16=(self.params[nm].dtype == np.uint16),
-                    kernel_version=self.kernel_version,
                 )
             return
 
@@ -3797,15 +4410,23 @@ __all__ = [
     "ZE_EDEN_V_CODEBOOK",
     "ZIPSR_BLOCK_SIZE",
     "ZIPSR_V3_BLOCKS_PER_WARP",
+    "ZIPSR_V4_EXT_BLOCKS_PER_WARP",
     "ZIPSR_V_CODEBOOK",
     "TorchZipSRAdamW",
     "ZipSRAdamW",
+    "compile_cast_bf16_to_f32_cubin",
+    "compile_fp32_master_adamw_mt_cubin",
     "compile_zipsr_cubin",
     "compile_zipsr_v3_mt_cubin",
+    "compile_zipsr_v4_ext_mt_cubin",
     "compile_zipsr_v4_mt_cubin",
+    "fp32_master_step_numpy_param",
+    "generate_fp32_master_adamw_mt_ptx",
     "generate_zipsr_ptx",
     "generate_zipsr_v2_ptx",
     "generate_zipsr_v3_ptx",
+    "generate_zipsr_v4_ext_ptx",
     "generate_zipsr_v4_ptx",
     "zipsr_step_numpy_param",
+    "zipsr_v4_ext_step_numpy_param",
 ]

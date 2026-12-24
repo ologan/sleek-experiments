@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "updated_utc": "2026-12-23T05:49:49Z",
+  "experiment": "modal_b200_r108_zipsr_looped_hnet",
+  "device_name": "NVIDIA B200",
+  "torch_imported": false,
+  "ptxas_invocations": 0,
+  "steps": 400,
+  "batch_size": 4,
+  "worker_wall_s": 59.2,
+  "arms": {
+    "adamw_fp32_master": {
+      "arm": "adamw_fp32_master",
+      "params": 32293824,
+      "steps": 400,
+      "ms_per_step": 29.093,
+      "opt_only_cold_l2_128mb_us": 976.9,
+      "opt_only_warm_l2_us": 974.43,
+      "optimizer_kernel_launches": 115,
+      "opt_graph_pdl_edges": 0,
+      "optimizer_state_mib": 369.586,
+      "optimizer_bytes_per_param": 12.0004,
+      "slab_peak_mib": 502.75,
+      "total_static_vram_mib": 995.52,
+      "nan_count": 0,
+      "final_train_loss": 2.33848,
+      "mean_router_flip_rate": 0.274109,
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.657750121459182,
+          "ce_nats": 1.842212003322284,
+          "raw_bytes": 132020,
+          "F": 0.16205193014705882,
+          "G": 0.32611604560824003,
+          "overflow_rate": 0.0,
+          "E_r": 2.500047814759241
+        },
+        "fineweb_val": {
+          "bpb": 2.8187681598604297,
+          "ce_nats": 1.9538212026594022,
+          "raw_bytes": 66128,
+          "F": 0.1442192925347222,
+          "G": 0.31955454581313664,
+          "overflow_rate": 0.0,
+          "E_r": 2.4992628048160745
+        },
+        "nemotron_code_val": {
+          "bpb": 2.388627519678426,
+          "ce_nats": 1.6556704306729964,
+          "raw_bytes": 69757,
+          "F": 0.1704372829861111,
+          "G": 0.3037196894486745,
+          "overflow_rate": 0.0,
+          "E_r": 2.501358385467635
+        },
+        "enwik8_val": {
+          "bpb": 2.837133746624237,
+          "ce_nats": 1.9665512573440638,
+          "raw_bytes": 75237,
+          "F": 0.15126953125,
+          "G": 0.3217516176402569,
+          "overflow_rate": 0.0,
+          "E_r": 2.4992140597039905
+        }
+      },
+      "wall_s": 16.38
+    },
+    "zipsr_bf16_sr_noeco": {
+      "arm": "zipsr_bf16_sr_noeco",
+      "params": 32293824,
+      "steps": 400,
+      "ms_per_step": 28.073,
+      "opt_only_cold_l2_128mb_us": 831.39,
+      "opt_only_warm_l2_us": 803.51,
+      "optimizer_kernel_launches": 2,
+      "opt_graph_pdl_edges": 2,
+      "optimizer_state_mib": 34.944,
+      "optimizer_bytes_per_param": 1.1346,
+      "slab_peak_mib": 502.75,
+      "total_static_vram_mib": 660.88,
+      "nan_count": 0,
+      "final_train_loss": 2.31424,
+      "mean_router_flip_rate": 0.268494,
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.66665016050851,
+          "ce_nats": 1.848381040296199,
+          "raw_bytes": 132020,
+          "F": 0.15457691865808823,
+          "G": 0.3115099398967098,
+          "overflow_rate": 0.014705882352941176,
+          "E_r": 2.4999174736032512
+        },
+        "fineweb_val": {
+          "bpb": 2.8273275436363994,
+          "ce_nats": 1.9597541153910458,
+          "raw_bytes": 66128,
+          "F": 0.13602701822916666,
+          "G": 0.30238999074531925,
+          "overflow_rate": 0.0,
+          "E_r": 2.4992393325149656
+        },
+        "nemotron_code_val": {
+          "bpb": 2.3868700560399403,
+          "ce_nats": 1.6544522497070433,
+          "raw_bytes": 69757,
+          "F": 0.1574435763888889,
+          "G": 0.29200729231039685,
+          "overflow_rate": 0.027777777777777776,
+          "E_r": 2.5006919894749444
+        },
+        "enwik8_val": {
+          "bpb": 2.8501329611960795,
+          "ce_nats": 1.9755616262740305,
+          "raw_bytes": 75237,
+          "F": 0.15225830078125,
+          "G": 0.31208818554878237,
+          "overflow_rate": 0.0,
+          "E_r": 2.4997596721445006
+        }
+      },
+      "wall_s": 13.71
+    },
+    "zipsr_cautious_router_exempt": {
+      "arm": "zipsr_cautious_router_exempt",
+      "params": 32293824,
+      "steps": 400,
+      "ms_per_step": 28.263,
+      "opt_only_cold_l2_128mb_us": 833.6,
+      "opt_only_warm_l2_us": 806.26,
+      "optimizer_kernel_launches": 2,
+      "opt_graph_pdl_edges": 2,
+      "optimizer_state_mib": 34.944,
+      "optimizer_bytes_per_param": 1.1346,
+      "slab_peak_mib": 502.75,
+      "total_static_vram_mib": 660.88,
+      "nan_count": 0,
+      "final_train_loss": 2.24677,
+      "mean_router_flip_rate": 0.238098,
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.561631332634881,
+          "ce_nats": 1.7755875358498832,
+          "raw_bytes": 132020,
+          "F": 0.15861241957720587,
+          "G": 0.3547520939918125,
+          "overflow_rate": 0.0,
+          "E_r": 2.4998603346597092
+        },
+        "fineweb_val": {
+          "bpb": 2.7337540276953045,
+          "ce_nats": 1.8948938966413948,
+          "raw_bytes": 66128,
+          "F": 0.1536322699652778,
+          "G": 0.3565259447528256,
+          "overflow_rate": 0.0,
+          "E_r": 2.499820092071685
+        },
+        "nemotron_code_val": {
+          "bpb": 2.2857857910454067,
+          "ce_nats": 1.584385976427108,
+          "raw_bytes": 69757,
+          "F": 0.1602783203125,
+          "G": 0.31549567315313554,
+          "overflow_rate": 0.0,
+          "E_r": 2.5001942301862274
+        },
+        "enwik8_val": {
+          "bpb": 2.736276969320626,
+          "ce_nats": 1.896642666515704,
+          "raw_bytes": 75237,
+          "F": 0.13953857421875,
+          "G": 0.35730046927928927,
+          "overflow_rate": 0.0,
+          "E_r": 2.4992693669657458
+        }
+      },
+      "wall_s": 13.68
+    },
+    "zipsr_bf16_int8_kahan": {
+      "arm": "zipsr_bf16_int8_kahan",
+      "params": 32293824,
+      "steps": 400,
+      "ms_per_step": 27.95,
+      "opt_only_cold_l2_128mb_us": 802.86,
+      "opt_only_warm_l2_us": 774.66,
+      "optimizer_kernel_launches": 2,
+      "opt_graph_pdl_edges": 2,
+      "optimizer_state_mib": 66.497,
+      "optimizer_bytes_per_param": 2.1591,
+      "slab_peak_mib": 502.75,
+      "total_static_vram_mib": 692.43,
+      "nan_count": 0,
+      "final_train_loss": 2.32828,
+      "mean_router_flip_rate": 0.252411,
+      "eval": {
+        "mixed_val": {
+          "bpb": 2.659383896783245,
+          "ce_nats": 1.8433444500818268,
+          "raw_bytes": 132020,
+          "F": 0.1588421989889706,
+          "G": 0.30543860661632877,
+          "overflow_rate": 0.0,
+          "E_r": 2.499727588176778
+        },
+        "fineweb_val": {
+          "bpb": 2.8296710368151454,
+          "ce_nats": 1.9613785010805553,
+          "raw_bytes": 66128,
+          "F": 0.13810221354166666,
+          "G": 0.2893145912223392,
+          "overflow_rate": 0.0,
+          "E_r": 2.498911632433293
+        },
+        "nemotron_code_val": {
+          "bpb": 2.3905687500349906,
+          "ce_nats": 1.6570159890214664,
+          "raw_bytes": 69757,
+          "F": 0.1681857638888889,
+          "G": 0.29492490986982983,
+          "overflow_rate": 0.0,
+          "E_r": 2.5007989287969394
+        },
+        "enwik8_val": {
+          "bpb": 2.8298391691235385,
+          "ce_nats": 1.9614950415160788,
+          "raw_bytes": 75237,
+          "F": 0.14888916015625,
+          "G": 0.3026566542685032,
+          "overflow_rate": 0.0,
+          "E_r": 2.4990635119547733
+        }
+      },
+      "wall_s": 13.5
+    }
+  },
+  "client_wall_s": 75.04,
+  "estimated_usd": 0.1576,
+  "bundle_meta": {
+    "schema_version": 1,
+    "created_utc": "2026-12-23T05:44:57Z",
+    "model_target": "sm_100f",
+    "zipsr_target": "sm_100a",
+    "steps": 400,
+    "batch_size": 4,
+    "unique_params": 32293824,
+    "pkg_stage_rel": "pkg",
+    "kernel_cache": {
+      "tarball_rel": "kernel_cache.tar.gz",
+      "tarball_bytes": 915279,
+      "cubin_count": 162,
+      "aot_so_count": 51
+    },
+    "ptx_helper_count": 116,
+    "zipsr_precompile": {
+      "zipsr_bf16_sr_noeco": {
+        "kernels": 7,
+        "cvt_rs_hw": true,
+        "max_stack_bytes": 0
+      },
+      "zipsr_cautious_router_exempt": {
+        "kernels": 7,
+        "cvt_rs_hw": true,
+        "max_stack_bytes": 0
+      },
+      "zipsr_bf16_int8_kahan": {
+        "kernels": 7,
+        "cvt_rs_hw": false,
+        "max_stack_bytes": 0
+      }
+    },
+    "precompile_wall_s": 99.18,
+    "sleek_version": "0.2.1",
+    "dsl_version": "4.9.0"
+  }
+}
