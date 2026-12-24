@@ -31,7 +31,6 @@ import numpy as np
 import sleek.autograd as ag
 from config import HNetMamba2Config
 from ptx_helpers import (
-    cast_tensor_gpu,
     concat_channels_3_gpu,
     decode_linear_gpu,
     decode_res_add_gpu,
@@ -221,6 +220,7 @@ def mamba2_param_specs(
             f"{p}A_log": ((h,), "float32"),
             f"{p}D": ((h,), "float32"),
             f"{p}dt_bias": ((h,), "float32"),
+            **({f"{p}ssd_norm_w": ((d_inner,), dt)} if cfg.use_rmsnorm_gated else {}),
             f"{p}out_proj": ((d, d_inner), dt),
         }
     )
@@ -239,12 +239,18 @@ def mamba2_init_params(
     prefix: str = "",
     seed: int = 0,
     split_dt_proj: bool = False,
+    out_proj_init_scale: float = 1.0,
 ) -> dict[str, np.ndarray]:
     """Deterministically initialize FP32 NumPy parameters for one Mamba-2 block.
 
     When ``split_dt_proj=True``, slices the exact same truncated-normal draw used for ``in_proj``
     into ``in_proj_zxbc`` and ``dt_proj`` so split vs fused initializations are weight-identical!
+    When ``out_proj_init_scale != 1.0``, scales ``out_proj`` init std by ``out_proj_init_scale``
+    (e.g. ``1 / sqrt(2 * total_depth)`` for GPT-2/Mamba-2 residual-path stabilization).
     """
+    out_scale = float(out_proj_init_scale)
+    if out_scale <= 0.0:
+        raise ValueError(f"out_proj_init_scale must be > 0, got {out_scale}")
     rng = np.random.default_rng(int(seed))
     p = str(prefix)
     d = int(cfg.d_model)
@@ -267,7 +273,8 @@ def mamba2_init_params(
     conv_w = rng.uniform(-conv_bound, conv_bound, size=(d_conv_ch, k)).astype(np.float32)
 
     full_in = _truncated_normal(rng, (d_in_proj, d), cfg.init_std)
-    out_w = _truncated_normal(rng, (d, d_inner), cfg.init_std)
+    out_std = float(cfg.init_std) if out_scale == 1.0 else (float(cfg.init_std) * out_scale)
+    out_w = _truncated_normal(rng, (d, d_inner), out_std)
 
     params: dict[str, np.ndarray] = {f"{p}norm_w": np.ones((d,), dtype=np.float32)}
     if split_dt_proj:
@@ -283,6 +290,7 @@ def mamba2_init_params(
             f"{p}A_log": a_log,
             f"{p}D": np.ones((h,), dtype=np.float32),
             f"{p}dt_bias": dt_bias,
+            **({f"{p}ssd_norm_w": np.ones((d_inner,), dtype=np.float32)} if cfg.use_rmsnorm_gated else {}),
             f"{p}out_proj": out_w,
         }
     )
@@ -311,6 +319,7 @@ def mamba2_param_wd_scales(
             f"{p}A_log": 0.0,
             f"{p}D": 0.0,
             f"{p}dt_bias": 0.0,
+            **({f"{p}ssd_norm_w": 0.0} if cfg.use_rmsnorm_gated else {}),
             f"{p}out_proj": 1.0,
         }
     )
@@ -2708,16 +2717,8 @@ def mxfp8_quantize_dequantize_numpy(v: np.ndarray, *, axis: int = -1) -> np.ndar
     return np.moveaxis(out, -1, axis).astype(np.float32)
 
 
-def _mxfp8_sf_bytes(rows: int, cols: int) -> int:
-    """CUTLASS ``128x4`` blocked E8M0 scale buffer length in bytes for ``[rows, cols]`` along ``cols``."""
-    return ((int(rows) + 127) // 128) * ((int(cols) + 127) // 128) * 512
-
-
-_MX8_COMPILED_CACHE: dict[tuple[str, str], Any] = {}
-
-
 def mxfp8_linear_programs() -> dict[str, Any]:
-    """Return the public ``sleek.dsl`` ``@kernel`` programs backing ``mxfp8_linear``."""
+    """Return the public ``sleek.dsl`` ``@kernel`` programs for OCP MXFP8 linear audit/parity tests."""
     from sleek.dsl import BF16, F32, MX8, dims, kernel
 
     M, N, K = dims(M=None, N=None, K=None)
@@ -2758,26 +2759,14 @@ def mxfp8_linear_programs() -> dict[str, Any]:
     }
 
 
-def _get_compiled_mx8_kernels(target: str) -> dict[str, Any]:
-    import sleek
-
-    progs = mxfp8_linear_programs()
-    out: dict[str, Any] = {}
-    for name, prog in progs.items():
-        ckey = (target, name)
-        hit = _MX8_COMPILED_CACHE.get(ckey)
-        if hit is None:
-            hit = sleek.compile(prog, target=target, allow_spill=False)
-            _MX8_COMPILED_CACHE[ckey] = hit
-        out[name] = hit
-    return out
-
-
 def mxfp8_linear(x: ag.Var, w: ag.Var) -> ag.Var:
-    """Opt-in Blackwell MXFP8 linear ``y = x @ w.T`` via public ``sleek.dsl`` ``MX8`` + CPU oracle.
+    """Blackwell MXFP8 linear ``y = x @ w.T`` delegating directly to Sleek's first-class ``ag.mxfp8_linear``.
 
     Requires ``M % 32 == 0``, ``N % 32 == 0``, and ``K % 32 == 0`` (satisfied by ``in_proj_zxbc``
-    when ``split_dt_proj=True`` and by ``out_proj``).
+    when ``split_dt_proj=True`` and by ``out_proj``). On ``bfloat16`` tensors, delegates directly to
+    ``ag.mxfp8_linear(x, w)`` with zero private CUDA workspace allocations outside the autograd slab
+    and full hoisted weight quantization. On CPU ``float32`` oracle traces, uses exact OCP MXFP8
+    NumPy QDQ matching ``mamba2_block_prefill_numpy(..., use_mxfp8_byte_proj=True)``.
     """
     if x.ndim != 2 or w.ndim != 2 or int(x.shape[1]) != int(w.shape[1]):
         raise ValueError(f"mxfp8_linear expects x:[M, K], w:[N, K], got {x.shape}, {w.shape}")
@@ -2789,8 +2778,11 @@ def mxfp8_linear(x: ag.Var, w: ag.Var) -> ag.Var:
             f"got M={m_dim}, N={n_dim}, K={k_dim}"
         )
 
+    if x.dtype == "bfloat16" and w.dtype == "bfloat16":
+        return ag.mxfp8_linear(x, w)
+
+    # Non-BF16 (CPU float32 oracle/test path): exact OCP MXFP8 NumPy QDQ, zero GPU workspaces
     xn, wn = x.name, w.name
-    gpu_ws: dict[str, Any] = {}
 
     def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
         xq = mxfp8_quantize_dequantize_numpy(ctx[xn], axis=1).astype(np.float64)
@@ -2812,94 +2804,14 @@ def mxfp8_linear(x: ag.Var, w: ag.Var) -> ag.Var:
             x_qc = mxfp8_quantize_dequantize_numpy(ctx[xn], axis=0).astype(np.float64)
             ctx[dins[1]][...] = (dy_qc.T @ x_qc).astype(ctx[dins[1]].dtype)
 
-    def _ensure_gpu_ws() -> dict[str, Any]:
-        if gpu_ws:
-            return gpu_ws
-        import sleek
-
-        tgt = str(resolve_target(None))
-        ks = _get_compiled_mx8_kernels(tgt)
-        gpu_ws.update(
-            {
-                "ks": ks,
-                "x_qr": sleek.zeros(m_dim, k_dim, dtype=sleek.float8_e4m3fn, device="cuda"),
-                "x_sfr": sleek.zeros(_mxfp8_sf_bytes(m_dim, k_dim), dtype=sleek.float8_e8m0fnu, device="cuda"),
-                "x_qc": sleek.zeros(m_dim, k_dim, dtype=sleek.float8_e4m3fn, device="cuda"),
-                "x_sfc": sleek.zeros(_mxfp8_sf_bytes(k_dim, m_dim), dtype=sleek.float8_e8m0fnu, device="cuda"),
-                "w_qr": sleek.zeros(n_dim, k_dim, dtype=sleek.float8_e4m3fn, device="cuda"),
-                "w_sfr": sleek.zeros(_mxfp8_sf_bytes(n_dim, k_dim), dtype=sleek.float8_e8m0fnu, device="cuda"),
-                "w_qc": sleek.zeros(n_dim, k_dim, dtype=sleek.float8_e4m3fn, device="cuda"),
-                "w_sfc": sleek.zeros(_mxfp8_sf_bytes(k_dim, n_dim), dtype=sleek.float8_e8m0fnu, device="cuda"),
-                "dy_bf16": sleek.zeros(m_dim, n_dim, dtype=sleek.bfloat16, device="cuda"),
-                "dy_qr": sleek.zeros(m_dim, n_dim, dtype=sleek.float8_e4m3fn, device="cuda"),
-                "dy_sfr": sleek.zeros(_mxfp8_sf_bytes(m_dim, n_dim), dtype=sleek.float8_e8m0fnu, device="cuda"),
-                "dy_qc": sleek.zeros(m_dim, n_dim, dtype=sleek.float8_e4m3fn, device="cuda"),
-                "dy_sfc": sleek.zeros(_mxfp8_sf_bytes(n_dim, m_dim), dtype=sleek.float8_e8m0fnu, device="cuda"),
-                "dx_bf16": sleek.zeros(m_dim, k_dim, dtype=sleek.bfloat16, device="cuda"),
-                "dw_f32": sleek.zeros(n_dim, k_dim, dtype=sleek.float32, device="cuda"),
-            }
-        )
-        return gpu_ws
-
-    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
-        ws = _ensure_gpu_ws()
-        ks = ws["ks"]
-        st = resolve_stream(ref=ctx[ins[0]])
-        ks["qrows"](x=ctx[ins[0]], q=ws["x_qr"], q_sf=ws["x_sfr"], stream=st)
-        ks["qrows"](x=ctx[ins[1]], q=ws["w_qr"], q_sf=ws["w_sfr"], stream=st)
-        ks["fwd_bf16"](a=ws["x_qr"], a_sf=ws["x_sfr"], b=ws["w_qr"], b_sf=ws["w_sfr"], c=ctx[outs[0]], stream=st)
-
-    def _bwd_gpu(
-        ctx: dict[str, Any],
-        ins: tuple[str, ...],
-        _outs: tuple[str, ...],
-        douts: tuple[str, ...],
-        dins: tuple[str | None, ...],
-    ) -> None:
-        if dins[0] is None and dins[1] is None:
-            return
-        ws = _ensure_gpu_ws()
-        ks = ws["ks"]
-        st = resolve_stream(ref=ctx[douts[0]])
-        dy_t = ctx[douts[0]]
-        if dtype_name(dy_t) == "bfloat16":
-            dy16 = dy_t
-        else:
-            cast_tensor_gpu(dy_t, ws["dy_bf16"], stream=st)
-            dy16 = ws["dy_bf16"]
-        ks["dual_q"](
-            x=dy16, qr=ws["dy_qr"], qr_sf=ws["dy_sfr"], qc=ws["dy_qc"], qc_sf=ws["dy_sfc"], stream=st
-        )
-        if dins[0] is not None:
-            ks["qcols"](x=ctx[ins[1]], q=ws["w_qc"], q_sf=ws["w_sfc"], stream=st)
-            dx_dst = ctx[dins[0]]
-            dx_out = dx_dst if dtype_name(dx_dst) == "bfloat16" else ws["dx_bf16"]
-            ks["dx_bf16"](
-                a=ws["dy_qr"], a_sf=ws["dy_sfr"], b=ws["w_qc"].T, b_sf=ws["w_sfc"], c=dx_out, stream=st
-            )
-            if dx_out is not dx_dst:
-                cast_tensor_gpu(dx_out, dx_dst, stream=st)
-        if dins[1] is not None:
-            ks["qcols"](x=ctx[ins[0]], q=ws["x_qc"], q_sf=ws["x_sfc"], stream=st)
-            dw_dst = ctx[dins[1]]
-            dw_out = dw_dst if dtype_name(dw_dst) == "float32" else ws["dw_f32"]
-            ks["dw_f32"](
-                a=ws["dy_qc"].T, a_sf=ws["dy_sfc"], b=ws["x_qc"].T, b_sf=ws["x_sfc"], c=dw_out, stream=st
-            )
-            if dw_out is not dw_dst:
-                cast_tensor_gpu(dw_out, dw_dst, stream=st)
-
     (y,) = ag.custom_vjp(
-        "mamba2_mxfp8_linear",
+        "mamba2_mxfp8_linear_f32_cpu",
         inputs=(x, w),
         out_specs=(("mx8_lin_y", (m_dim, n_dim), x.dtype),),
         fwd_numpy=_fwd_np,
         bwd_numpy=_bwd_np,
-        fwd_gpu=_fwd_gpu,
-        bwd_gpu=_bwd_gpu,
         saved_input_indices=(0, 1),
         deterministic=True,
-        **_custom_vjp_bf16_kw(),
     )
     return y
 
@@ -3116,6 +3028,8 @@ def mamba2_block_forward(
         )
 
     y_ssd_2d = ag.reshape(y_ssd, (m_rows, d_inner))
+    if cfg.use_rmsnorm_gated:
+        y_ssd_2d = ag.rms_norm(y_ssd_2d, params[f"{p}ssd_norm_w"], eps=cfg.rms_norm_eps)
     if use_mxfp8_byte_proj:
         y_2d = mxfp8_linear(y_ssd_2d, params[f"{p}out_proj"])
     else:
@@ -3356,6 +3270,8 @@ def mamba2_block_prefill_numpy(
         final_st = None
 
     y_ssd_2d = y_ssd.reshape(b * t, d_inner)
+    if cfg.use_rmsnorm_gated:
+        y_ssd_2d = _rms_norm_f64(y_ssd_2d, np.asarray(params[f"{p}ssd_norm_w"], dtype=np.float64), cfg.rms_norm_eps)
     if use_mxfp8_byte_proj:
         y_q = mxfp8_quantize_dequantize_numpy(y_ssd_2d, axis=1).astype(np.float64)
         wo_q = mxfp8_quantize_dequantize_numpy(out_proj, axis=1).astype(np.float64)
@@ -3445,7 +3361,10 @@ def mamba2_block_step_numpy(
         initial_states=ssm_in,
         return_final_states=True,
     )
-    y_out = u64 + y_ssd[:, 0].reshape(b, d_inner) @ out_proj.T
+    y_ssd_2d = y_ssd[:, 0].reshape(b, d_inner)
+    if cfg.use_rmsnorm_gated:
+        y_ssd_2d = _rms_norm_f64(y_ssd_2d, np.asarray(params[f"{p}ssd_norm_w"], dtype=np.float64), cfg.rms_norm_eps)
+    y_out = u64 + y_ssd_2d @ out_proj.T
     if inplace:
         state.conv_state[...] = next_conv
         state.ssm_state[...] = next_ssm
@@ -3550,8 +3469,18 @@ def mamba2_block_step_gpu(
         target=target,
         stream=stream,
     )
+    y_ssd_2d_gpu = workspace.y_ssd.view(b, d_inner)
+    if cfg.use_rmsnorm_gated:
+        decode_rms_norm_gpu(
+            y_ssd_2d_gpu,
+            params[f"{p}ssd_norm_w"],
+            y_ssd_2d_gpu,
+            eps=cfg.rms_norm_eps,
+            stream=stream,
+            target=target,
+        )
     decode_linear_gpu(
-        workspace.y_ssd.view(b, d_inner),
+        y_ssd_2d_gpu,
         params[f"{p}out_proj"],
         workspace.y_proj,
         stream=stream,

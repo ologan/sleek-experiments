@@ -176,6 +176,7 @@ mamba2_block_prefill_numpy = _hr_m2.mamba2_block_prefill_numpy
 mamba2_init_params = _hr_m2.mamba2_init_params
 mamba2_param_specs = _hr_m2.mamba2_param_specs
 mamba2_param_wd_scales = _hr_m2.mamba2_param_wd_scales
+mxfp8_quantize_dequantize_numpy = _hr_m2.mxfp8_quantize_dequantize_numpy
 
 _ls_mods = load_looped_smol_modules()
 CoreBlockProtocol = _ls_mods["protocols"].CoreBlockProtocol
@@ -186,6 +187,7 @@ __all__ = [
     "batch_to_cuda",
     "causal_pchunk_depth_weights",
     "causal_pchunk_depth_weights_numpy",
+    "compile_all_model_r110_ptx",
     "compile_all_model_v3_ptx",
     "compose_byte_offsets",
     "entropy_coupled_depth_weights",
@@ -2606,6 +2608,246 @@ def _weighted_nll_1step_bwd_ptx(target: str) -> tuple[str, str]:
     return kname, "\n".join(lines)
 
 
+def _add_step_embed_fwd_ptx(target: str, *, x_dt: str, e_dt: str, out_dt: str) -> tuple[str, str]:
+    """Emit PDL zero-spill ``out[m, d] = x[m, d] + step_embed[k_eff, d]`` kernel (8 rows/CTA)."""
+    tgt = str(target).strip()
+    xsh, esh, osh = _elem_shift(x_dt), _elem_shift(e_dt), _elem_shift(out_dt)
+    need_h16 = "bfloat16" in (x_dt, e_dt, out_dt)
+    kname = f"r110_add_step_embed_fwd_{x_dt}_{e_dt}_{out_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_e,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_D,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_lp;",
+        "    .reg .u32 %r_bx, %r_tid, %r_warp, %r_lane, %r_row, %r_M, %r_D, %r_k, %r_d;",
+        "    .reg .u64 %rd_x, %rd_e, %rd_out, %rd_xrow, %rd_erow, %rd_orow, %rd_d, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_x, %f_e, %f_y;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u64 %rd_x, [p_x];",
+        "    ld.param.u64 %rd_e, [p_e];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    shr.u32 %r_warp, %r_tid, 5;",
+        "    and.b32 %r_lane, %r_tid, 31;",
+        "    mad.lo.u32 %r_row, %r_bx, 8, %r_warp;",
+        "    griddepcontrol.wait;",
+        "    setp.ge.u32 %p_oob, %r_row, %r_M;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    mul.wide.u32 %rd_off, %r_row, %r_D;",
+        f"    shl.b64 %rd_off, %rd_off, {xsh};",
+        "    add.u64 %rd_xrow, %rd_x, %rd_off;",
+        "    mul.wide.u32 %rd_off, %r_k, %r_D;",
+        f"    shl.b64 %rd_off, %rd_off, {esh};",
+        "    add.u64 %rd_erow, %rd_e, %rd_off;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_D;",
+        f"    shl.b64 %rd_off, %rd_off, {osh};",
+        "    add.u64 %rd_orow, %rd_out, %rd_off;",
+        "",
+        "    mov.u32 %r_d, %r_lane;",
+        "LOOP_D:",
+        "    setp.lt.u32 %p_lp, %r_d, %r_D;",
+        "    @!%p_lp bra DONE;",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        f"    shl.b64 %rd_off, %rd_d, {xsh};",
+        "    add.u64 %rd_ptr, %rd_xrow, %rd_off;",
+        *emit_ld_elem(x_dt, "%f_x", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_d, {esh};",
+        "    add.u64 %rd_ptr, %rd_erow, %rd_off;",
+        *emit_ld_elem(e_dt, "%f_e", "%rd_ptr", "%h0"),
+        "    add.f32 %f_y, %f_x, %f_e;",
+        f"    shl.b64 %rd_off, %rd_d, {osh};",
+        "    add.u64 %rd_ptr, %rd_orow, %rd_off;",
+        *emit_st_elem(out_dt, "%f_y", "%rd_ptr", "%h0"),
+        "    add.u32 %r_d, %r_d, 32;",
+        "    bra LOOP_D;",
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _add_step_embed_bwd_dx_ptx(target: str, *, dy_dt: str, dx_dt: str) -> tuple[str, str]:
+    """Emit PDL zero-spill copy ``dx = dy`` supporting BF16/FP32 activation grads."""
+    tgt = str(target).strip()
+    dysh, dxsh = _elem_shift(dy_dt), _elem_shift(dx_dt)
+    need_h16 = "bfloat16" in (dy_dt, dx_dt)
+    kname = f"r110_add_step_embed_bwd_dx_{dy_dt}_{dx_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_dx,",
+        "    .param .u32 p_N",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_bx, %r_tid, %r_i, %r_N;",
+        "    .reg .u64 %rd_dy, %rd_dx, %rd_i, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_v;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    ld.param.u64 %rd_dx, [p_dx];",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_i, %r_bx, 256, %r_tid;",
+        "    griddepcontrol.wait;",
+        "    setp.ge.u32 %p_oob, %r_i, %r_N;",
+        "    @%p_oob bra DONE;",
+        "    cvt.u64.u32 %rd_i, %r_i;",
+        f"    shl.b64 %rd_off, %rd_i, {dysh};",
+        "    add.u64 %rd_ptr, %rd_dy, %rd_off;",
+        *emit_ld_elem(dy_dt, "%f_v", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_i, {dxsh};",
+        "    add.u64 %rd_ptr, %rd_dx, %rd_off;",
+        *emit_st_elem(dx_dt, "%f_v", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _add_step_embed_bwd_de_ptx(target: str, *, dy_dt: str, de_dt: str = "float32") -> tuple[str, str]:
+    """Emit deterministic coalesced 32-col-tile PDL zero-spill ``de[j, d] = (j == k) ? sum_m dy[m, d] : 0``."""
+    tgt = str(target).strip()
+    dysh, desh = _elem_shift(dy_dt), _elem_shift(de_dt)
+    need_h16 = "bfloat16" in (dy_dt, de_dt)
+    kname = f"r110_add_step_embed_bwd_de_{dy_dt}_{de_dt}"
+    lines = [
+        f".version {_ptx_ver(tgt)}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_de,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_D,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_k",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_col[256];",
+        "    .reg .pred %p_col_ok, %p_lp, %p_w0, %p_match;",
+        "    .reg .u32 %r_bx, %r_tid, %r_warp, %r_lane, %r_d, %r_r, %r_M, %r_D, %r_R, %r_k, %r_j;",
+        "    .reg .u64 %rd_dy, %rd_de, %rd_d, %rd_off, %rd_ptr, %rd_sm, %rd_sm_base, %rd_stride;",
+        "    .reg .f32 %f_acc, %f_v, %f_out;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    ld.param.u64 %rd_de, [p_de];",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_k, [p_k];",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    shr.u32 %r_warp, %r_tid, 5;",
+        "    and.b32 %r_lane, %r_tid, 31;",
+        "    mad.lo.u32 %r_d, %r_bx, 32, %r_lane;",
+        "    setp.lt.u32 %p_col_ok, %r_d, %r_D;",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    griddepcontrol.wait;",
+        "    @!%p_col_ok bra STORE_SMEM;",
+        "",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        "    mul.wide.u32 %rd_off, %r_warp, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {dysh};",
+        "    add.u64 %rd_ptr, %rd_dy, %rd_off;",
+        "    mul.wide.u32 %rd_stride, %r_D, 8;",
+        f"    shl.b64 %rd_stride, %rd_stride, {dysh};",
+        "    mov.u32 %r_r, %r_warp;",
+        "LOOP_M:",
+        "    setp.lt.u32 %p_lp, %r_r, %r_M;",
+        "    @!%p_lp bra STORE_SMEM;",
+        *emit_ld_elem(dy_dt, "%f_v", "%rd_ptr", "%h0"),
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    add.u64 %rd_ptr, %rd_ptr, %rd_stride;",
+        "    add.u32 %r_r, %r_r, 8;",
+        "    bra LOOP_M;",
+        "",
+        "STORE_SMEM:",
+        "    mov.u64 %rd_sm_base, sm_col;",
+        "    cvt.u64.u32 %rd_off, %r_tid;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_sm, %rd_sm_base, %rd_off;",
+        "    st.shared.f32 [%rd_sm], %f_acc;",
+        "    bar.sync 0;",
+        "",
+        "    setp.eq.u32 %p_w0, %r_warp, 0;",
+        "    @!%p_w0 bra DONE;",
+        "    @!%p_col_ok bra DONE;",
+        "    cvt.u64.u32 %rd_off, %r_lane;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_sm, %rd_sm_base, %rd_off;",
+        "    ld.shared.f32 %f_acc, [%rd_sm+0];",
+        "    ld.shared.f32 %f_v, [%rd_sm+128];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+256];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+384];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+512];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+640];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+768];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+896];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "",
+        "    mov.u32 %r_j, 0;",
+        "LOOP_R:",
+        "    setp.lt.u32 %p_lp, %r_j, %r_R;",
+        "    @!%p_lp bra DONE;",
+        "    setp.eq.u32 %p_match, %r_j, %r_k;",
+        "    selp.f32 %f_out, %f_acc, 0f00000000, %p_match;",
+        "    mul.wide.u32 %rd_off, %r_j, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {desh};",
+        "    add.u64 %rd_ptr, %rd_de, %rd_off;",
+        *emit_st_elem(de_dt, "%f_out", "%rd_ptr", "%h0"),
+        "    add.u32 %r_j, %r_j, 1;",
+        "    bra LOOP_R;",
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
 def compile_all_model_v3_ptx(
     targets: Sequence[str] = _BLACKWELL_TARGETS,
 ) -> dict[str, dict[str, dict[str, int]]]:
@@ -2632,6 +2874,32 @@ def compile_all_model_v3_ptx(
                 "spill_stores": int(stats.get("spill_stores", 0)),
                 "spill_loads": int(stats.get("spill_loads", 0)),
                 "registers": int(stats.get("registers", 0)),
+            }
+    return report
+
+
+def compile_all_model_r110_ptx(
+    targets: Sequence[str] = _BLACKWELL_TARGETS,
+) -> dict[str, dict[str, dict[str, int]]]:
+    """Offline CPU audit compiling every R110 PTX kernel in ``model.py`` across Blackwell targets (0 B spills, lint=True)."""
+    emitters: list[Callable[[str], tuple[str, str]]] = [
+        lambda t: _add_step_embed_fwd_ptx(t, x_dt="bfloat16", e_dt="bfloat16", out_dt="bfloat16"),
+        lambda t: _add_step_embed_fwd_ptx(t, x_dt="float32", e_dt="float32", out_dt="float32"),
+        lambda t: _add_step_embed_bwd_dx_ptx(t, dy_dt="bfloat16", dx_dt="bfloat16"),
+        lambda t: _add_step_embed_bwd_dx_ptx(t, dy_dt="float32", dx_dt="float32"),
+        lambda t: _add_step_embed_bwd_de_ptx(t, dy_dt="bfloat16", de_dt="float32"),
+        lambda t: _add_step_embed_bwd_de_ptx(t, dy_dt="float32", de_dt="float32"),
+    ]
+    report: dict[str, dict[str, dict[str, int]]] = {}
+    for fn in emitters:
+        for tgt in targets:
+            kname, ptx_src = fn(str(tgt))
+            _, stats = compile_ptx_to_cubin(ptx_src, target=str(tgt), allow_spill=False, lint=True)
+            report.setdefault(kname, {})[str(tgt)] = {
+                "stack_bytes": int(stats.get("stack_bytes", 0)),
+                "spill_stores": int(stats.get("spill_stores", 0)),
+                "spill_loads": int(stats.get("spill_loads", 0)),
+                "regs": int(stats.get("regs", 0)),
             }
     return report
 
@@ -4368,6 +4636,99 @@ def _weighted_nll_1step(
 # ---------------------------------------------------------------------------
 
 
+def _add_step_embed(x: ag.Var, step_embed: ag.Var, *, step_idx: int) -> ag.Var:
+    """Add learned loop-step embedding ``step_embed[min(step_idx, R-1)]`` to ``x: [M, D]``."""
+    if x.ndim != 2 or step_embed.ndim != 2 or int(x.shape[1]) != int(step_embed.shape[1]):
+        raise ValueError(f"_add_step_embed shape mismatch: x={x.shape}, step_embed={step_embed.shape}")
+    m_rows, d_dim = int(x.shape[0]), int(x.shape[1])
+    r_train = int(step_embed.shape[0])
+    k_eff = min(int(step_idx), r_train - 1)
+    xn, en = x.name, step_embed.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        xv = ctx[xn].astype(np.float64)
+        ev = ctx[en].astype(np.float64)[k_eff]
+        ctx[outs[0]][...] = (xv + ev[None, :]).astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = dy.astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            de = np.zeros((r_train, d_dim), dtype=np.float64)
+            de[k_eff] = np.sum(dy, axis=0)
+            ctx[dins[1]][...] = de.astype(ctx[dins[1]].dtype)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        xt, et, ot = ctx[ins[0]], ctx[ins[1]], ctx[outs[0]]
+        tgt = str(resolve_target(None))
+        xdt, edt, odt = _check_dt(xt, "x"), _check_dt(et, "step_embed"), _check_dt(ot, "out")
+        kname, ptx = _add_step_embed_fwd_ptx(tgt, x_dt=xdt, e_dt=edt, out_dt=odt)
+        nk = _load_r104_kernel(("add_step_embed_fwd", xdt, edt, odt), kname, ptx, tgt)
+        nk.launch(
+            grid=((m_rows + 7) // 8, 1, 1),
+            block=(256, 1, 1),
+            args=[xt, et, ot, ("u32", m_rows), ("u32", d_dim), ("u32", k_eff)],
+            stream=resolve_stream(ref=xt),
+            pdl=True,
+        )
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        _ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dy_t = ctx[douts[0]]
+        tgt = str(resolve_target(None))
+        dydt = _check_dt(dy_t, "dy")
+        st = resolve_stream(ref=dy_t)
+        if dins[0] is not None:
+            dx_t = ctx[dins[0]]
+            dxdt = _check_dt(dx_t, "dx")
+            kname, ptx = _add_step_embed_bwd_dx_ptx(tgt, dy_dt=dydt, dx_dt=dxdt)
+            nk = _load_r104_kernel(("add_step_embed_bwd_dx", dydt, dxdt), kname, ptx, tgt)
+            n_tot = m_rows * d_dim
+            nk.launch(
+                grid=((n_tot + 255) // 256, 1, 1),
+                block=(256, 1, 1),
+                args=[dy_t, dx_t, ("u32", n_tot)],
+                stream=st,
+                pdl=True,
+            )
+        if dins[1] is not None:
+            de_t = ctx[dins[1]]
+            dedt = _check_dt(de_t, "de")
+            kname, ptx = _add_step_embed_bwd_de_ptx(tgt, dy_dt=dydt, de_dt=dedt)
+            nk = _load_r104_kernel(("add_step_embed_bwd_de", dydt, dedt), kname, ptx, tgt)
+            nk.launch(
+                grid=((d_dim + 31) // 32, 1, 1),
+                block=(256, 1, 1),
+                args=[dy_t, de_t, ("u32", m_rows), ("u32", d_dim), ("u32", r_train), ("u32", k_eff)],
+                stream=st,
+                pdl=True,
+            )
+
+    (out_v,) = ag.custom_vjp(
+        f"r110_add_step_embed_k{k_eff}",
+        inputs=(x, step_embed),
+        out_specs=((f"step_emb_k{k_eff}", (m_rows, d_dim), x.dtype),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(),
+        deterministic=True,
+        supports_bf16_act_grads=True,
+    )
+    return out_v
+
+
 def _truncated_normal(rng: np.random.Generator, shape: tuple[int, ...], std: float) -> np.ndarray:
     arr = rng.normal(loc=0.0, scale=float(std), size=shape)
     bound = 2.0 * float(std)
@@ -4420,6 +4781,7 @@ def _to_hnet_stage_cfg(st: StageSpec) -> Any:
         chunk_size=int(st.chunk_size),
         rms_norm_eps=float(st.rms_norm_eps),
         init_std=float(st.init_std),
+        use_rmsnorm_gated=bool(st.use_rmsnorm_gated),
     )
     return HNetStageConfig(
         stage_idx=int(st.stage_idx),
@@ -4435,6 +4797,10 @@ def _to_hnet_stage_cfg(st: StageSpec) -> Any:
         residual_proj_init=str(st.residual_proj_init),
         rms_norm_eps=float(st.rms_norm_eps),
         init_std=float(st.init_std),
+        use_dechunk_norm=bool(st.use_dechunk_norm),
+        add_encoder_final_norm=bool(st.add_encoder_final_norm),
+        use_pad_dimension=bool(st.use_pad_dimension),
+        residual_proj_dtype=str(st.residual_proj_dtype),
     )
 
 
@@ -4450,6 +4816,8 @@ def _layer_param_specs(cfg: LoopedHNetConfig, *, layer_prefix: str, dtype: str) 
         f"{layer_prefix}wv": ((hkv_d, d), dtype),
         f"{layer_prefix}wo": ((d, hq_d), dtype),
     }
+    if cfg.use_sandwich_norm:
+        specs[f"{layer_prefix}norm1_post"] = ((d,), dtype)
     if cfg.qk_norm:
         specs[f"{layer_prefix}q_norm"] = ((int(cfg.head_dim),), dtype)
         specs[f"{layer_prefix}k_norm"] = ((int(cfg.head_dim),), dtype)
@@ -4457,6 +4825,8 @@ def _layer_param_specs(cfg: LoopedHNetConfig, *, layer_prefix: str, dtype: str) 
     specs[f"{layer_prefix}wgate"] = ((inter, d), dtype)
     specs[f"{layer_prefix}wup"] = ((inter, d), dtype)
     specs[f"{layer_prefix}wdown"] = ((d, inter), dtype)
+    if cfg.use_sandwich_norm:
+        specs[f"{layer_prefix}norm2_post"] = ((d,), dtype)
     return specs
 
 
@@ -4472,6 +4842,9 @@ def _layer_wd_scales(cfg: LoopedHNetConfig, *, layer_prefix: str) -> dict[str, f
         f"{layer_prefix}wup": 1.0,
         f"{layer_prefix}wdown": 1.0,
     }
+    if cfg.use_sandwich_norm:
+        scales[f"{layer_prefix}norm1_post"] = 0.0
+        scales[f"{layer_prefix}norm2_post"] = 0.0
     if cfg.qk_norm:
         scales[f"{layer_prefix}q_norm"] = 0.0
         scales[f"{layer_prefix}k_norm"] = 0.0
@@ -4490,16 +4863,18 @@ def _smol_block_2d(
     rope_cos: ag.Var | None,
     rope_sin: ag.Var | None,
     doc_id: ag.Var | None,
+    use_mxfp8: bool = False,
 ) -> ag.Var:
     m_rows = b_dim * s_dim
     hq = int(cfg.num_attention_heads)
     hkv = int(cfg.num_key_value_heads)
     dh = int(cfg.head_dim)
+    lin = ag.mxfp8_linear if use_mxfp8 else ag.linear
 
     h = ag.rms_norm(x, params[f"{layer_prefix}norm1"], eps=cfg.rms_norm_eps)
-    q = ag.linear(h, params[f"{layer_prefix}wq"])
-    k = ag.linear(h, params[f"{layer_prefix}wk"])
-    v = ag.linear(h, params[f"{layer_prefix}wv"])
+    q = lin(h, params[f"{layer_prefix}wq"])
+    k = lin(h, params[f"{layer_prefix}wk"])
+    v = lin(h, params[f"{layer_prefix}wv"])
 
     if cfg.qk_norm:
         q = ag.reshape(
@@ -4527,13 +4902,34 @@ def _smol_block_2d(
         attn_4d = ag.attention(q4, k4, v4, causal=True)
 
     attn_2d = ag.reshape(ag.transpose(attn_4d, 1, 2), (m_rows, hq * dh))
-    x = ag.add(x, ag.linear(attn_2d, params[f"{layer_prefix}wo"]))
+    attn_out = lin(attn_2d, params[f"{layer_prefix}wo"])
+    if cfg.use_sandwich_norm:
+        attn_out = ag.rms_norm(attn_out, params[f"{layer_prefix}norm1_post"], eps=cfg.rms_norm_eps)
+    x = ag.add(x, attn_out)
 
     h2 = ag.rms_norm(x, params[f"{layer_prefix}norm2"], eps=cfg.rms_norm_eps)
-    gate = ag.linear(h2, params[f"{layer_prefix}wgate"])
-    up = ag.linear(h2, params[f"{layer_prefix}wup"])
-    mlp = ag.linear(ag.swiglu(gate, up), params[f"{layer_prefix}wdown"])
+    gate = lin(h2, params[f"{layer_prefix}wgate"])
+    up = lin(h2, params[f"{layer_prefix}wup"])
+    mlp = lin(ag.swiglu(gate, up), params[f"{layer_prefix}wdown"])
+    if cfg.use_sandwich_norm:
+        mlp = ag.rms_norm(mlp, params[f"{layer_prefix}norm2_post"], eps=cfg.rms_norm_eps)
     return ag.add(x, mlp)
+
+
+def _linear_f64(x_mat: np.ndarray, w_mat: np.ndarray, *, use_mxfp8: bool) -> np.ndarray:
+    """Float64 linear oracle mirroring ``ag.mxfp8_linear`` exact OCP MXFP8 QDQ when eligible."""
+    if (
+        use_mxfp8
+        and x_mat.ndim == 2
+        and w_mat.ndim == 2
+        and (int(x_mat.shape[0]) % 32) == 0
+        and (int(x_mat.shape[1]) % 32) == 0
+        and (int(w_mat.shape[0]) % 32) == 0
+    ):
+        xq = mxfp8_quantize_dequantize_numpy(x_mat, axis=1).astype(np.float64)
+        wq = mxfp8_quantize_dequantize_numpy(w_mat, axis=1).astype(np.float64)
+        return xq @ wq.T
+    return x_mat @ w_mat.T
 
 
 def _smol_block_f64(
@@ -4548,17 +4944,19 @@ def _smol_block_f64(
     rope_cos: np.ndarray | None,
     rope_sin: np.ndarray | None,
     doc_id: np.ndarray | None,
+    use_mxfp8: bool = False,
 ) -> np.ndarray:
     m_rows = b_dim * s_dim
     hq = int(cfg.num_attention_heads)
     hkv = int(cfg.num_key_value_heads)
     dh = int(cfg.head_dim)
     eps = float(cfg.rms_norm_eps)
+    eff_mx8 = bool(use_mxfp8 and cfg.dtype == "bfloat16")
 
     h = _rms_norm_f64(x, np.asarray(params[f"{layer_prefix}norm1"], dtype=np.float64), eps)
-    q = h @ np.asarray(params[f"{layer_prefix}wq"], dtype=np.float64).T
-    k = h @ np.asarray(params[f"{layer_prefix}wk"], dtype=np.float64).T
-    v = h @ np.asarray(params[f"{layer_prefix}wv"], dtype=np.float64).T
+    q = _linear_f64(h, np.asarray(params[f"{layer_prefix}wq"], dtype=np.float64), use_mxfp8=eff_mx8)
+    k = _linear_f64(h, np.asarray(params[f"{layer_prefix}wk"], dtype=np.float64), use_mxfp8=eff_mx8)
+    v = _linear_f64(h, np.asarray(params[f"{layer_prefix}wv"], dtype=np.float64), use_mxfp8=eff_mx8)
 
     if cfg.qk_norm:
         q = _rms_norm_f64(
@@ -4583,12 +4981,18 @@ def _smol_block_f64(
     )
     attn_4d, _ = dynamic_doc_attention_f64(q4, k4, v4, doc_eff, causal=True)
     attn_2d = attn_4d.transpose(0, 2, 1, 3).reshape(m_rows, hq * dh)
-    x = x + attn_2d @ np.asarray(params[f"{layer_prefix}wo"], dtype=np.float64).T
+    attn_out = _linear_f64(attn_2d, np.asarray(params[f"{layer_prefix}wo"], dtype=np.float64), use_mxfp8=eff_mx8)
+    if cfg.use_sandwich_norm:
+        attn_out = _rms_norm_f64(attn_out, np.asarray(params[f"{layer_prefix}norm1_post"], dtype=np.float64), eps)
+    x = x + attn_out
 
     h2 = _rms_norm_f64(x, np.asarray(params[f"{layer_prefix}norm2"], dtype=np.float64), eps)
-    gate = h2 @ np.asarray(params[f"{layer_prefix}wgate"], dtype=np.float64).T
-    up = h2 @ np.asarray(params[f"{layer_prefix}wup"], dtype=np.float64).T
-    return x + (_silu_f64(gate) * up) @ np.asarray(params[f"{layer_prefix}wdown"], dtype=np.float64).T
+    gate = _linear_f64(h2, np.asarray(params[f"{layer_prefix}wgate"], dtype=np.float64), use_mxfp8=eff_mx8)
+    up = _linear_f64(h2, np.asarray(params[f"{layer_prefix}wup"], dtype=np.float64), use_mxfp8=eff_mx8)
+    mlp = _linear_f64(_silu_f64(gate) * up, np.asarray(params[f"{layer_prefix}wdown"], dtype=np.float64), use_mxfp8=eff_mx8)
+    if cfg.use_sandwich_norm:
+        mlp = _rms_norm_f64(mlp, np.asarray(params[f"{layer_prefix}norm2_post"], dtype=np.float64), eps)
+    return x + mlp
 
 
 # ---------------------------------------------------------------------------
@@ -4661,7 +5065,10 @@ class LoopedHNetSmolModel:
                             split_dt_proj=bool(c.split_dt_proj),
                         )
                     )
+                if st_cfg.add_encoder_final_norm:
+                    specs[f"s{si}_enc_final_norm"] = ((int(st_cfg.d_model),), dt)
                 specs.update(RoutingModule.param_specs(st_cfg, prefix=f"s{si}_router_", dtype=dt))
+                specs.update(ChunkLayer.param_specs(st_cfg, prefix=f"s{si}_chunk_", dtype=dt))
                 specs.update(DeChunkLayer.param_specs(st_cfg, prefix=f"s{si}_dechunk_", dtype=dt))
                 for li in range(st_cfg.num_decoder_layers):
                     specs.update(
@@ -4686,6 +5093,8 @@ class LoopedHNetSmolModel:
             r_p = c.effective_train_loop_depth
             specs["core_step_alpha"] = ((r_p,), "float32")
             specs["core_step_beta"] = ((r_p,), "float32")
+        if c.use_step_embed:
+            specs["core_step_embed"] = ((c.effective_train_loop_depth, int(c.hidden_size)), dt)
         if c.has_ouro_gate:
             specs["core_exit_gate_w"] = ((int(c.hidden_size),), "float32")
             specs["core_exit_gate_b"] = ((1,), "float32")
@@ -4695,7 +5104,8 @@ class LoopedHNetSmolModel:
         for i in range(int(c.num_coda_layers)):
             specs.update(_layer_param_specs(c, layer_prefix=f"coda_l{i}_", dtype=dt))
         if c.is_hierarchical and c.add_main_final_norm:
-            specs["core_final_norm"] = ((int(c.hidden_size),), dt)
+            d_cfn = int(c.stages[-1].d_model) if c.core_norm_after_slice else int(c.hidden_size)
+            specs["core_final_norm"] = ((d_cfn,), dt)
 
         d_out = int(c.stages[0].d_model) if c.is_hierarchical else int(c.hidden_size)
         specs["final_norm"] = ((d_out,), dt)
@@ -4709,6 +5119,7 @@ class LoopedHNetSmolModel:
         base_seed = int(seed)
         rng = np.random.default_rng(base_seed)
         std = float(c.init_std)
+        res_mult = float(c.residual_init_multiplier)
         params: dict[str, np.ndarray] = {}
 
         if c.is_hierarchical:
@@ -4723,9 +5134,13 @@ class LoopedHNetSmolModel:
                             prefix=f"s{si}_enc{li}_",
                             seed=base_seed + 100 * (si + 1) + li,
                             split_dt_proj=bool(c.split_dt_proj),
+                            out_proj_init_scale=res_mult,
                         )
                     )
+                if st_cfg.add_encoder_final_norm:
+                    params[f"s{si}_enc_final_norm"] = np.ones((int(st_cfg.d_model),), dtype=np.float32)
                 params.update(RoutingModule.init_params(st_cfg, prefix=f"s{si}_router_"))
+                params.update(ChunkLayer.init_params(st_cfg, prefix=f"s{si}_chunk_"))
                 params.update(
                     DeChunkLayer.init_params(st_cfg, prefix=f"s{si}_dechunk_", seed=base_seed + 100 * (si + 1) + 50)
                 )
@@ -4736,6 +5151,7 @@ class LoopedHNetSmolModel:
                             prefix=f"s{si}_dec{li}_",
                             seed=base_seed + 100 * (si + 1) + 70 + li,
                             split_dt_proj=bool(c.split_dt_proj),
+                            out_proj_init_scale=res_mult,
                         )
                     )
         else:
@@ -4746,7 +5162,14 @@ class LoopedHNetSmolModel:
             for i in range(int(count)):
                 lspecs = _layer_param_specs(c, layer_prefix=f"{sec}{i}_", dtype="float32")
                 for nm, (sh, _dt) in lspecs.items():
-                    params[nm] = np.ones(sh, dtype=np.float32) if "norm" in nm else _truncated_normal(rng_tr, sh, std)
+                    if "norm" in nm:
+                        if c.residual_init_scale and nm.endswith(("_norm1_post", "_norm2_post")):
+                            params[nm] = np.full(sh, res_mult, dtype=np.float32)
+                        else:
+                            params[nm] = np.ones(sh, dtype=np.float32)
+                    else:
+                        w_std = (std * res_mult) if (c.residual_init_scale and nm.endswith(("_wo", "_wdown"))) else std
+                        params[nm] = _truncated_normal(rng_tr, sh, w_std)
 
         if c.has_input_injection:
             params["core_adapt_norm"] = np.ones((int(c.hidden_size),), dtype=np.float32)
@@ -4756,6 +5179,10 @@ class LoopedHNetSmolModel:
             beta_init = np.full((r_p,), 0.5, dtype=np.float32)
             beta_init[0] = 1.0
             params["core_step_beta"] = beta_init
+        if c.use_step_embed:
+            params["core_step_embed"] = np.zeros(
+                (c.effective_train_loop_depth, int(c.hidden_size)), dtype=np.float32
+            )
         if c.has_ouro_gate:
             params["core_exit_gate_w"] = _truncated_normal(
                 rng_tr, (int(c.hidden_size),), 1.0 / math.sqrt(float(c.hidden_size))
@@ -4765,7 +5192,8 @@ class LoopedHNetSmolModel:
                 params["core_exit_gate_wp"] = np.zeros((1,), dtype=np.float32)
                 params["core_exit_gate_wl"] = np.zeros((1,), dtype=np.float32)
         if c.is_hierarchical and c.add_main_final_norm:
-            params["core_final_norm"] = np.ones((int(c.hidden_size),), dtype=np.float32)
+            d_cfn = int(c.stages[-1].d_model) if c.core_norm_after_slice else int(c.hidden_size)
+            params["core_final_norm"] = np.ones((d_cfn,), dtype=np.float32)
 
         d_out = int(c.stages[0].d_model) if c.is_hierarchical else int(c.hidden_size)
         params["final_norm"] = np.ones((d_out,), dtype=np.float32)
@@ -4791,7 +5219,9 @@ class LoopedHNetSmolModel:
                 scales[name] = float(c.stages[0].lr_multiplier)
             elif name.startswith("s1_"):
                 scales[name] = float(c.stages[1].lr_multiplier)
-            elif name == "core_final_norm" or name.startswith(("pre_", "coda_")):
+            elif name == "core_final_norm":
+                scales[name] = core_m if c.fix_core_final_norm_lr else main_m
+            elif name.startswith(("pre_", "coda_")):
                 scales[name] = main_m
             elif name.startswith("core_"):
                 scales[name] = core_m
@@ -4816,7 +5246,10 @@ class LoopedHNetSmolModel:
                             st_cfg.mamba2, prefix=f"s{si}_enc{li}_", split_dt_proj=bool(c.split_dt_proj)
                         )
                     )
+                if st_cfg.add_encoder_final_norm:
+                    scales[f"s{si}_enc_final_norm"] = 0.0
                 scales.update(RoutingModule.param_wd_scales(st_cfg, prefix=f"s{si}_router_"))
+                scales.update(ChunkLayer.param_wd_scales(st_cfg, prefix=f"s{si}_chunk_"))
                 scales.update(DeChunkLayer.param_wd_scales(st_cfg, prefix=f"s{si}_dechunk_"))
                 for li in range(st_cfg.num_decoder_layers):
                     scales.update(
@@ -4836,6 +5269,8 @@ class LoopedHNetSmolModel:
         if c.has_loopformer_scalars:
             scales["core_step_alpha"] = 0.0
             scales["core_step_beta"] = 0.0
+        if c.use_step_embed:
+            scales["core_step_embed"] = 0.0
         if c.has_ouro_gate:
             scales["core_exit_gate_w"] = 1.0
             scales["core_exit_gate_b"] = 0.0
@@ -5054,8 +5489,14 @@ class LoopedHNetSmolModel:
             x_2d = ag.reshape(x_3d, (m_rows, d_dim))
 
         # 1. Optional Prelude layers (RQ3a)
+        n_pre = int(c.num_prelude_layers)
+        n_core = int(c.num_core_layers)
+        n_coda = int(c.num_coda_layers)
+        r = int(c.loop_depth)
+        eff_depth = n_pre + r * n_core + n_coda
         pre_sched = c.prelude_rope_schedule()
-        for i in range(int(c.num_prelude_layers)):
+        for i in range(n_pre):
+            use_mx = c.core_block_uses_mxfp8(i, eff_depth)
             if c.checkpoint_core:
                 with ag.region(f"pre_l{i}", recompute=True):
                     x_2d = _smol_block_2d(
@@ -5069,6 +5510,7 @@ class LoopedHNetSmolModel:
                         rope_cos=rope_cos,
                         rope_sin=rope_sin,
                         doc_id=doc_id,
+                        use_mxfp8=use_mx,
                     )
             else:
                 x_2d = _smol_block_2d(
@@ -5082,17 +5524,18 @@ class LoopedHNetSmolModel:
                     rope_cos=rope_cos,
                     rope_sin=rope_sin,
                     doc_id=doc_id,
+                    use_mxfp8=use_mx,
                 )
 
         # 2. Recurrent Core (r >= 1) with RQ2 / R109-v3 depth modes, RQ3b TBPTT & RQ3c injection
-        r = int(c.loop_depth)
         bptt_k = c.effective_bptt_steps
         detach_after = r - bptt_k
         core_sched = c.core_rope_schedule()
 
-        def _core_pass(h_in: ag.Var) -> ag.Var:
+        def _core_pass(h_in: ag.Var, *, loop_step_idx: int) -> ag.Var:
             cur = h_in
-            for li in range(int(c.num_core_layers)):
+            base_eff = n_pre + int(loop_step_idx) * n_core
+            for li in range(n_core):
                 cur = _smol_block_2d(
                     cur,
                     cfg=c,
@@ -5104,6 +5547,7 @@ class LoopedHNetSmolModel:
                     rope_cos=rope_cos,
                     rope_sin=rope_sin,
                     doc_id=doc_id,
+                    use_mxfp8=c.core_block_uses_mxfp8(base_eff + li, eff_depth),
                 )
             return cur
 
@@ -5221,11 +5665,14 @@ class LoopedHNetSmolModel:
             else:
                 step_in = h_cur
 
+            if c.use_step_embed:
+                step_in = _add_step_embed(step_in, params["core_step_embed"], step_idx=step_idx)
+
             if c.checkpoint_core:
                 with ag.region(f"core_loop_{step_idx}", recompute=True):
-                    h_cur = _core_pass(step_in)
+                    h_cur = _core_pass(step_in, loop_step_idx=step_idx)
             else:
-                h_cur = _core_pass(step_in)
+                h_cur = _core_pass(step_in, loop_step_idx=step_idx)
 
             if emit_loop_telemetry:
                 step_deltas_list.append(_step_delta_l2(h_cur, h_prev, doc_id))
@@ -5328,7 +5775,9 @@ class LoopedHNetSmolModel:
 
         def _apply_coda_and_norm(h_in_2d: ag.Var) -> ag.Var:
             cur = h_in_2d
-            for i in range(int(c.num_coda_layers)):
+            coda_base = n_pre + r * n_core
+            for i in range(n_coda):
+                use_mx = c.core_block_uses_mxfp8(coda_base + i, eff_depth)
                 if c.checkpoint_core:
                     with ag.region(f"coda_l{i}", recompute=True):
                         cur = _smol_block_2d(
@@ -5342,6 +5791,7 @@ class LoopedHNetSmolModel:
                             rope_cos=rope_cos,
                             rope_sin=rope_sin,
                             doc_id=doc_id,
+                            use_mxfp8=use_mx,
                         )
                 else:
                     cur = _smol_block_2d(
@@ -5355,35 +5805,32 @@ class LoopedHNetSmolModel:
                         rope_cos=rope_cos,
                         rope_sin=rope_sin,
                         doc_id=doc_id,
+                        use_mxfp8=use_mx,
                     )
             if c.is_hierarchical and c.add_main_final_norm:
+                if c.core_norm_after_slice:
+                    d_cfn = int(c.stages[-1].d_model)
+                    if int(cur.shape[-1]) > d_cfn:
+                        cur = ag.slice_channels(cur, d_cfn)
                 cur = ag.rms_norm(cur, params["core_final_norm"], eps=c.rms_norm_eps)
             return cur
 
+        def _format_out(h_in_2d: ag.Var) -> ag.Var:
+            res = _apply_coda_and_norm(h_in_2d)
+            return res if return_2d else ag.reshape(res, (b_dim, s_dim, int(res.shape[-1])))
+
         if return_ouro_branches and c.depth_mode == "ouro_deep_sup" and r >= 2:
             if c.ouro_deep_sup_mode == "full":
-                br_h = [
-                    _apply_coda_and_norm(hk) if return_2d else ag.reshape(_apply_coda_and_norm(hk), (b_dim, s_dim, d_dim))
-                    for hk in ouro_h_steps
-                ]
+                br_h = [_format_out(hk) for hk in ouro_h_steps]
                 br_p = [ag.reshape(pk, (b_dim, s_dim, 1)) for pk in ouro_probs]
                 return br_h, br_p, mor_loss
             # two_step mode: [blended, aux_step]
             h_aux_2d = accum_aux_h if accum_aux_h is not None else ouro_h_steps[max(0, (r // 2) - 1)]
-            br_h = [
-                _apply_coda_and_norm(out_2d)
-                if return_2d
-                else ag.reshape(_apply_coda_and_norm(out_2d), (b_dim, s_dim, d_dim)),
-                _apply_coda_and_norm(h_aux_2d)
-                if return_2d
-                else ag.reshape(_apply_coda_and_norm(h_aux_2d), (b_dim, s_dim, d_dim)),
-            ]
+            br_h = [_format_out(out_2d), _format_out(h_aux_2d)]
             return br_h, [], mor_loss
 
-        final_2d = _apply_coda_and_norm(out_2d)
-        if return_2d:
-            return final_2d, mor_loss
-        return ag.reshape(final_2d, (b_dim, s_dim, d_dim)), mor_loss
+        final_out = _format_out(out_2d)
+        return final_out, mor_loss
 
     # ------------------------------------------------------------------
     # Traced Recursive H-Net Stages + Loss Function
@@ -5430,8 +5877,13 @@ class LoopedHNetSmolModel:
                 split_dt_proj=bool(c.split_dt_proj),
                 reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
                 keep_residual_2d=keep_2d,
-                use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+                use_mxfp8_byte_proj=c.stage_encoder_layer_uses_mxfp8(stage_idx, li),
             )
+        if st_cfg.add_encoder_final_norm:
+            h_enc_2d = h if h.ndim == 2 else ag.reshape(h, (b_dim * l_dim, d_dim))
+            h = ag.rms_norm(h_enc_2d, params[f"s{si}_enc_final_norm"], eps=st_cfg.rms_norm_eps)
+            if not keep_2d:
+                h = ag.reshape(h, (b_dim, l_dim, d_dim))
 
         h_3d = ag.reshape(h, (b_dim, l_dim, d_dim)) if h.ndim == 2 else h
         routing = RoutingModule.route_forward(h_3d, doc_id, params, st_cfg, prefix=f"s{si}_router_")
@@ -5451,7 +5903,9 @@ class LoopedHNetSmolModel:
             else compose_byte_offsets(prev_byte_starts, routing.chunk_starts)
         )
 
-        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward(h_3d, routing, st_cfg)
+        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward(
+            h_3d, routing, st_cfg, params=params, prefix=f"s{si}_chunk_"
+        )
 
         # Outer byte-skip dropout regularization (stage 0 only; 100% causal per-position mask)
         h_skip_3d = h_3d
@@ -5485,7 +5939,7 @@ class LoopedHNetSmolModel:
                     split_dt_proj=bool(c.split_dt_proj),
                     reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
                     keep_residual_2d=keep_2d,
-                    use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+                    use_mxfp8_byte_proj=c.stage_decoder_layer_uses_mxfp8(stage_idx, li),
                 )
             # Keep stage-0 output 2-D so dec_last->final_norm triggers fuse_add_rms_norm!
             # Inner stages (> 0) return 3-D [B, L_stage, D_stage] to outer DeChunkLayer.
@@ -5915,6 +6369,7 @@ class LoopedHNetSmolModel:
         depth_select: np.ndarray | None = None,
         aux_depth_select: np.ndarray | None = None,
         return_ouro_branches: bool = False,
+        layer_rms_out: list[float] | None = None,
     ) -> Any:
         c = self.cfg
         b_dim, s_dim, d_dim = x_3d.shape
@@ -5922,8 +6377,27 @@ class LoopedHNetSmolModel:
         eps = float(c.rms_norm_eps)
         x_2d = x_3d.reshape(m_rows, d_dim).copy()
 
+        n_pre = int(c.num_prelude_layers)
+        n_core = int(c.num_core_layers)
+        n_coda = int(c.num_coda_layers)
+        r = int(c.loop_depth)
+        eff_depth = n_pre + r * n_core + n_coda
+        valid_flat_rms = (
+            (np.asarray(doc_id, dtype=np.int32).reshape(m_rows) >= 0)
+            if doc_id is not None
+            else np.ones((m_rows,), dtype=bool)
+        )
+
+        def _rec_rms(h_mat: np.ndarray) -> None:
+            if layer_rms_out is None:
+                return
+            if np.any(valid_flat_rms):
+                layer_rms_out.append(float(np.sqrt(np.mean(h_mat[valid_flat_rms] ** 2))))
+            else:
+                layer_rms_out.append(0.0)
+
         pre_sched = c.prelude_rope_schedule()
-        for i in range(int(c.num_prelude_layers)):
+        for i in range(n_pre):
             x_2d = _smol_block_f64(
                 x_2d,
                 cfg=c,
@@ -5935,9 +6409,10 @@ class LoopedHNetSmolModel:
                 rope_cos=rope_cos,
                 rope_sin=rope_sin,
                 doc_id=doc_id,
+                use_mxfp8=c.core_block_uses_mxfp8(i, eff_depth),
             )
+            _rec_rms(x_2d)
 
-        r = int(c.loop_depth)
         core_sched = c.core_rope_schedule()
         h_pre = x_2d.copy()
         h_cur = x_2d.copy()
@@ -6057,8 +6532,14 @@ class LoopedHNetSmolModel:
             else:
                 step_in = h_cur
 
+            if c.use_step_embed:
+                se = np.asarray(params["core_step_embed"], dtype=np.float64)
+                k_eff = min(step_idx, se.shape[0] - 1)
+                step_in = step_in + se[k_eff][None, :]
+
             cur = step_in
-            for li in range(int(c.num_core_layers)):
+            base_eff = n_pre + step_idx * n_core
+            for li in range(n_core):
                 cur = _smol_block_f64(
                     cur,
                     cfg=c,
@@ -6070,7 +6551,9 @@ class LoopedHNetSmolModel:
                     rope_cos=rope_cos,
                     rope_sin=rope_sin,
                     doc_id=doc_id,
+                    use_mxfp8=c.core_block_uses_mxfp8(base_eff + li, eff_depth),
                 )
+                _rec_rms(cur)
             h_cur = cur
 
             if c.is_looped:
@@ -6144,9 +6627,10 @@ class LoopedHNetSmolModel:
 
         coda_sched = c.coda_rope_schedule()
 
-        def _apply_coda_norm_f64(h_in: np.ndarray) -> np.ndarray:
+        def _apply_coda_norm_f64(h_in: np.ndarray, *, record_coda_rms: bool = True) -> np.ndarray:
             cur_o = h_in.copy()
-            for i in range(int(c.num_coda_layers)):
+            coda_base = n_pre + r * n_core
+            for i in range(n_coda):
                 cur_o = _smol_block_f64(
                     cur_o,
                     cfg=c,
@@ -6158,17 +6642,23 @@ class LoopedHNetSmolModel:
                     rope_cos=rope_cos,
                     rope_sin=rope_sin,
                     doc_id=doc_id,
+                    use_mxfp8=c.core_block_uses_mxfp8(coda_base + i, eff_depth),
                 )
+                if record_coda_rms:
+                    _rec_rms(cur_o)
             if c.is_hierarchical and c.add_main_final_norm:
+                if c.core_norm_after_slice:
+                    d_cfn = int(c.stages[-1].d_model)
+                    cur_o = cur_o[:, :d_cfn]
                 cur_o = _rms_norm_f64(cur_o, np.asarray(params["core_final_norm"], dtype=np.float64), eps)
-            return cur_o.reshape(b_dim, s_dim, d_dim)
+            return cur_o.reshape(b_dim, s_dim, cur_o.shape[-1])
 
         if return_ouro_branches and c.depth_mode == "ouro_deep_sup" and r >= 2:
             if c.ouro_deep_sup_mode == "full":
-                br_h = [_apply_coda_norm_f64(hk) for hk in ouro_h_steps]
+                br_h = [_apply_coda_norm_f64(hk, record_coda_rms=(k == len(ouro_h_steps) - 1)) for k, hk in enumerate(ouro_h_steps)]
                 br_p = [pk.reshape(b_dim, s_dim, 1) for pk in ouro_probs]
                 return br_h, br_p, mor_loss, exit_probs_np, deltas_np
-            br_h = [_apply_coda_norm_f64(out_2d), _apply_coda_norm_f64(accum_aux_h)]
+            br_h = [_apply_coda_norm_f64(out_2d, record_coda_rms=True), _apply_coda_norm_f64(accum_aux_h, record_coda_rms=False)]
             return br_h, [], mor_loss, exit_probs_np, deltas_np
 
         return _apply_coda_norm_f64(out_2d), mor_loss, exit_probs_np, deltas_np
@@ -6189,6 +6679,7 @@ class LoopedHNetSmolModel:
         aux_depth_select: np.ndarray | None = None,
         byte_skip_mask: np.ndarray | None = None,
         return_ouro_branches: bool = False,
+        layer_rms_out: list[float] | None = None,
     ) -> Any:
         c = self.cfg
         st_cfg = self._stage_cfgs[stage_idx]
@@ -6203,12 +6694,24 @@ class LoopedHNetSmolModel:
                 doc_id=doc_id,
                 split_dt_proj=bool(c.split_dt_proj),
                 reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
-                use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+                use_mxfp8_byte_proj=(
+                    bool(c.use_mxfp8_byte_proj)
+                    or (c.dtype == "bfloat16" and c.stage_encoder_layer_uses_mxfp8(stage_idx, li))
+                ),
             )
             assert isinstance(h, np.ndarray)
+        if st_cfg.add_encoder_final_norm:
+            b_enc, l_enc, d_enc = h.shape
+            h = _rms_norm_f64(
+                h.reshape(b_enc * l_enc, d_enc),
+                np.asarray(params[f"s{si}_enc_final_norm"], dtype=np.float64),
+                float(st_cfg.rms_norm_eps),
+            ).reshape(b_enc, l_enc, d_enc)
 
         r_np = RoutingModule.route_forward_numpy(h, doc_id, params, st_cfg, prefix=f"s{si}_router_")
-        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward_numpy(h, r_np, st_cfg)
+        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward_numpy(
+            h, r_np, st_cfg, params=params, prefix=f"s{si}_chunk_"
+        )
 
         b_dim = doc_id.shape[0]
         if prev_byte_starts is None:
@@ -6263,7 +6766,10 @@ class LoopedHNetSmolModel:
                     doc_id=doc_id,
                     split_dt_proj=bool(c.split_dt_proj),
                     reset_ssd_on_doc=bool(c.reset_ssd_on_doc),
-                    use_mxfp8_byte_proj=bool(c.use_mxfp8_byte_proj),
+                    use_mxfp8_byte_proj=(
+                        bool(c.use_mxfp8_byte_proj)
+                        or (c.dtype == "bfloat16" and c.stage_decoder_layer_uses_mxfp8(stage_idx, li))
+                    ),
                 )
                 assert isinstance(hd, np.ndarray)
             return hd
@@ -6285,6 +6791,7 @@ class LoopedHNetSmolModel:
                 aux_depth_select=aux_depth_select,
                 byte_skip_mask=None,
                 return_ouro_branches=is_ouro_multi,
+                layer_rms_out=layer_rms_out,
             )
             if is_ouro_multi:
                 z_list, p_list = inner_res
@@ -6316,6 +6823,7 @@ class LoopedHNetSmolModel:
                 depth_select=depth_select,
                 aux_depth_select=aux_depth_select,
                 return_ouro_branches=is_ouro_multi,
+                layer_rms_out=layer_rms_out,
             )
             if is_ouro_multi:
                 z_list, p_list, mor_l, ep_np, dl_np = core_res
@@ -6346,6 +6854,7 @@ class LoopedHNetSmolModel:
         depth_select: np.ndarray | None = None,
         aux_depth_select: np.ndarray | None = None,
         byte_skip_mask: np.ndarray | None = None,
+        layer_rms_out: list[float] | None = None,
     ) -> dict[str, Any]:
         """Exact pure-NumPy ``float64`` oracle matching all 6 variants, RQ2/RQ3 & R109-v3 modes."""
         c = self.cfg
@@ -6396,6 +6905,7 @@ class LoopedHNetSmolModel:
                 aux_depth_select=aux_depth_select,
                 byte_skip_mask=byte_skip_mask,
                 return_ouro_branches=is_ouro_ds,
+                layer_rms_out=layer_rms_out,
             )
             lm_w = emb_w if c.tie_word_embeddings else np.asarray(params["lm_head"], dtype=np.float64)
             ratio_loss = sum(float(sd["ratio_loss"]) for sd in stage_diags)
@@ -6427,6 +6937,7 @@ class LoopedHNetSmolModel:
                 depth_select=depth_select,
                 aux_depth_select=aux_depth_select,
                 return_ouro_branches=is_ouro_ds,
+                layer_rms_out=layer_rms_out,
             )
             if is_ouro_ds:
                 h_list_c, p_list_c, mor_l, ep_np, dl_np = core_res

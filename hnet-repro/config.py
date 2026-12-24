@@ -31,6 +31,7 @@ __all__ = [
 ]
 
 _VALID_RESIDUAL_INITS = ("small", "identity", "zero")
+_VALID_RESIDUAL_DTYPES = ("bfloat16", "float32")
 _VALID_STE_MODES = ("straight_through", "exact_c", "no_ste")
 
 
@@ -51,6 +52,7 @@ class HNetMamba2Config:
     dt_init_floor: float = 1e-4
     a_init_range: tuple[float, float] = (1.0, 16.0)
     init_std: float = 0.02
+    use_rmsnorm_gated: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
@@ -106,6 +108,7 @@ class HNetMamba2Config:
             + h  # A_log
             + h  # D
             + h  # dt_bias
+            + (self.d_inner if self.use_rmsnorm_gated else 0)  # ssd_norm_w
             + d * self.d_inner  # out_proj
         )
 
@@ -192,6 +195,10 @@ class HNetStageConfig:
     residual_proj_init: str = "small"
     rms_norm_eps: float = 1e-5
     init_std: float = 0.02
+    use_dechunk_norm: bool = True
+    add_encoder_final_norm: bool = False
+    use_pad_dimension: bool = False
+    residual_proj_dtype: str = "bfloat16"
 
     def __post_init__(self) -> None:
         if self.stage_idx < 0:
@@ -222,16 +229,23 @@ class HNetStageConfig:
                 f"HNetStageConfig.residual_proj_init must be in {_VALID_RESIDUAL_INITS}, "
                 f"got {self.residual_proj_init!r}"
             )
+        if self.residual_proj_dtype not in _VALID_RESIDUAL_DTYPES:
+            raise ValueError(
+                f"HNetStageConfig.residual_proj_dtype must be in {_VALID_RESIDUAL_DTYPES}, "
+                f"got {self.residual_proj_dtype!r}"
+            )
 
     def parameter_count(self) -> int:
-        """Exact trainable parameter count of this stage (Enc + Router + DeChunk + Dec)."""
+        """Exact trainable parameter count of this stage (Enc + Router + Chunk + DeChunk + Dec)."""
         d = int(self.d_model)
         m2_p = self.mamba2.parameter_count()
         enc_p = int(self.num_encoder_layers) * m2_p
+        enc_norm_p = d if self.add_encoder_final_norm else 0
         dec_p = int(self.num_decoder_layers) * m2_p
         router_p = 2 * d * d  # W_q, W_k
-        dechunk_p = d * d + d  # residual_proj + dechunk_norm
-        return enc_p + router_p + dechunk_p + dec_p
+        pad_p = (int(self.d_next) - d) if (self.use_pad_dimension and int(self.d_next) > d) else 0
+        dechunk_p = d * d + (d if self.use_dechunk_norm else 0)  # residual_proj (+ optional dechunk_norm)
+        return enc_p + enc_norm_p + router_p + pad_p + dechunk_p + dec_p
 
 
 @dataclass(frozen=True)

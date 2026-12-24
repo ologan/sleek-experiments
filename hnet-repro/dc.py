@@ -38,6 +38,8 @@ from config import HNetStageConfig
 from ptx_helpers import (
     cast_tensor_gpu,
     doc_id_to_masks_gpu,
+    fp32_linear_bf16_io,
+    pad_channels_learned,
     ratio_loss_bwd_gpu,
     ratio_loss_fwd_gpu,
     router_prob_bwd_gpu,
@@ -73,8 +75,10 @@ __all__ = [
     "dynamic_doc_attention",
     "dynamic_doc_attention_bwd_f64",
     "dynamic_doc_attention_f64",
+    "fp32_linear_bf16_io",
     "hnet_ratio_loss",
     "hnet_ratio_loss_numpy",
+    "pad_channels_learned",
     "router_prob_from_cos",
     "selected_confidence",
     "ste_modulate",
@@ -1065,13 +1069,43 @@ class RoutingModule:
 
 
 class ChunkLayer:
-    """Static-capacity ragged compaction + width expansion (``gather_rows`` + ``pad_channels``)."""
+    """Static-capacity ragged compaction + width expansion (``gather_rows`` + zero/learned pad)."""
+
+    @staticmethod
+    def param_specs(
+        stage_cfg: HNetStageConfig,
+        *,
+        prefix: str = "",
+        dtype: str = "bfloat16",
+    ) -> dict[str, tuple[tuple[int, ...], str]]:
+        if stage_cfg.use_pad_dimension and int(stage_cfg.d_next) > int(stage_cfg.d_model):
+            return {f"{prefix}pad_dimension": ((int(stage_cfg.d_next) - int(stage_cfg.d_model),), str(dtype))}
+        return {}
+
+    @staticmethod
+    def init_params(stage_cfg: HNetStageConfig, *, prefix: str = "") -> dict[str, np.ndarray]:
+        if stage_cfg.use_pad_dimension and int(stage_cfg.d_next) > int(stage_cfg.d_model):
+            return {
+                f"{prefix}pad_dimension": np.zeros(
+                    (int(stage_cfg.d_next) - int(stage_cfg.d_model),), dtype=np.float32
+                )
+            }
+        return {}
+
+    @staticmethod
+    def param_wd_scales(stage_cfg: HNetStageConfig, *, prefix: str = "") -> dict[str, float]:
+        if stage_cfg.use_pad_dimension and int(stage_cfg.d_next) > int(stage_cfg.d_model):
+            return {f"{prefix}pad_dimension": 0.0}
+        return {}
 
     @staticmethod
     def forward(
         x_enc: ag.Var,
         routing: RoutingOutputs,
         stage_cfg: HNetStageConfig,
+        *,
+        params: dict[str, ag.Var] | None = None,
+        prefix: str = "",
     ) -> tuple[ag.Var, ag.Var, ag.Var]:
         """Compact ``x_enc: [B, L, D]`` -> ``(x_next: [B, M_cap, D_next], p_chunk: [B, M_cap, 1], chunk_doc_id)``."""
         b, l_dim, _d = (int(v) for v in x_enc.shape)
@@ -1082,7 +1116,12 @@ class ChunkLayer:
             count=routing.chunk_counts,
         )
         if int(stage_cfg.d_next) > int(stage_cfg.d_model):
-            x_next = ag.pad_channels(x_chunk, int(stage_cfg.d_next))
+            if stage_cfg.use_pad_dimension:
+                if params is None:
+                    raise ValueError("ChunkLayer.forward with use_pad_dimension=True requires params")
+                x_next = pad_channels_learned(x_chunk, params[f"{prefix}pad_dimension"])
+            else:
+                x_next = ag.pad_channels(x_chunk, int(stage_cfg.d_next))
         else:
             x_next = x_chunk
         return x_next, p_chunk, routing.chunk_doc_id
@@ -1092,6 +1131,9 @@ class ChunkLayer:
         x_enc: np.ndarray,
         routing_np: dict[str, Any],
         stage_cfg: HNetStageConfig,
+        *,
+        params: dict[str, np.ndarray] | None = None,
+        prefix: str = "",
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         x64 = np.asarray(x_enc, dtype=np.float64)
         b, l_dim, d = x64.shape
@@ -1104,13 +1146,18 @@ class ChunkLayer:
         if int(stage_cfg.d_next) > d:
             x_next = np.zeros((b, int(stage_cfg.max_chunks), int(stage_cfg.d_next)), dtype=np.float64)
             x_next[:, :, :d] = x_chunk
+            if stage_cfg.use_pad_dimension:
+                if params is None:
+                    raise ValueError("ChunkLayer.forward_numpy with use_pad_dimension=True requires params")
+                pad_v = np.asarray(params[f"{prefix}pad_dimension"], dtype=np.float64)
+                x_next[:, :, d:] = pad_v[None, None, :]
         else:
             x_next = x_chunk
         return x_next, p_chunk, routing_np["chunk_doc_id"]
 
 
 class DeChunkLayer:
-    """Exact EMA smoothing + deterministic broadcast + STE modulation + residual skip + RMSNorm."""
+    """Exact EMA smoothing + deterministic broadcast + STE modulation + residual skip (+ optional RMSNorm)."""
 
     @staticmethod
     def param_specs(
@@ -1121,10 +1168,17 @@ class DeChunkLayer:
     ) -> dict[str, tuple[tuple[int, ...], str]]:
         d = int(stage_cfg.d_model)
         p = str(prefix)
-        return {
-            f"{p}residual_proj": ((d, d), str(dtype)),
-            f"{p}dechunk_norm_w": ((d,), str(dtype)),
+        res_dt = (
+            "float32"
+            if (str(stage_cfg.residual_proj_dtype) == "float32" or str(dtype) == "float32")
+            else str(stage_cfg.residual_proj_dtype)
+        )
+        specs: dict[str, tuple[tuple[int, ...], str]] = {
+            f"{p}residual_proj": ((d, d), res_dt),
         }
+        if stage_cfg.use_dechunk_norm:
+            specs[f"{p}dechunk_norm_w"] = ((d,), str(dtype))
+        return specs
 
     @staticmethod
     def init_params(
@@ -1145,16 +1199,18 @@ class DeChunkLayer:
             arr = rng.normal(loc=0.0, scale=float(stage_cfg.init_std), size=(d, d))
             bound = 2.0 * float(stage_cfg.init_std)
             res_w = np.clip(arr, -bound, bound).astype(np.float32)
-        return {
-            f"{p}residual_proj": res_w,
-            f"{p}dechunk_norm_w": np.ones((d,), dtype=np.float32),
-        }
+        out: dict[str, np.ndarray] = {f"{p}residual_proj": res_w}
+        if stage_cfg.use_dechunk_norm:
+            out[f"{p}dechunk_norm_w"] = np.ones((d,), dtype=np.float32)
+        return out
 
     @staticmethod
     def param_wd_scales(stage_cfg: HNetStageConfig, *, prefix: str = "") -> dict[str, float]:
-        _ = stage_cfg
         p = str(prefix)
-        return {f"{p}residual_proj": 1.0, f"{p}dechunk_norm_w": 0.0}
+        scales: dict[str, float] = {f"{p}residual_proj": 1.0}
+        if stage_cfg.use_dechunk_norm:
+            scales[f"{p}dechunk_norm_w"] = 0.0
+        return scales
 
     @staticmethod
     def forward(
@@ -1169,11 +1225,11 @@ class DeChunkLayer:
         ste_mode: str = "straight_through",
         residual_scale: float = 1.0,
     ) -> ag.Var:
-        """Expand coarse ``z_main: [B, M_cap, D_next]`` back to ``[B, L, D]``."""
+        """Expand coarse ``z_main: [B, M_cap, D_next or D]`` back to ``[B, L, D]``."""
         b, l_dim, d = (int(v) for v in x_enc.shape)
         p = str(prefix)
 
-        if int(stage_cfg.d_next) > d:
+        if int(z_main.shape[-1]) > d:
             z_chunk = ag.slice_channels(z_main, d)
         else:
             z_chunk = z_main
@@ -1194,11 +1250,19 @@ class DeChunkLayer:
         z_mod = ste_modulate(z_up, routing.c_t, mode=ste_mode)
 
         z_mod_2d = ag.reshape(z_mod, (b * l_dim, d))
-        res_2d = ag.linear(ag.reshape(x_enc, (b * l_dim, d)), params[f"{p}residual_proj"])
+        x_enc_2d = ag.reshape(x_enc, (b * l_dim, d))
+        if str(stage_cfg.residual_proj_dtype) == "float32":
+            res_2d = fp32_linear_bf16_io(x_enc_2d, params[f"{p}residual_proj"])
+        else:
+            res_2d = ag.linear(x_enc_2d, params[f"{p}residual_proj"])
         r_sc = float(residual_scale)
         if r_sc != 1.0:
             res_2d = ag.scale(res_2d, r_sc)
-        merged = ag.rms_norm(ag.add(z_mod_2d, res_2d), params[f"{p}dechunk_norm_w"], eps=stage_cfg.rms_norm_eps)
+        summed = ag.add(z_mod_2d, res_2d)
+        if stage_cfg.use_dechunk_norm:
+            merged = ag.rms_norm(summed, params[f"{p}dechunk_norm_w"], eps=stage_cfg.rms_norm_eps)
+        else:
+            merged = summed
         return ag.reshape(merged, (b, l_dim, d))
 
     @staticmethod
@@ -1235,8 +1299,10 @@ class DeChunkLayer:
             z_mod = z_up
 
         res_w = np.asarray(params[f"{p}residual_proj"], dtype=np.float64)
-        norm_w = np.asarray(params[f"{p}dechunk_norm_w"], dtype=np.float64)
         res = (xe64.reshape(b * l_dim, d) @ res_w.T).reshape(b, l_dim, d) * float(residual_scale)
         h = z_mod + res
-        ms = np.mean(h * h, axis=-1, keepdims=True)
-        return (h / np.sqrt(ms + float(stage_cfg.rms_norm_eps))) * norm_w[None, None, :]
+        if stage_cfg.use_dechunk_norm:
+            norm_w = np.asarray(params[f"{p}dechunk_norm_w"], dtype=np.float64)
+            ms = np.mean(h * h, axis=-1, keepdims=True)
+            return (h / np.sqrt(ms + float(stage_cfg.rms_norm_eps))) * norm_w[None, None, :]
+        return h

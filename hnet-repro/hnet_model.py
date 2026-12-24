@@ -434,7 +434,10 @@ class HNetModel:
             si = st.stage_idx
             for li in range(st.num_encoder_layers):
                 specs.update(mamba2_param_specs(st.mamba2, prefix=f"s{si}_enc{li}_", dtype=dt))
+            if st.add_encoder_final_norm:
+                specs[f"s{si}_enc_final_norm"] = ((int(st.d_model),), dt)
             specs.update(RoutingModule.param_specs(st, prefix=f"s{si}_router_", dtype=dt))
+            specs.update(ChunkLayer.param_specs(st, prefix=f"s{si}_chunk_", dtype=dt))
             specs.update(DeChunkLayer.param_specs(st, prefix=f"s{si}_dechunk_", dtype=dt))
             for li in range(st.num_decoder_layers):
                 specs.update(mamba2_param_specs(st.mamba2, prefix=f"s{si}_dec{li}_", dtype=dt))
@@ -459,7 +462,10 @@ class HNetModel:
                 params.update(
                     mamba2_init_params(st.mamba2, prefix=f"s{si}_enc{li}_", seed=base_seed + 100 * (si + 1) + li)
                 )
+            if st.add_encoder_final_norm:
+                params[f"s{si}_enc_final_norm"] = np.ones((int(st.d_model),), dtype=np.float32)
             params.update(RoutingModule.init_params(st, prefix=f"s{si}_router_"))
+            params.update(ChunkLayer.init_params(st, prefix=f"s{si}_chunk_"))
             params.update(
                 DeChunkLayer.init_params(st, prefix=f"s{si}_dechunk_", seed=base_seed + 100 * (si + 1) + 50)
             )
@@ -502,7 +508,10 @@ class HNetModel:
             si = st.stage_idx
             for li in range(st.num_encoder_layers):
                 scales.update(mamba2_param_wd_scales(st.mamba2, prefix=f"s{si}_enc{li}_"))
+            if st.add_encoder_final_norm:
+                scales[f"s{si}_enc_final_norm"] = 0.0
             scales.update(RoutingModule.param_wd_scales(st, prefix=f"s{si}_router_"))
+            scales.update(ChunkLayer.param_wd_scales(st, prefix=f"s{si}_chunk_"))
             scales.update(DeChunkLayer.param_wd_scales(st, prefix=f"s{si}_dechunk_"))
             for li in range(st.num_decoder_layers):
                 scales.update(mamba2_param_wd_scales(st.mamba2, prefix=f"s{si}_dec{li}_"))
@@ -549,11 +558,17 @@ class HNetModel:
         h = x
         for li in range(st.num_encoder_layers):
             h = mamba2_block_forward(h, params, st.mamba2, prefix=f"s{si}_enc{li}_", doc_id=doc_id)
+        if st.add_encoder_final_norm:
+            b_dim, l_dim, d_dim = (int(v) for v in h.shape)
+            h = ag.reshape(
+                ag.rms_norm(ag.reshape(h, (b_dim * l_dim, d_dim)), params[f"s{si}_enc_final_norm"], eps=st.rms_norm_eps),
+                (b_dim, l_dim, d_dim),
+            )
 
         routing = RoutingModule.route_forward(h, doc_id, params, st, prefix=f"s{si}_router_")
         ratio_losses.append(routing.ratio_loss)
 
-        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward(h, routing, st)
+        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward(h, routing, st, params=params, prefix=f"s{si}_chunk_")
         if stage_idx + 1 < self.cfg.num_stages:
             z_main = self._forward_stage_var(
                 stage_idx + 1, x_next, chunk_doc_id, params, rope_cos, rope_sin, ratio_losses
@@ -706,9 +721,16 @@ class HNetModel:
         for li in range(st.num_encoder_layers):
             h = mamba2_block_prefill_numpy(h, params, st.mamba2, prefix=f"s{si}_enc{li}_", doc_id=doc_id)
             assert isinstance(h, np.ndarray)
+        if st.add_encoder_final_norm:
+            b_dim, l_dim, d_dim = h.shape
+            h = _rms_norm_f64(
+                h.reshape(b_dim * l_dim, d_dim),
+                np.asarray(params[f"s{si}_enc_final_norm"], dtype=np.float64),
+                float(st.rms_norm_eps),
+            ).reshape(b_dim, l_dim, d_dim)
 
         r_np = RoutingModule.route_forward_numpy(h, doc_id, params, st, prefix=f"s{si}_router_")
-        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward_numpy(h, r_np, st)
+        x_next, p_chunk, chunk_doc_id = ChunkLayer.forward_numpy(h, r_np, st, params=params, prefix=f"s{si}_chunk_")
 
         bm_info = build_chunk_block_mask_numpy(chunk_doc_id, q_block_size=128, kv_block_size=128, causal=True)
         n_valid = float(np.sum(r_np["valid_mask"]))

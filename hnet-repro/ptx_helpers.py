@@ -10,8 +10,11 @@ is 100% ``CUDAGraph``-capturable.
 """
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
+import numpy as np
+import sleek.autograd as ag
 from sleek.ptx import (
     NativeKernel,
     compile_ptx_to_cubin,
@@ -43,6 +46,21 @@ __all__ = [
     "decode_router_step_ptx",
     "doc_id_to_masks_gpu",
     "doc_id_to_masks_ptx",
+    "fp32_linear_bf16_io",
+    "fp32_linear_bwd_dw_gpu",
+    "fp32_linear_bwd_dw_part_ptx",
+    "fp32_linear_bwd_dw_reduce_ptx",
+    "fp32_linear_bwd_dx_gpu",
+    "fp32_linear_bwd_dx_ptx",
+    "fp32_linear_fwd_gpu",
+    "fp32_linear_fwd_ptx",
+    "pad_channels_learned",
+    "pad_channels_learned_bwd_dpad_gpu",
+    "pad_channels_learned_bwd_dpad_ptx",
+    "pad_channels_learned_bwd_dx_gpu",
+    "pad_channels_learned_bwd_dx_ptx",
+    "pad_channels_learned_fwd_gpu",
+    "pad_channels_learned_fwd_ptx",
     "ratio_loss_bwd_gpu",
     "ratio_loss_bwd_ptx",
     "ratio_loss_fwd_gpu",
@@ -2146,6 +2164,1323 @@ def cast_tensor_gpu(src: Any, dst: Any, *, stream: Any = None, target: str | Non
     )
 
 
+# ---------------------------------------------------------------------------
+# 4. Cartesia H-Net v4 Pure-PTX PDL Primitives (pad_channels_learned & fp32_linear_bf16_io)
+# ---------------------------------------------------------------------------
+
+
+def _custom_vjp_bf16_kw() -> dict[str, Any]:
+    if "supports_bf16_act_grads" in inspect.signature(ag.custom_vjp).parameters:
+        return {"supports_bf16_act_grads": True}
+    return {}
+
+
+def _emit_pred_ld_f32(dt: str, dst_f: str, ptr_reg: str, pred_reg: str, h_reg: str) -> list[str]:
+    """Emit branchless predicated global load to FP32 register (loads 0.0 when pred is False)."""
+    if dt == "bfloat16":
+        return [
+            f"    mov.b16 {h_reg}, 0;",
+            f"    @{pred_reg} ld.global.u16 {h_reg}, [{ptr_reg}];",
+            f"    cvt.f32.bf16 {dst_f}, {h_reg};",
+        ]
+    return [
+        f"    mov.f32 {dst_f}, 0f00000000;",
+        f"    @{pred_reg} ld.global.f32 {dst_f}, [{ptr_reg}];",
+    ]
+
+
+def _emit_pred_st_f32(dt: str, src_f: str, ptr_reg: str, offset_bytes: int, pred_reg: str, h_reg: str) -> list[str]:
+    """Emit predicated global store from FP32 register at [ptr_reg + offset_bytes]."""
+    addr = f"[{ptr_reg}+{offset_bytes}]" if offset_bytes else f"[{ptr_reg}]"
+    if dt == "bfloat16":
+        return [
+            f"    cvt.rn.bf16.f32 {h_reg}, {src_f};",
+            f"    @{pred_reg} st.global.u16 {addr}, {h_reg};",
+        ]
+    return [f"    @{pred_reg} st.global.f32 {addr}, {src_f};"]
+
+
+def pad_channels_learned_fwd_ptx(
+    target: str,
+    *,
+    x_dtype: str = "bfloat16",
+    pad_dtype: str = "bfloat16",
+    out_dtype: str | None = None,
+) -> tuple[str, str]:
+    """Emit PDL zero-spill ``out[r, :d_in] = x[r, :]``, ``out[r, d_in:] = pad_vec[:]`` kernel."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    xdt = _check_dt(x_dtype, "x_dtype")
+    pdt = _check_dt(pad_dtype, "pad_dtype")
+    odt = _check_dt(x_dtype if out_dtype is None else out_dtype, "out_dtype")
+    xsh, psh, osh = _elem_shift(xdt), _elem_shift(pdt), _elem_shift(odt)
+    need_h16 = "bfloat16" in (xdt, pdt, odt)
+    kname = f"hnet_pad_learned_fwd_{xdt}_{pdt}_{odt}"
+    lines = [
+        f".version {ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_pad,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_din,",
+        "    .param .u32 p_dout",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_lp;",
+        "    .reg .u32 %r_bx, %r_tid, %r_warp, %r_lane, %r_row, %r_R, %r_din, %r_dout, %r_dpad, %r_c;",
+        "    .reg .u64 %rd_x, %rd_pad, %rd_out, %rd_xrow, %rd_orow, %rd_orow_p, %rd_c, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_v;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_din, [p_din];",
+        "    ld.param.u32 %r_dout, [p_dout];",
+        "    ld.param.u64 %rd_x, [p_x];",
+        "    ld.param.u64 %rd_pad, [p_pad];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    shr.u32 %r_warp, %r_tid, 5;",
+        "    and.b32 %r_lane, %r_tid, 31;",
+        "    mad.lo.u32 %r_row, %r_bx, 8, %r_warp;",
+        "    griddepcontrol.wait;",
+        "    setp.ge.u32 %p_oob, %r_row, %r_R;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    mul.wide.u32 %rd_off, %r_row, %r_din;",
+        f"    shl.b64 %rd_off, %rd_off, {xsh};",
+        "    add.u64 %rd_xrow, %rd_x, %rd_off;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_dout;",
+        f"    shl.b64 %rd_off, %rd_off, {osh};",
+        "    add.u64 %rd_orow, %rd_out, %rd_off;",
+        "",
+        "    // Part 0: copy x[row, 0:d_in] -> out[row, 0:d_in]",
+        "    mov.u32 %r_c, %r_lane;",
+        "LOOP_X:",
+        "    setp.lt.u32 %p_lp, %r_c, %r_din;",
+        "    @!%p_lp bra PART_PAD;",
+        "    cvt.u64.u32 %rd_c, %r_c;",
+        f"    shl.b64 %rd_off, %rd_c, {xsh};",
+        "    add.u64 %rd_ptr, %rd_xrow, %rd_off;",
+        *emit_ld_elem(xdt, "%f_v", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_c, {osh};",
+        "    add.u64 %rd_ptr, %rd_orow, %rd_off;",
+        *emit_st_elem(odt, "%f_v", "%rd_ptr", "%h0"),
+        "    add.u32 %r_c, %r_c, 32;",
+        "    bra LOOP_X;",
+        "",
+        "PART_PAD:",
+        "    // Part 1: broadcast pad_vec[0:d_pad] -> out[row, d_in:d_out]",
+        "    sub.u32 %r_dpad, %r_dout, %r_din;",
+        "    cvt.u64.u32 %rd_off, %r_din;",
+        f"    shl.b64 %rd_off, %rd_off, {osh};",
+        "    add.u64 %rd_orow_p, %rd_orow, %rd_off;",
+        "    mov.u32 %r_c, %r_lane;",
+        "LOOP_PAD:",
+        "    setp.lt.u32 %p_lp, %r_c, %r_dpad;",
+        "    @!%p_lp bra DONE;",
+        "    cvt.u64.u32 %rd_c, %r_c;",
+        f"    shl.b64 %rd_off, %rd_c, {psh};",
+        "    add.u64 %rd_ptr, %rd_pad, %rd_off;",
+        *emit_ld_elem(pdt, "%f_v", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_c, {osh};",
+        "    add.u64 %rd_ptr, %rd_orow_p, %rd_off;",
+        *emit_st_elem(odt, "%f_v", "%rd_ptr", "%h0"),
+        "    add.u32 %r_c, %r_c, 32;",
+        "    bra LOOP_PAD;",
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def pad_channels_learned_bwd_dx_ptx(
+    target: str,
+    *,
+    dy_dtype: str = "bfloat16",
+    dx_dtype: str = "bfloat16",
+) -> tuple[str, str]:
+    """Emit PDL zero-spill backward slice ``dx[r, :d_in] = dy[r, :d_in]`` kernel."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    dydt = _check_dt(dy_dtype, "dy_dtype")
+    dxdt = _check_dt(dx_dtype, "dx_dtype")
+    dysh, dxsh = _elem_shift(dydt), _elem_shift(dxdt)
+    need_h16 = "bfloat16" in (dydt, dxdt)
+    kname = f"hnet_pad_learned_bwd_dx_{dydt}_{dxdt}"
+    lines = [
+        f".version {ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_dx,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_din,",
+        "    .param .u32 p_dout",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_lp;",
+        "    .reg .u32 %r_bx, %r_tid, %r_warp, %r_lane, %r_row, %r_R, %r_din, %r_dout, %r_c;",
+        "    .reg .u64 %rd_dy, %rd_dx, %rd_dyrow, %rd_dxrow, %rd_c, %rd_off, %rd_ptr;",
+        "    .reg .f32 %f_v;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_din, [p_din];",
+        "    ld.param.u32 %r_dout, [p_dout];",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    ld.param.u64 %rd_dx, [p_dx];",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    shr.u32 %r_warp, %r_tid, 5;",
+        "    and.b32 %r_lane, %r_tid, 31;",
+        "    mad.lo.u32 %r_row, %r_bx, 8, %r_warp;",
+        "    griddepcontrol.wait;",
+        "    setp.ge.u32 %p_oob, %r_row, %r_R;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    mul.wide.u32 %rd_off, %r_row, %r_dout;",
+        f"    shl.b64 %rd_off, %rd_off, {dysh};",
+        "    add.u64 %rd_dyrow, %rd_dy, %rd_off;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_din;",
+        f"    shl.b64 %rd_off, %rd_off, {dxsh};",
+        "    add.u64 %rd_dxrow, %rd_dx, %rd_off;",
+        "",
+        "    mov.u32 %r_c, %r_lane;",
+        "LOOP_C:",
+        "    setp.lt.u32 %p_lp, %r_c, %r_din;",
+        "    @!%p_lp bra DONE;",
+        "    cvt.u64.u32 %rd_c, %r_c;",
+        f"    shl.b64 %rd_off, %rd_c, {dysh};",
+        "    add.u64 %rd_ptr, %rd_dyrow, %rd_off;",
+        *emit_ld_elem(dydt, "%f_v", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_c, {dxsh};",
+        "    add.u64 %rd_ptr, %rd_dxrow, %rd_off;",
+        *emit_st_elem(dxdt, "%f_v", "%rd_ptr", "%h0"),
+        "    add.u32 %r_c, %r_c, 32;",
+        "    bra LOOP_C;",
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def pad_channels_learned_bwd_dpad_ptx(
+    target: str,
+    *,
+    dy_dtype: str = "bfloat16",
+    dpad_dtype: str = "float32",
+) -> tuple[str, str]:
+    """Emit deterministic coalesced 32-col-tile PDL zero-spill column sum ``dpad[c] = sum_r dy[r, d_in+c]``."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    dydt = _check_dt(dy_dtype, "dy_dtype")
+    dpdt = _check_dt(dpad_dtype, "dpad_dtype")
+    dysh, dpsh = _elem_shift(dydt), _elem_shift(dpdt)
+    need_h16 = "bfloat16" in (dydt, dpdt)
+    kname = f"hnet_pad_learned_bwd_dpad_{dydt}_{dpdt}"
+    lines = [
+        f".version {ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_dpad,",
+        "    .param .u32 p_R,",
+        "    .param .u32 p_din,",
+        "    .param .u32 p_dout,",
+        "    .param .u32 p_dpad_len",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_col[256];",
+        "    .reg .pred %p_col_ok, %p_lp, %p_w0;",
+        "    .reg .u32 %r_bx, %r_tid, %r_warp, %r_lane, %r_c, %r_col, %r_r, %r_R, %r_din, %r_dout, %r_dpad;",
+        "    .reg .u64 %rd_dy, %rd_dpad, %rd_col, %rd_off, %rd_ptr, %rd_sm, %rd_sm_base, %rd_row_stride;",
+        "    .reg .f32 %f_acc, %f_v;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u32 %r_R, [p_R];",
+        "    ld.param.u32 %r_din, [p_din];",
+        "    ld.param.u32 %r_dout, [p_dout];",
+        "    ld.param.u32 %r_dpad, [p_dpad_len];",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    ld.param.u64 %rd_dpad, [p_dpad];",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    shr.u32 %r_warp, %r_tid, 5;",
+        "    and.b32 %r_lane, %r_tid, 31;",
+        "    mad.lo.u32 %r_c, %r_bx, 32, %r_lane;",
+        "    setp.lt.u32 %p_col_ok, %r_c, %r_dpad;",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    griddepcontrol.wait;",
+        "    @!%p_col_ok bra STORE_SMEM;",
+        "",
+        "    add.u32 %r_col, %r_din, %r_c;",
+        "    cvt.u64.u32 %rd_col, %r_col;",
+        "    mul.wide.u32 %rd_off, %r_warp, %r_dout;",
+        "    add.u64 %rd_off, %rd_off, %rd_col;",
+        f"    shl.b64 %rd_off, %rd_off, {dysh};",
+        "    add.u64 %rd_ptr, %rd_dy, %rd_off;",
+        "    mul.wide.u32 %rd_row_stride, %r_dout, 8;",
+        f"    shl.b64 %rd_row_stride, %rd_row_stride, {dysh};",
+        "    mov.u32 %r_r, %r_warp;",
+        "LOOP_R:",
+        "    setp.lt.u32 %p_lp, %r_r, %r_R;",
+        "    @!%p_lp bra STORE_SMEM;",
+        *emit_ld_elem(dydt, "%f_v", "%rd_ptr", "%h0"),
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    add.u64 %rd_ptr, %rd_ptr, %rd_row_stride;",
+        "    add.u32 %r_r, %r_r, 8;",
+        "    bra LOOP_R;",
+        "",
+        "STORE_SMEM:",
+        "    mov.u64 %rd_sm_base, sm_col;",
+        "    cvt.u64.u32 %rd_off, %r_tid;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_sm, %rd_sm_base, %rd_off;",
+        "    st.shared.f32 [%rd_sm], %f_acc;",
+        "    bar.sync 0;",
+        "",
+        "    setp.eq.u32 %p_w0, %r_warp, 0;",
+        "    @!%p_w0 bra DONE;",
+        "    @!%p_col_ok bra DONE;",
+        "    cvt.u64.u32 %rd_off, %r_lane;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_sm, %rd_sm_base, %rd_off;",
+        "    ld.shared.f32 %f_acc, [%rd_sm+0];",
+        "    ld.shared.f32 %f_v, [%rd_sm+128];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+256];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+384];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+512];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+640];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+768];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    ld.shared.f32 %f_v, [%rd_sm+896];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    cvt.u64.u32 %rd_off, %r_c;",
+        f"    shl.b64 %rd_off, %rd_off, {dpsh};",
+        "    add.u64 %rd_ptr, %rd_dpad, %rd_off;",
+        *emit_st_elem(dpdt, "%f_acc", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def pad_channels_learned_fwd_gpu(
+    x: Any,
+    pad_vec: Any,
+    out: Any,
+    *,
+    stream: Any = None,
+    target: str | None = None,
+) -> None:
+    d_in = int(x.shape[-1])
+    d_out = int(out.shape[-1])
+    rows = int(x.numel()) // d_in
+    if rows <= 0:
+        return
+    tgt = str(resolve_target(target))
+    xdt = _check_dt(x, "x")
+    pdt = _check_dt(pad_vec, "pad_vec")
+    odt = _check_dt(out, "out")
+    kname, ptx = pad_channels_learned_fwd_ptx(tgt, x_dtype=xdt, pad_dtype=pdt, out_dtype=odt)
+    nk = _load_kernel(("pad_learned_fwd", xdt, pdt, odt), kname, ptx, tgt)
+    nk.launch(
+        grid=((rows + 7) // 8, 1, 1),
+        block=(256, 1, 1),
+        args=[x, pad_vec, out, ("u32", rows), ("u32", d_in), ("u32", d_out)],
+        stream=resolve_stream(ref=x, stream=stream),
+        pdl=True,
+    )
+
+
+def pad_channels_learned_bwd_dx_gpu(
+    dy: Any,
+    dx: Any,
+    *,
+    stream: Any = None,
+    target: str | None = None,
+) -> None:
+    d_in = int(dx.shape[-1])
+    d_out = int(dy.shape[-1])
+    rows = int(dx.numel()) // d_in
+    if rows <= 0:
+        return
+    tgt = str(resolve_target(target))
+    dydt = _check_dt(dy, "dy")
+    dxdt = _check_dt(dx, "dx")
+    kname, ptx = pad_channels_learned_bwd_dx_ptx(tgt, dy_dtype=dydt, dx_dtype=dxdt)
+    nk = _load_kernel(("pad_learned_bwd_dx", dydt, dxdt), kname, ptx, tgt)
+    nk.launch(
+        grid=((rows + 7) // 8, 1, 1),
+        block=(256, 1, 1),
+        args=[dy, dx, ("u32", rows), ("u32", d_in), ("u32", d_out)],
+        stream=resolve_stream(ref=dy, stream=stream),
+        pdl=True,
+    )
+
+
+def pad_channels_learned_bwd_dpad_gpu(
+    dy: Any,
+    dpad: Any,
+    *,
+    d_in: int,
+    stream: Any = None,
+    target: str | None = None,
+) -> None:
+    d_out = int(dy.shape[-1])
+    d_pad = d_out - int(d_in)
+    rows = int(dy.numel()) // d_out
+    if d_pad <= 0:
+        return
+    tgt = str(resolve_target(target))
+    dydt = _check_dt(dy, "dy")
+    dpdt = _check_dt(dpad, "dpad")
+    kname, ptx = pad_channels_learned_bwd_dpad_ptx(tgt, dy_dtype=dydt, dpad_dtype=dpdt)
+    nk = _load_kernel(("pad_learned_bwd_dpad", dydt, dpdt), kname, ptx, tgt)
+    nk.launch(
+        grid=((d_pad + 31) // 32, 1, 1),
+        block=(256, 1, 1),
+        args=[dy, dpad, ("u32", rows), ("u32", int(d_in)), ("u32", d_out), ("u32", d_pad)],
+        stream=resolve_stream(ref=dy, stream=stream),
+        pdl=True,
+    )
+
+
+def pad_channels_learned(x: ag.Var, pad_vec: ag.Var) -> ag.Var:
+    """Append learned ``pad_vec: [d_pad]`` to ``x: [..., d_in]`` -> ``[..., d_in + d_pad]``.
+
+    Pure-PTX PDL zero-spill forward and deterministic zero-atomic backward (supports BF16 & FP32
+    activations and BF16 activation grads via ``supports_bf16_act_grads=True``).
+    """
+    if x.ndim < 2 or pad_vec.ndim != 1:
+        raise ValueError(
+            f"pad_channels_learned expects x:[..., d_in] (ndim>=2) and pad_vec:[d_pad], "
+            f"got {x.shape} and {pad_vec.shape}"
+        )
+    d_in = int(x.shape[-1])
+    d_pad = int(pad_vec.shape[0])
+    if d_in <= 0 or d_pad <= 0:
+        raise ValueError(f"pad_channels_learned requires d_in > 0 and d_pad > 0, got d_in={d_in}, d_pad={d_pad}")
+    out_shape = (*tuple(int(v) for v in x.shape[:-1]), d_in + d_pad)
+    xn, pn = x.name, pad_vec.name
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        xv = ctx[xn].astype(np.float64)
+        pv = ctx[pn].astype(np.float64)
+        out = np.empty(out_shape, dtype=np.float64)
+        out[..., :d_in] = xv
+        out[..., d_in:] = pv
+        ctx[outs[0]][...] = out.astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = dy[..., :d_in].astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            dpad = np.sum(dy[..., d_in:].reshape(-1, d_pad), axis=0)
+            ctx[dins[1]][...] = dpad.astype(ctx[dins[1]].dtype)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        pad_channels_learned_fwd_gpu(ctx[ins[0]], ctx[ins[1]], ctx[outs[0]])
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        _ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is not None:
+            pad_channels_learned_bwd_dx_gpu(ctx[douts[0]], ctx[dins[0]])
+        if dins[1] is not None:
+            pad_channels_learned_bwd_dpad_gpu(ctx[douts[0]], ctx[dins[1]], d_in=d_in)
+
+    (out_v,) = ag.custom_vjp(
+        "hnet_pad_channels_learned",
+        inputs=(x, pad_vec),
+        out_specs=(("pad_learned", out_shape, x.dtype),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(),
+        deterministic=True,
+        **_custom_vjp_bf16_kw(),
+    )
+    return out_v
+
+
+def _emit_4x4_fma_unroll4(sa_stride_bytes: int, sb_stride_bytes: int) -> list[str]:
+    """Emit 4 software-pipelined K-steps of 4x4 FP32 FMAs via ping-pong ``ld.shared.v4.f32``."""
+    out: list[str] = [
+        "    ld.shared.v4.f32 {%fa0, %fa1, %fa2, %fa3}, [%rd_sa_ld];",
+        "    ld.shared.v4.f32 {%fb0, %fb1, %fb2, %fb3}, [%rd_sb_ld];",
+    ]
+    regs = (("%fa", "%fb"), ("%ga", "%gb"))
+    for s in range(4):
+        cur_a, cur_b = regs[s & 1]
+        if s + 1 < 4:
+            nxt_a, nxt_b = regs[(s + 1) & 1]
+            sa_off = (s + 1) * sa_stride_bytes
+            sb_off = (s + 1) * sb_stride_bytes
+            out.append(f"    ld.shared.v4.f32 {{{nxt_a}0, {nxt_a}1, {nxt_a}2, {nxt_a}3}}, [%rd_sa_ld+{sa_off}];")
+            out.append(f"    ld.shared.v4.f32 {{{nxt_b}0, {nxt_b}1, {nxt_b}2, {nxt_b}3}}, [%rd_sb_ld+{sb_off}];")
+        for a in range(4):
+            for b in range(4):
+                out.append(f"    fma.rn.f32 %fc{a}{b}, {cur_a}{a}, {cur_b}{b}, %fc{a}{b};")
+    return out
+
+
+def _zero_acc_4x4() -> list[str]:
+    return [f"    mov.f32 %fc{a}{b}, 0f00000000;" for a in range(4) for b in range(4)]
+
+
+def fp32_linear_fwd_ptx(
+    target: str,
+    *,
+    x_dtype: str = "bfloat16",
+    out_dtype: str = "bfloat16",
+) -> tuple[str, str]:
+    """Emit 64x64x16 SMEM-tiled FP32-weight GEMM ``Y[M, N] = X[M, K] @ W_f32[N, K]^T`` (PDL, 0 B spills)."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    xdt = _check_dt(x_dtype, "x_dtype")
+    odt = _check_dt(out_dtype, "out_dtype")
+    xsh, osh = _elem_shift(xdt), _elem_shift(odt)
+    obytes = 1 << osh
+    need_h16 = "bfloat16" in (xdt, odt)
+    kname = f"hnet_fp32_lin_fwd_{xdt}_{odt}"
+
+    load_a_b: list[str] = []
+    for i in range(4):
+        r_add = i * 16
+        sm_off = i * 64
+        sm_addr_a = f"[%rd_sa_st+{sm_off}]" if sm_off else "[%rd_sa_st]"
+        sm_addr_b = f"[%rd_sb_st+{sm_off}]" if sm_off else "[%rd_sb_st]"
+        load_a_b.extend(
+            [
+                f"    add.u32 %r_mg, %r_m0, {r_add};" if r_add else "    mov.u32 %r_mg, %r_m0;",
+                "    setp.lt.u32 %p_ok, %r_mg, %r_M;",
+                "    and.pred %p_ok, %p_ok, %p_k_ok;",
+                "    mul.wide.u32 %rd_off, %r_mg, %r_K;",
+                "    add.u64 %rd_off, %rd_off, %rd_kg;",
+                f"    shl.b64 %rd_off, %rd_off, {xsh};",
+                "    add.u64 %rd_ptr, %rd_x, %rd_off;",
+                *_emit_pred_ld_f32(xdt, "%f_v", "%rd_ptr", "%p_ok", "%h0"),
+                f"    st.shared.f32 {sm_addr_a}, %f_v;",
+                f"    add.u32 %r_ng, %r_n0, {r_add};" if r_add else "    mov.u32 %r_ng, %r_n0;",
+                "    setp.lt.u32 %p_ok, %r_ng, %r_N;",
+                "    and.pred %p_ok, %p_ok, %p_k_ok;",
+                "    mul.wide.u32 %rd_off, %r_ng, %r_K;",
+                "    add.u64 %rd_off, %rd_off, %rd_kg;",
+                "    shl.b64 %rd_off, %rd_off, 2;",
+                "    add.u64 %rd_ptr, %rd_w, %rd_off;",
+                *_emit_pred_ld_f32("float32", "%f_v", "%rd_ptr", "%p_ok", "%h0"),
+                f"    st.shared.f32 {sm_addr_b}, %f_v;",
+            ]
+        )
+
+    store_epilogue: list[str] = [
+        "    shl.b32 %r_tmp, %r_tx, 2;",
+        "    add.u32 %r_nc0, %r_n_base, %r_tmp;",
+        "    setp.lt.u32 %p_c0, %r_nc0, %r_N;",
+        "    add.u32 %r_tmp, %r_nc0, 1;",
+        "    setp.lt.u32 %p_c1, %r_tmp, %r_N;",
+        "    add.u32 %r_tmp, %r_nc0, 2;",
+        "    setp.lt.u32 %p_c2, %r_tmp, %r_N;",
+        "    add.u32 %r_tmp, %r_nc0, 3;",
+        "    setp.lt.u32 %p_c3, %r_tmp, %r_N;",
+        "    cvt.u64.u32 %rd_nc0, %r_nc0;",
+        "    shl.b32 %r_tmp, %r_ty, 2;",
+        "    add.u32 %r_mr0, %r_m_base, %r_tmp;",
+    ]
+    for a in range(4):
+        store_epilogue.extend(
+            [
+                f"    add.u32 %r_mg, %r_mr0, {a};" if a else "    mov.u32 %r_mg, %r_mr0;",
+                "    setp.ge.u32 %p_oob, %r_mg, %r_M;",
+                f"    @%p_oob bra EP_ROW_{a};",
+                "    mul.wide.u32 %rd_off, %r_mg, %r_N;",
+                "    add.u64 %rd_off, %rd_off, %rd_nc0;",
+                f"    shl.b64 %rd_off, %rd_off, {osh};",
+                "    add.u64 %rd_ptr, %rd_y, %rd_off;",
+                *_emit_pred_st_f32(odt, f"%fc{a}0", "%rd_ptr", 0 * obytes, "%p_c0", "%h0"),
+                *_emit_pred_st_f32(odt, f"%fc{a}1", "%rd_ptr", 1 * obytes, "%p_c1", "%h0"),
+                *_emit_pred_st_f32(odt, f"%fc{a}2", "%rd_ptr", 2 * obytes, "%p_c2", "%h0"),
+                *_emit_pred_st_f32(odt, f"%fc{a}3", "%rd_ptr", 3 * obytes, "%p_c3", "%h0"),
+                f"EP_ROW_{a}:",
+            ]
+        )
+
+    lines = [
+        f".version {ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_w,",
+        "    .param .u64 p_y,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_K",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 16 .f32 sm_A[1088];",
+        "    .shared .align 16 .f32 sm_B[1088];",
+        "    .reg .pred %p_k_loop, %p_k_ok, %p_ok, %p_kk, %p_oob, %p_c0, %p_c1, %p_c2, %p_c3;",
+        "    .reg .u32 %r_tid, %r_tx, %r_ty, %r_M, %r_N, %r_K, %r_m_base, %r_n_base, %r_m0, %r_n0;",
+        "    .reg .u32 %r_k0, %r_kg, %r_mg, %r_ng, %r_kk, %r_tmp, %r_nc0, %r_mr0;",
+        "    .reg .u64 %rd_x, %rd_w, %rd_y, %rd_sa_st, %rd_sb_st, %rd_sa_ld0, %rd_sb_ld0;",
+        "    .reg .u64 %rd_sa_ld, %rd_sb_ld, %rd_kg, %rd_off, %rd_ptr, %rd_nc0;",
+        "    .reg .f32 %f_v, %fa0, %fa1, %fa2, %fa3, %fb0, %fb1, %fb2, %fb3;",
+        "    .reg .f32 %ga0, %ga1, %ga2, %ga3, %gb0, %gb1, %gb2, %gb3;",
+        "    .reg .f32 %fc00, %fc01, %fc02, %fc03, %fc10, %fc11, %fc12, %fc13;",
+        "    .reg .f32 %fc20, %fc21, %fc22, %fc23, %fc30, %fc31, %fc32, %fc33;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u64 %rd_x, [p_x];",
+        "    ld.param.u64 %rd_w, [p_w];",
+        "    ld.param.u64 %rd_y, [p_y];",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    ld.param.u32 %r_K, [p_K];",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %r_tx, %r_tid, 15;",
+        "    shr.u32 %r_ty, %r_tid, 4;",
+        "    mov.u32 %r_tmp, %ctaid.y;",
+        "    shl.b32 %r_m_base, %r_tmp, 6;",
+        "    mov.u32 %r_tmp, %ctaid.x;",
+        "    shl.b32 %r_n_base, %r_tmp, 6;",
+        "    add.u32 %r_m0, %r_m_base, %r_ty;",
+        "    add.u32 %r_n0, %r_n_base, %r_ty;",
+        "",
+        "    mad.lo.u32 %r_tmp, %r_tx, 68, %r_ty;",
+        "    cvt.u64.u32 %rd_off, %r_tmp;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    mov.u64 %rd_sa_st, sm_A;",
+        "    add.u64 %rd_sa_st, %rd_sa_st, %rd_off;",
+        "    mov.u64 %rd_sb_st, sm_B;",
+        "    add.u64 %rd_sb_st, %rd_sb_st, %rd_off;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_ty;",
+        "    shl.b64 %rd_off, %rd_off, 4;",
+        "    mov.u64 %rd_sa_ld0, sm_A;",
+        "    add.u64 %rd_sa_ld0, %rd_sa_ld0, %rd_off;",
+        "    cvt.u64.u32 %rd_off, %r_tx;",
+        "    shl.b64 %rd_off, %rd_off, 4;",
+        "    mov.u64 %rd_sb_ld0, sm_B;",
+        "    add.u64 %rd_sb_ld0, %rd_sb_ld0, %rd_off;",
+        "",
+        *_zero_acc_4x4(),
+        "    griddepcontrol.wait;",
+        "    mov.u32 %r_k0, 0;",
+        "LOOP_K:",
+        "    setp.lt.u32 %p_k_loop, %r_k0, %r_K;",
+        "    @!%p_k_loop bra EPILOGUE;",
+        "    add.u32 %r_kg, %r_k0, %r_tx;",
+        "    setp.lt.u32 %p_k_ok, %r_kg, %r_K;",
+        "    cvt.u64.u32 %rd_kg, %r_kg;",
+        *load_a_b,
+        "    bar.sync 0;",
+        "    mov.u64 %rd_sa_ld, %rd_sa_ld0;",
+        "    mov.u64 %rd_sb_ld, %rd_sb_ld0;",
+        "    mov.u32 %r_kk, 0;",
+        "LOOP_KK:",
+        *_emit_4x4_fma_unroll4(272, 272),
+        "    add.u64 %rd_sa_ld, %rd_sa_ld, 1088;",
+        "    add.u64 %rd_sb_ld, %rd_sb_ld, 1088;",
+        "    add.u32 %r_kk, %r_kk, 1;",
+        "    setp.lt.u32 %p_kk, %r_kk, 4;",
+        "    @%p_kk bra LOOP_KK;",
+        "    bar.sync 0;",
+        "    add.u32 %r_k0, %r_k0, 16;",
+        "    bra LOOP_K;",
+        "",
+        "EPILOGUE:",
+        *store_epilogue,
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def fp32_linear_bwd_dx_ptx(
+    target: str,
+    *,
+    dy_dtype: str = "bfloat16",
+    dx_dtype: str = "bfloat16",
+) -> tuple[str, str]:
+    """Emit 64x64x16 SMEM-tiled FP32-weight GEMM ``dX[M, K] = dY[M, N] @ W_f32[N, K]`` (PDL, 0 B spills)."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    dydt = _check_dt(dy_dtype, "dy_dtype")
+    dxdt = _check_dt(dx_dtype, "dx_dtype")
+    dysh, dxsh = _elem_shift(dydt), _elem_shift(dxdt)
+    dxbytes = 1 << dxsh
+    need_h16 = "bfloat16" in (dydt, dxdt)
+    kname = f"hnet_fp32_lin_bwd_dx_{dydt}_{dxdt}"
+
+    load_a_b: list[str] = []
+    for i in range(4):
+        r_add = i * 16
+        sm_a_off = i * 64
+        sm_a_addr = f"[%rd_sa_st+{sm_a_off}]" if sm_a_off else "[%rd_sa_st]"
+        rn_add = i * 4
+        sm_b_off = i * 1024
+        sm_b_addr = f"[%rd_sb_st+{sm_b_off}]" if sm_b_off else "[%rd_sb_st]"
+        load_a_b.extend(
+            [
+                f"    add.u32 %r_mg, %r_m0, {r_add};" if r_add else "    mov.u32 %r_mg, %r_m0;",
+                "    setp.lt.u32 %p_ok, %r_mg, %r_M;",
+                "    and.pred %p_ok, %p_ok, %p_n_ok;",
+                "    mul.wide.u32 %rd_off, %r_mg, %r_N;",
+                "    add.u64 %rd_off, %rd_off, %rd_ng;",
+                f"    shl.b64 %rd_off, %rd_off, {dysh};",
+                "    add.u64 %rd_ptr, %rd_dy, %rd_off;",
+                *_emit_pred_ld_f32(dydt, "%f_v", "%rd_ptr", "%p_ok", "%h0"),
+                f"    st.shared.f32 {sm_a_addr}, %f_v;",
+                f"    add.u32 %r_wn, %r_wn0, {rn_add};" if rn_add else "    mov.u32 %r_wn, %r_wn0;",
+                "    setp.lt.u32 %p_ok, %r_wn, %r_N;",
+                "    and.pred %p_ok, %p_ok, %p_wk_ok;",
+                "    mul.wide.u32 %rd_off, %r_wn, %r_K;",
+                "    add.u64 %rd_off, %rd_off, %rd_wk;",
+                "    shl.b64 %rd_off, %rd_off, 2;",
+                "    add.u64 %rd_ptr, %rd_w, %rd_off;",
+                *_emit_pred_ld_f32("float32", "%f_v", "%rd_ptr", "%p_ok", "%h0"),
+                f"    st.shared.f32 {sm_b_addr}, %f_v;",
+            ]
+        )
+
+    store_epilogue: list[str] = [
+        "    shl.b32 %r_tmp, %r_tx, 2;",
+        "    add.u32 %r_kc0, %r_k_base, %r_tmp;",
+        "    setp.lt.u32 %p_c0, %r_kc0, %r_K;",
+        "    add.u32 %r_tmp, %r_kc0, 1;",
+        "    setp.lt.u32 %p_c1, %r_tmp, %r_K;",
+        "    add.u32 %r_tmp, %r_kc0, 2;",
+        "    setp.lt.u32 %p_c2, %r_tmp, %r_K;",
+        "    add.u32 %r_tmp, %r_kc0, 3;",
+        "    setp.lt.u32 %p_c3, %r_tmp, %r_K;",
+        "    cvt.u64.u32 %rd_kc0, %r_kc0;",
+        "    shl.b32 %r_tmp, %r_ty, 2;",
+        "    add.u32 %r_mr0, %r_m_base, %r_tmp;",
+    ]
+    for a in range(4):
+        store_epilogue.extend(
+            [
+                f"    add.u32 %r_mg, %r_mr0, {a};" if a else "    mov.u32 %r_mg, %r_mr0;",
+                "    setp.ge.u32 %p_oob, %r_mg, %r_M;",
+                f"    @%p_oob bra EP_ROW_{a};",
+                "    mul.wide.u32 %rd_off, %r_mg, %r_K;",
+                "    add.u64 %rd_off, %rd_off, %rd_kc0;",
+                f"    shl.b64 %rd_off, %rd_off, {dxsh};",
+                "    add.u64 %rd_ptr, %rd_dx, %rd_off;",
+                *_emit_pred_st_f32(dxdt, f"%fc{a}0", "%rd_ptr", 0 * dxbytes, "%p_c0", "%h0"),
+                *_emit_pred_st_f32(dxdt, f"%fc{a}1", "%rd_ptr", 1 * dxbytes, "%p_c1", "%h0"),
+                *_emit_pred_st_f32(dxdt, f"%fc{a}2", "%rd_ptr", 2 * dxbytes, "%p_c2", "%h0"),
+                *_emit_pred_st_f32(dxdt, f"%fc{a}3", "%rd_ptr", 3 * dxbytes, "%p_c3", "%h0"),
+                f"EP_ROW_{a}:",
+            ]
+        )
+
+    lines = [
+        f".version {ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_w,",
+        "    .param .u64 p_dx,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_K",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 16 .f32 sm_A[1088];",
+        "    .shared .align 16 .f32 sm_B[1024];",
+        "    .reg .pred %p_n_loop, %p_n_ok, %p_wk_ok, %p_ok, %p_kk, %p_oob, %p_c0, %p_c1, %p_c2, %p_c3;",
+        "    .reg .u32 %r_tid, %r_tx, %r_ty, %r_c64, %r_r4, %r_M, %r_N, %r_K, %r_m_base, %r_k_base, %r_m0;",
+        "    .reg .u32 %r_n0, %r_ng, %r_mg, %r_wn0, %r_wn, %r_wk, %r_kk, %r_tmp, %r_kc0, %r_mr0;",
+        "    .reg .u64 %rd_dy, %rd_w, %rd_dx, %rd_sa_st, %rd_sb_st, %rd_sa_ld0, %rd_sb_ld0;",
+        "    .reg .u64 %rd_sa_ld, %rd_sb_ld, %rd_ng, %rd_wk, %rd_off, %rd_ptr, %rd_kc0;",
+        "    .reg .f32 %f_v, %fa0, %fa1, %fa2, %fa3, %fb0, %fb1, %fb2, %fb3;",
+        "    .reg .f32 %ga0, %ga1, %ga2, %ga3, %gb0, %gb1, %gb2, %gb3;",
+        "    .reg .f32 %fc00, %fc01, %fc02, %fc03, %fc10, %fc11, %fc12, %fc13;",
+        "    .reg .f32 %fc20, %fc21, %fc22, %fc23, %fc30, %fc31, %fc32, %fc33;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    ld.param.u64 %rd_w, [p_w];",
+        "    ld.param.u64 %rd_dx, [p_dx];",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    ld.param.u32 %r_K, [p_K];",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %r_tx, %r_tid, 15;",
+        "    shr.u32 %r_ty, %r_tid, 4;",
+        "    and.b32 %r_c64, %r_tid, 63;",
+        "    shr.u32 %r_r4, %r_tid, 6;",
+        "    mov.u32 %r_tmp, %ctaid.y;",
+        "    shl.b32 %r_m_base, %r_tmp, 6;",
+        "    mov.u32 %r_tmp, %ctaid.x;",
+        "    shl.b32 %r_k_base, %r_tmp, 6;",
+        "    add.u32 %r_m0, %r_m_base, %r_ty;",
+        "    add.u32 %r_wk, %r_k_base, %r_c64;",
+        "    setp.lt.u32 %p_wk_ok, %r_wk, %r_K;",
+        "    cvt.u64.u32 %rd_wk, %r_wk;",
+        "",
+        "    mad.lo.u32 %r_tmp, %r_tx, 68, %r_ty;",
+        "    cvt.u64.u32 %rd_off, %r_tmp;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    mov.u64 %rd_sa_st, sm_A;",
+        "    add.u64 %rd_sa_st, %rd_sa_st, %rd_off;",
+        "",
+        "    mad.lo.u32 %r_tmp, %r_r4, 64, %r_c64;",
+        "    cvt.u64.u32 %rd_off, %r_tmp;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    mov.u64 %rd_sb_st, sm_B;",
+        "    add.u64 %rd_sb_st, %rd_sb_st, %rd_off;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_ty;",
+        "    shl.b64 %rd_off, %rd_off, 4;",
+        "    mov.u64 %rd_sa_ld0, sm_A;",
+        "    add.u64 %rd_sa_ld0, %rd_sa_ld0, %rd_off;",
+        "    cvt.u64.u32 %rd_off, %r_tx;",
+        "    shl.b64 %rd_off, %rd_off, 4;",
+        "    mov.u64 %rd_sb_ld0, sm_B;",
+        "    add.u64 %rd_sb_ld0, %rd_sb_ld0, %rd_off;",
+        "",
+        *_zero_acc_4x4(),
+        "    griddepcontrol.wait;",
+        "    mov.u32 %r_n0, 0;",
+        "LOOP_N:",
+        "    setp.lt.u32 %p_n_loop, %r_n0, %r_N;",
+        "    @!%p_n_loop bra EPILOGUE;",
+        "    add.u32 %r_ng, %r_n0, %r_tx;",
+        "    setp.lt.u32 %p_n_ok, %r_ng, %r_N;",
+        "    cvt.u64.u32 %rd_ng, %r_ng;",
+        "    add.u32 %r_wn0, %r_n0, %r_r4;",
+        *load_a_b,
+        "    bar.sync 0;",
+        "    mov.u64 %rd_sa_ld, %rd_sa_ld0;",
+        "    mov.u64 %rd_sb_ld, %rd_sb_ld0;",
+        "    mov.u32 %r_kk, 0;",
+        "LOOP_KK:",
+        *_emit_4x4_fma_unroll4(272, 256),
+        "    add.u64 %rd_sa_ld, %rd_sa_ld, 1088;",
+        "    add.u64 %rd_sb_ld, %rd_sb_ld, 1024;",
+        "    add.u32 %r_kk, %r_kk, 1;",
+        "    setp.lt.u32 %p_kk, %r_kk, 4;",
+        "    @%p_kk bra LOOP_KK;",
+        "    bar.sync 0;",
+        "    add.u32 %r_n0, %r_n0, 16;",
+        "    bra LOOP_N;",
+        "",
+        "EPILOGUE:",
+        *store_epilogue,
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def fp32_linear_bwd_dw_part_ptx(
+    target: str,
+    *,
+    dy_dtype: str = "bfloat16",
+    x_dtype: str = "bfloat16",
+) -> tuple[str, str]:
+    """Emit Split-M 64x64x16 SMEM-tiled FP32 GEMM ``part[s, N, K] = sum_{m in slice s} dY[m, N]^T @ X[m, K]``."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    dydt = _check_dt(dy_dtype, "dy_dtype")
+    xdt = _check_dt(x_dtype, "x_dtype")
+    dysh, xsh = _elem_shift(dydt), _elem_shift(xdt)
+    need_h16 = "bfloat16" in (dydt, xdt)
+    kname = f"hnet_fp32_lin_bwd_dw_part_{dydt}_{xdt}"
+
+    load_a_b: list[str] = []
+    for i in range(4):
+        rm_add = i * 4
+        sm_off = i * 1024
+        sm_a_addr = f"[%rd_sa_st+{sm_off}]" if sm_off else "[%rd_sa_st]"
+        sm_b_addr = f"[%rd_sb_st+{sm_off}]" if sm_off else "[%rd_sb_st]"
+        load_a_b.extend(
+            [
+                f"    add.u32 %r_mg, %r_m_cur, {rm_add};" if rm_add else "    mov.u32 %r_mg, %r_m_cur;",
+                "    setp.lt.u32 %p_m_ok, %r_mg, %r_m_end;",
+                "    and.pred %p_ok, %p_m_ok, %p_cn_ok;",
+                "    mul.wide.u32 %rd_off, %r_mg, %r_N;",
+                "    add.u64 %rd_off, %rd_off, %rd_cn;",
+                f"    shl.b64 %rd_off, %rd_off, {dysh};",
+                "    add.u64 %rd_ptr, %rd_dy, %rd_off;",
+                *_emit_pred_ld_f32(dydt, "%f_v", "%rd_ptr", "%p_ok", "%h0"),
+                f"    st.shared.f32 {sm_a_addr}, %f_v;",
+                "    and.pred %p_ok, %p_m_ok, %p_ck_ok;",
+                "    mul.wide.u32 %rd_off, %r_mg, %r_K;",
+                "    add.u64 %rd_off, %rd_off, %rd_ck;",
+                f"    shl.b64 %rd_off, %rd_off, {xsh};",
+                "    add.u64 %rd_ptr, %rd_x, %rd_off;",
+                *_emit_pred_ld_f32(xdt, "%f_v", "%rd_ptr", "%p_ok", "%h0"),
+                f"    st.shared.f32 {sm_b_addr}, %f_v;",
+            ]
+        )
+
+    store_epilogue: list[str] = [
+        "    mul.wide.u32 %rd_off, %r_N, %r_K;",
+        "    cvt.u64.u32 %rd_s, %r_s;",
+        "    mul.lo.u64 %rd_off, %rd_off, %rd_s;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_out, %rd_out, %rd_off;",
+        "    shl.b32 %r_tmp, %r_tx, 2;",
+        "    add.u32 %r_kc0, %r_k_base, %r_tmp;",
+        "    setp.lt.u32 %p_c0, %r_kc0, %r_K;",
+        "    add.u32 %r_tmp, %r_kc0, 1;",
+        "    setp.lt.u32 %p_c1, %r_tmp, %r_K;",
+        "    add.u32 %r_tmp, %r_kc0, 2;",
+        "    setp.lt.u32 %p_c2, %r_tmp, %r_K;",
+        "    add.u32 %r_tmp, %r_kc0, 3;",
+        "    setp.lt.u32 %p_c3, %r_tmp, %r_K;",
+        "    cvt.u64.u32 %rd_kc0, %r_kc0;",
+        "    shl.b32 %r_tmp, %r_ty, 2;",
+        "    add.u32 %r_nr0, %r_n_base, %r_tmp;",
+    ]
+    for a in range(4):
+        store_epilogue.extend(
+            [
+                f"    add.u32 %r_ng, %r_nr0, {a};" if a else "    mov.u32 %r_ng, %r_nr0;",
+                "    setp.ge.u32 %p_oob, %r_ng, %r_N;",
+                f"    @%p_oob bra EP_ROW_{a};",
+                "    mul.wide.u32 %rd_off, %r_ng, %r_K;",
+                "    add.u64 %rd_off, %rd_off, %rd_kc0;",
+                "    shl.b64 %rd_off, %rd_off, 2;",
+                "    add.u64 %rd_ptr, %rd_out, %rd_off;",
+                *_emit_pred_st_f32("float32", f"%fc{a}0", "%rd_ptr", 0, "%p_c0", "%h0"),
+                *_emit_pred_st_f32("float32", f"%fc{a}1", "%rd_ptr", 4, "%p_c1", "%h0"),
+                *_emit_pred_st_f32("float32", f"%fc{a}2", "%rd_ptr", 8, "%p_c2", "%h0"),
+                *_emit_pred_st_f32("float32", f"%fc{a}3", "%rd_ptr", 12, "%p_c3", "%h0"),
+                f"EP_ROW_{a}:",
+            ]
+        )
+
+    lines = [
+        f".version {ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_M,",
+        "    .param .u32 p_N,",
+        "    .param .u32 p_K,",
+        "    .param .u32 p_chunk_m",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 16 .f32 sm_A[1024];",
+        "    .shared .align 16 .f32 sm_B[1024];",
+        "    .reg .pred %p_m_loop, %p_m_ok, %p_cn_ok, %p_ck_ok, %p_ok, %p_kk, %p_oob, %p_c0, %p_c1, %p_c2, %p_c3;",
+        "    .reg .u32 %r_tid, %r_tx, %r_ty, %r_c64, %r_r4, %r_s, %r_M, %r_N, %r_K, %r_chunk_m;",
+        "    .reg .u32 %r_n_base, %r_k_base, %r_m0, %r_m_end, %r_m_cur, %r_mg, %r_ng, %r_cn, %r_ck;",
+        "    .reg .u32 %r_kk, %r_tmp, %r_kc0, %r_nr0;",
+        "    .reg .u64 %rd_dy, %rd_x, %rd_out, %rd_sa_st, %rd_sb_st, %rd_sa_ld0, %rd_sb_ld0;",
+        "    .reg .u64 %rd_sa_ld, %rd_sb_ld, %rd_cn, %rd_ck, %rd_off, %rd_ptr, %rd_s, %rd_kc0;",
+        "    .reg .f32 %f_v, %fa0, %fa1, %fa2, %fa3, %fb0, %fb1, %fb2, %fb3;",
+        "    .reg .f32 %ga0, %ga1, %ga2, %ga3, %gb0, %gb1, %gb2, %gb3;",
+        "    .reg .f32 %fc00, %fc01, %fc02, %fc03, %fc10, %fc11, %fc12, %fc13;",
+        "    .reg .f32 %fc20, %fc21, %fc22, %fc23, %fc30, %fc31, %fc32, %fc33;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    ld.param.u64 %rd_x, [p_x];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    ld.param.u32 %r_M, [p_M];",
+        "    ld.param.u32 %r_N, [p_N];",
+        "    ld.param.u32 %r_K, [p_K];",
+        "    ld.param.u32 %r_chunk_m, [p_chunk_m];",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %r_tx, %r_tid, 15;",
+        "    shr.u32 %r_ty, %r_tid, 4;",
+        "    and.b32 %r_c64, %r_tid, 63;",
+        "    shr.u32 %r_r4, %r_tid, 6;",
+        "    mov.u32 %r_tmp, %ctaid.y;",
+        "    shl.b32 %r_n_base, %r_tmp, 6;",
+        "    mov.u32 %r_tmp, %ctaid.x;",
+        "    shl.b32 %r_k_base, %r_tmp, 6;",
+        "    mov.u32 %r_s, %ctaid.z;",
+        "",
+        "    mul.lo.u32 %r_m0, %r_s, %r_chunk_m;",
+        "    add.u32 %r_m_end, %r_m0, %r_chunk_m;",
+        "    min.u32 %r_m_end, %r_m_end, %r_M;",
+        "",
+        "    add.u32 %r_cn, %r_n_base, %r_c64;",
+        "    setp.lt.u32 %p_cn_ok, %r_cn, %r_N;",
+        "    cvt.u64.u32 %rd_cn, %r_cn;",
+        "    add.u32 %r_ck, %r_k_base, %r_c64;",
+        "    setp.lt.u32 %p_ck_ok, %r_ck, %r_K;",
+        "    cvt.u64.u32 %rd_ck, %r_ck;",
+        "",
+        "    mad.lo.u32 %r_tmp, %r_r4, 64, %r_c64;",
+        "    cvt.u64.u32 %rd_off, %r_tmp;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    mov.u64 %rd_sa_st, sm_A;",
+        "    add.u64 %rd_sa_st, %rd_sa_st, %rd_off;",
+        "    mov.u64 %rd_sb_st, sm_B;",
+        "    add.u64 %rd_sb_st, %rd_sb_st, %rd_off;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_ty;",
+        "    shl.b64 %rd_off, %rd_off, 4;",
+        "    mov.u64 %rd_sa_ld0, sm_A;",
+        "    add.u64 %rd_sa_ld0, %rd_sa_ld0, %rd_off;",
+        "    cvt.u64.u32 %rd_off, %r_tx;",
+        "    shl.b64 %rd_off, %rd_off, 4;",
+        "    mov.u64 %rd_sb_ld0, sm_B;",
+        "    add.u64 %rd_sb_ld0, %rd_sb_ld0, %rd_off;",
+        "",
+        *_zero_acc_4x4(),
+        "    griddepcontrol.wait;",
+        "LOOP_M:",
+        "    setp.lt.u32 %p_m_loop, %r_m0, %r_m_end;",
+        "    @!%p_m_loop bra EPILOGUE;",
+        "    add.u32 %r_m_cur, %r_m0, %r_r4;",
+        *load_a_b,
+        "    bar.sync 0;",
+        "    mov.u64 %rd_sa_ld, %rd_sa_ld0;",
+        "    mov.u64 %rd_sb_ld, %rd_sb_ld0;",
+        "    mov.u32 %r_kk, 0;",
+        "LOOP_KK:",
+        *_emit_4x4_fma_unroll4(256, 256),
+        "    add.u64 %rd_sa_ld, %rd_sa_ld, 1024;",
+        "    add.u64 %rd_sb_ld, %rd_sb_ld, 1024;",
+        "    add.u32 %r_kk, %r_kk, 1;",
+        "    setp.lt.u32 %p_kk, %r_kk, 4;",
+        "    @%p_kk bra LOOP_KK;",
+        "    bar.sync 0;",
+        "    add.u32 %r_m0, %r_m0, 16;",
+        "    bra LOOP_M;",
+        "",
+        "EPILOGUE:",
+        *store_epilogue,
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def fp32_linear_bwd_dw_reduce_ptx(target: str) -> tuple[str, str]:
+    """Emit deterministic Split-M reduction ``dw[idx] = sum_{s=0..S-1} part[s, idx]`` (PDL, 0 B spills)."""
+    tgt = str(target).strip()
+    ver = _ptx_version(tgt)
+    kname = "hnet_fp32_lin_bwd_dw_reduce"
+    lines = [
+        f".version {ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_part,",
+        "    .param .u64 p_dw,",
+        "    .param .u32 p_NK,",
+        "    .param .u32 p_S",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_lp;",
+        "    .reg .u32 %r_bx, %r_tid, %r_idx, %r_NK, %r_S, %r_s;",
+        "    .reg .u64 %rd_part, %rd_dw, %rd_off, %rd_stride, %rd_ptr;",
+        "    .reg .f32 %f_acc, %f_v;",
+        "",
+        "    ld.param.u64 %rd_part, [p_part];",
+        "    ld.param.u64 %rd_dw, [p_dw];",
+        "    ld.param.u32 %r_NK, [p_NK];",
+        "    ld.param.u32 %r_S, [p_S];",
+        "    mov.u32 %r_bx, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_idx, %r_bx, 256, %r_tid;",
+        "    griddepcontrol.wait;",
+        "    setp.ge.u32 %p_oob, %r_idx, %r_NK;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_off, %r_idx;",
+        "    shl.b64 %rd_off, %rd_off, 2;",
+        "    add.u64 %rd_ptr, %rd_part, %rd_off;",
+        "    cvt.u64.u32 %rd_stride, %r_NK;",
+        "    shl.b64 %rd_stride, %rd_stride, 2;",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_s, 0;",
+        "LOOP_S:",
+        "    setp.lt.u32 %p_lp, %r_s, %r_S;",
+        "    @!%p_lp bra STORE;",
+        "    ld.global.f32 %f_v, [%rd_ptr];",
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    add.u64 %rd_ptr, %rd_ptr, %rd_stride;",
+        "    add.u32 %r_s, %r_s, 1;",
+        "    bra LOOP_S;",
+        "STORE:",
+        "    add.u64 %rd_ptr, %rd_dw, %rd_off;",
+        "    st.global.f32 [%rd_ptr], %f_acc;",
+        "DONE:",
+        "    griddepcontrol.launch_dependents;",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _choose_fp32_dw_split_m(m_dim: int, n_dim: int, k_dim: int) -> int:
+    tiles_nk = ((n_dim + 63) // 64) * ((k_dim + 63) // 64)
+    if m_dim <= 128 or tiles_nk >= 256:
+        return 1
+    desired = max(1, 256 // max(1, tiles_nk))
+    max_by_m = max(1, (m_dim + 127) // 128)
+    return min(32, desired, max_by_m)
+
+
+def fp32_linear_fwd_gpu(
+    x: Any,
+    w_f32: Any,
+    y: Any,
+    *,
+    stream: Any = None,
+    target: str | None = None,
+) -> None:
+    m_dim, k_dim = int(x.shape[0]), int(x.shape[1])
+    n_dim = int(w_f32.shape[0])
+    if m_dim <= 0 or n_dim <= 0:
+        return
+    if _check_dt(w_f32, "w_f32") != "float32":
+        raise TypeError(f"fp32_linear_fwd_gpu requires float32 w_f32, got {dtype_name(w_f32)!r}")
+    tgt = str(resolve_target(target))
+    xdt = _check_dt(x, "x")
+    odt = _check_dt(y, "y")
+    kname, ptx = fp32_linear_fwd_ptx(tgt, x_dtype=xdt, out_dtype=odt)
+    nk = _load_kernel(("fp32_lin_fwd", xdt, odt), kname, ptx, tgt)
+    nk.launch(
+        grid=((n_dim + 63) // 64, (m_dim + 63) // 64, 1),
+        block=(256, 1, 1),
+        args=[x, w_f32, y, ("u32", m_dim), ("u32", n_dim), ("u32", k_dim)],
+        stream=resolve_stream(ref=x, stream=stream),
+        pdl=True,
+    )
+
+
+def fp32_linear_bwd_dx_gpu(
+    dy: Any,
+    w_f32: Any,
+    dx: Any,
+    *,
+    stream: Any = None,
+    target: str | None = None,
+) -> None:
+    m_dim, n_dim = int(dy.shape[0]), int(dy.shape[1])
+    k_dim = int(w_f32.shape[1])
+    if m_dim <= 0 or k_dim <= 0:
+        return
+    if _check_dt(w_f32, "w_f32") != "float32":
+        raise TypeError(f"fp32_linear_bwd_dx_gpu requires float32 w_f32, got {dtype_name(w_f32)!r}")
+    tgt = str(resolve_target(target))
+    dydt = _check_dt(dy, "dy")
+    dxdt = _check_dt(dx, "dx")
+    kname, ptx = fp32_linear_bwd_dx_ptx(tgt, dy_dtype=dydt, dx_dtype=dxdt)
+    nk = _load_kernel(("fp32_lin_bwd_dx", dydt, dxdt), kname, ptx, tgt)
+    nk.launch(
+        grid=((k_dim + 63) // 64, (m_dim + 63) // 64, 1),
+        block=(256, 1, 1),
+        args=[dy, w_f32, dx, ("u32", m_dim), ("u32", n_dim), ("u32", k_dim)],
+        stream=resolve_stream(ref=dy, stream=stream),
+        pdl=True,
+    )
+
+
+def fp32_linear_bwd_dw_gpu(
+    dy: Any,
+    x: Any,
+    dw: Any,
+    *,
+    workspace: Any | None = None,
+    split_m: int | None = None,
+    stream: Any = None,
+    target: str | None = None,
+) -> None:
+    m_dim, n_dim = int(dy.shape[0]), int(dy.shape[1])
+    k_dim = int(x.shape[1])
+    if n_dim <= 0 or k_dim <= 0:
+        return
+    if _check_dt(dw, "dw") != "float32":
+        raise TypeError(f"fp32_linear_bwd_dw_gpu requires float32 dw, got {dtype_name(dw)!r}")
+    tgt = str(resolve_target(target))
+    dydt = _check_dt(dy, "dy")
+    xdt = _check_dt(x, "x")
+    s_eff = _choose_fp32_dw_split_m(m_dim, n_dim, k_dim) if split_m is None else max(1, int(split_m))
+    chunk_m = max(1, (m_dim + s_eff - 1) // s_eff)
+    st = resolve_stream(ref=dy, stream=stream)
+
+    kname_p, ptx_p = fp32_linear_bwd_dw_part_ptx(tgt, dy_dtype=dydt, x_dtype=xdt)
+    nk_p = _load_kernel(("fp32_lin_bwd_dw_part", dydt, xdt), kname_p, ptx_p, tgt)
+    if s_eff == 1:
+        nk_p.launch(
+            grid=((k_dim + 63) // 64, (n_dim + 63) // 64, 1),
+            block=(256, 1, 1),
+            args=[dy, x, dw, ("u32", m_dim), ("u32", n_dim), ("u32", k_dim), ("u32", chunk_m)],
+            stream=st,
+            pdl=True,
+        )
+        return
+
+    if workspace is None:
+        import sleek
+
+        part = sleek.empty(s_eff, n_dim, k_dim, dtype=sleek.float32, device="cuda")
+    else:
+        part = workspace
+    nk_p.launch(
+        grid=((k_dim + 63) // 64, (n_dim + 63) // 64, s_eff),
+        block=(256, 1, 1),
+        args=[dy, x, part, ("u32", m_dim), ("u32", n_dim), ("u32", k_dim), ("u32", chunk_m)],
+        stream=st,
+        pdl=True,
+    )
+    kname_r, ptx_r = fp32_linear_bwd_dw_reduce_ptx(tgt)
+    nk_r = _load_kernel(("fp32_lin_bwd_dw_reduce",), kname_r, ptx_r, tgt)
+    nk_tot = n_dim * k_dim
+    nk_r.launch(
+        grid=((nk_tot + 255) // 256, 1, 1),
+        block=(256, 1, 1),
+        args=[part, dw, ("u32", nk_tot), ("u32", s_eff)],
+        stream=st,
+        pdl=True,
+    )
+
+
+def fp32_linear_bf16_io(
+    x: ag.Var,
+    w_f32: ag.Var,
+    *,
+    out_dtype: str | None = None,
+) -> ag.Var:
+    """Exact Cartesia FP32 linear ``y = x @ w_f32.T`` with BF16/FP32 IO & FP32 weights.
+
+    Pure-PTX 64x64x16 SMEM-tiled ``fma.rn.f32`` forward/backward (0 B spills, PDL-enabled,
+    deterministic Split-M ``dW`` reduction, ``supports_bf16_act_grads=True``, ``CUDAGraph``-safe).
+    """
+    if x.ndim != 2 or w_f32.ndim != 2:
+        raise ValueError(f"fp32_linear_bf16_io expects 2-D x:[M, K] and w:[N, K], got {x.shape} and {w_f32.shape}")
+    m_dim, k_dim = int(x.shape[0]), int(x.shape[1])
+    n_dim, wk_dim = int(w_f32.shape[0]), int(w_f32.shape[1])
+    if k_dim != wk_dim:
+        raise ValueError(f"fp32_linear_bf16_io K mismatch: x={x.shape}, w={w_f32.shape}")
+    if str(w_f32.dtype) != "float32":
+        raise TypeError(f"fp32_linear_bf16_io requires float32 weight w_f32, got {w_f32.dtype!r}")
+    odt = str(x.dtype) if out_dtype is None else str(out_dtype)
+    if odt not in _FP32_OR_BF16:
+        raise TypeError(f"fp32_linear_bf16_io unsupported out_dtype={odt!r}")
+
+    xn, wn = x.name, w_f32.name
+    split_m = _choose_fp32_dw_split_m(m_dim, n_dim, k_dim)
+    gpu_state: dict[str, Any] = {}
+
+    def _fwd_np(ctx: dict[str, np.ndarray], outs: tuple[str, ...]) -> None:
+        xv = ctx[xn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        ctx[outs[0]][...] = (xv @ wv.T).astype(ctx[outs[0]].dtype)
+
+    def _bwd_np(
+        ctx: dict[str, np.ndarray],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            wv = ctx[wn].astype(np.float64)
+            ctx[dins[0]][...] = (dy @ wv).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            xv = ctx[xn].astype(np.float64)
+            ctx[dins[1]][...] = (dy.T @ xv).astype(ctx[dins[1]].dtype)
+
+    def _fwd_gpu(ctx: dict[str, Any], ins: tuple[str, ...], outs: tuple[str, ...]) -> None:
+        fp32_linear_fwd_gpu(ctx[ins[0]], ctx[ins[1]], ctx[outs[0]])
+
+    def _bwd_gpu(
+        ctx: dict[str, Any],
+        ins: tuple[str, ...],
+        _outs: tuple[str, ...],
+        douts: tuple[str, ...],
+        dins: tuple[str | None, ...],
+    ) -> None:
+        if dins[0] is not None:
+            fp32_linear_bwd_dx_gpu(ctx[douts[0]], ctx[ins[1]], ctx[dins[0]])
+        if dins[1] is not None:
+            part = None
+            if split_m > 1:
+                part = gpu_state.get("dw_part")
+                if part is None:
+                    import sleek
+
+                    part = sleek.empty(split_m, n_dim, k_dim, dtype=sleek.float32, device="cuda")
+                    gpu_state["dw_part"] = part
+            fp32_linear_bwd_dw_gpu(ctx[douts[0]], ctx[ins[0]], ctx[dins[1]], workspace=part, split_m=split_m)
+
+    (y_v,) = ag.custom_vjp(
+        "hnet_fp32_linear_bf16_io",
+        inputs=(x, w_f32),
+        out_specs=(("fp32_lin_y", (m_dim, n_dim), odt),),
+        fwd_numpy=_fwd_np,
+        bwd_numpy=_bwd_np,
+        fwd_gpu=_fwd_gpu,
+        bwd_gpu=_bwd_gpu,
+        saved_input_indices=(0, 1),
+        deterministic=True,
+        **_custom_vjp_bf16_kw(),
+    )
+    return y_v
+
+
 def compile_all_hnet_ptx_helpers(
     targets: tuple[str, ...] = BLACKWELL_TARGETS,
 ) -> dict[str, dict[str, dict[str, int]]]:
@@ -2192,6 +3527,22 @@ def compile_all_hnet_ptx_helpers(
             decode_pad_slice_ptx(tgt, dtype="bfloat16"),
             cast_tensor_ptx(tgt, src_dtype="float32", dst_dtype="bfloat16"),
             cast_tensor_ptx(tgt, src_dtype="bfloat16", dst_dtype="float32"),
+            pad_channels_learned_fwd_ptx(tgt, x_dtype="bfloat16", pad_dtype="bfloat16", out_dtype="bfloat16"),
+            pad_channels_learned_fwd_ptx(tgt, x_dtype="float32", pad_dtype="float32", out_dtype="float32"),
+            pad_channels_learned_bwd_dx_ptx(tgt, dy_dtype="bfloat16", dx_dtype="bfloat16"),
+            pad_channels_learned_bwd_dx_ptx(tgt, dy_dtype="float32", dx_dtype="float32"),
+            pad_channels_learned_bwd_dpad_ptx(tgt, dy_dtype="bfloat16", dpad_dtype="float32"),
+            pad_channels_learned_bwd_dpad_ptx(tgt, dy_dtype="float32", dpad_dtype="float32"),
+            fp32_linear_fwd_ptx(tgt, x_dtype="bfloat16", out_dtype="bfloat16"),
+            fp32_linear_fwd_ptx(tgt, x_dtype="bfloat16", out_dtype="float32"),
+            fp32_linear_fwd_ptx(tgt, x_dtype="float32", out_dtype="float32"),
+            fp32_linear_bwd_dx_ptx(tgt, dy_dtype="bfloat16", dx_dtype="bfloat16"),
+            fp32_linear_bwd_dx_ptx(tgt, dy_dtype="float32", dx_dtype="bfloat16"),
+            fp32_linear_bwd_dx_ptx(tgt, dy_dtype="float32", dx_dtype="float32"),
+            fp32_linear_bwd_dw_part_ptx(tgt, dy_dtype="bfloat16", x_dtype="bfloat16"),
+            fp32_linear_bwd_dw_part_ptx(tgt, dy_dtype="float32", x_dtype="bfloat16"),
+            fp32_linear_bwd_dw_part_ptx(tgt, dy_dtype="float32", x_dtype="float32"),
+            fp32_linear_bwd_dw_reduce_ptx(tgt),
         ]
         for kname, ptx_src in emitters:
             _cubin, info = compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=False, lint=True)

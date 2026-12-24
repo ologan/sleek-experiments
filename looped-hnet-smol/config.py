@@ -35,6 +35,7 @@ __all__ = [
     "INJECTION_MODES",
     "NONCAUSAL_LEGACY_DEPTH_MODES",
     "POS_MODES",
+    "PRECISION_MODES",
     "PRESETS",
     "SCALES",
     "VARIANTS",
@@ -70,6 +71,7 @@ DEPTH_MODES: tuple[str, ...] = (
 )
 INJECTION_MODES: tuple[str, ...] = ("none", "huginn", "loopformer")
 POS_MODES: tuple[str, ...] = ("chunk_index_3_1", "byte_offset_3_1", "pure_nope", "all_rope")
+PRECISION_MODES: tuple[str, ...] = ("bf16", "mxfp8_hybrid")
 
 _VALID_PRIOR_STYLES: tuple[str, ...] = ("uniform", "geometric")
 _VALID_OURO_DEEP_SUP_MODES: tuple[str, ...] = ("full", "two_step")
@@ -133,6 +135,11 @@ class StageSpec:
     residual_proj_init: str = "small"
     rms_norm_eps: float = 1e-5
     init_std: float = 0.02
+    use_dechunk_norm: bool = True
+    use_rmsnorm_gated: bool = False
+    add_encoder_final_norm: bool = False
+    use_pad_dimension: bool = False
+    residual_proj_dtype: str = "bfloat16"
 
     def __post_init__(self) -> None:
         if self.stage_idx < 0:
@@ -164,6 +171,10 @@ class StageSpec:
         if self.residual_proj_init not in _VALID_RESIDUAL_INITS:
             raise ValueError(
                 f"StageSpec.residual_proj_init must be in {_VALID_RESIDUAL_INITS}, got {self.residual_proj_init!r}"
+            )
+        if self.residual_proj_dtype not in _VALID_DTYPES:
+            raise ValueError(
+                f"StageSpec.residual_proj_dtype must be in {_VALID_DTYPES}, got {self.residual_proj_dtype!r}"
             )
 
     @property
@@ -197,17 +208,20 @@ class StageSpec:
             + self.nheads  # A_log
             + self.nheads  # D
             + self.nheads  # dt_bias
+            + (self.d_inner if self.use_rmsnorm_gated else 0)  # ssd_norm_w
             + d * self.d_inner  # out_proj
         )
 
     def stage_parameter_count(self) -> int:
-        """Exact trainable parameter count of this entire stage (Enc + Router + DeChunk + Dec)."""
+        """Exact trainable parameter count of this entire stage (Enc + Router + Chunk + DeChunk + Dec)."""
         d = int(self.d_model)
         m2 = self.mamba2_parameter_count()
         enc_dec = (int(self.num_encoder_layers) + int(self.num_decoder_layers)) * m2
+        enc_norm = d if self.add_encoder_final_norm else 0
         router = 2 * d * d  # W_q, W_k
-        dechunk = d * d + d  # residual_proj + dechunk_norm_w
-        return enc_dec + router + dechunk
+        pad_p = (int(self.d_next) - d) if (self.use_pad_dimension and int(self.d_next) > d) else 0
+        dechunk = d * d + (d if self.use_dechunk_norm else 0)  # residual_proj (+ optional dechunk_norm_w)
+        return enc_dec + enc_norm + router + pad_p + dechunk
 
     def mamba2_fwd_flops_per_token(self) -> float:
         """Analytical forward FLOPs per token for one Mamba-2 SSD block (linear + conv1d + SSD scan)."""
@@ -265,9 +279,14 @@ class LoopedHNetConfig:
     vocab_size: int = 256
     tie_word_embeddings: bool = True
     init_std: float = 0.02
+    residual_init_scale: bool = False
     eos_token_id: int = 2
     no_weight_decay_on_embeddings: bool = True
     add_main_final_norm: bool = True
+    core_norm_after_slice: bool = False
+    fix_core_final_norm_lr: bool = False
+    use_sandwich_norm: bool = False
+    use_step_embed: bool = False
     ste_mode: str = "straight_through"
 
     # Loop & RQ2 / RQ3 / R109-v3 switches
@@ -309,6 +328,9 @@ class LoopedHNetConfig:
     reset_ssd_on_doc: bool = False
     keep_residual_2d: bool = True
     use_mxfp8_byte_proj: bool = False
+    precision_mode: str = "bf16"
+    mxfp8_keep_first_k: int = 2
+    mxfp8_keep_last_k: int = 2
     stages: tuple[StageSpec, ...] = ()
     m_cap_ratio: float = 1.5
 
@@ -434,6 +456,13 @@ class LoopedHNetConfig:
             raise ValueError(f"residual_proj_lr_scale must be >= 0, got {self.residual_proj_lr_scale}")
         if self.use_mxfp8_byte_proj and not self.split_dt_proj:
             raise ValueError("use_mxfp8_byte_proj=True requires split_dt_proj=True")
+        if self.precision_mode not in PRECISION_MODES:
+            raise ValueError(f"precision_mode must be in {PRECISION_MODES}, got {self.precision_mode!r}")
+        if int(self.mxfp8_keep_first_k) < 0 or int(self.mxfp8_keep_last_k) < 0:
+            raise ValueError(
+                f"mxfp8_keep_first_k ({self.mxfp8_keep_first_k}) and mxfp8_keep_last_k "
+                f"({self.mxfp8_keep_last_k}) must be >= 0"
+            )
         if self.rope_pos_jitter < 0:
             raise ValueError(f"rope_pos_jitter must be >= 0, got {self.rope_pos_jitter}")
         if self.injection_mode not in INJECTION_MODES:
@@ -491,6 +520,21 @@ class LoopedHNetConfig:
                     f"stages[{i}].d_next ({st.d_next}) != expected next width ({expected_d_next})"
                 )
             prev_len = int(st.max_chunks)
+
+        if self.precision_mode == "mxfp8_hybrid" and self.stages and not self.split_dt_proj:
+            any_stage_mx8 = any(
+                self.stage_encoder_layer_uses_mxfp8(si, li)
+                for si, st in enumerate(self.stages)
+                for li in range(int(st.num_encoder_layers))
+            ) or any(
+                self.stage_decoder_layer_uses_mxfp8(si, li)
+                for si, st in enumerate(self.stages)
+                for li in range(int(st.num_decoder_layers))
+            )
+            if any_stage_mx8:
+                raise ValueError(
+                    "precision_mode='mxfp8_hybrid' with MXFP8 Mamba-2 byte layers requires split_dt_proj=True"
+                )
 
     # ------------------------------------------------------------------
     # Derived Geometry & Schedule Properties
@@ -577,6 +621,24 @@ class LoopedHNetConfig:
         return int(self.num_prelude_layers) + int(self.loop_depth) * int(self.num_core_layers) + int(self.num_coda_layers)
 
     @property
+    def total_residual_depth(self) -> int:
+        """Total residual blocks across all enc/dec Mamba-2 stages + effective Transformer core."""
+        mamba_layers = sum(int(st.num_encoder_layers) + int(st.num_decoder_layers) for st in self.stages)
+        tr_layers = (
+            int(self.num_prelude_layers)
+            + int(self.effective_train_loop_depth) * int(self.num_core_layers)
+            + int(self.num_coda_layers)
+        )
+        return max(1, mamba_layers + tr_layers)
+
+    @property
+    def residual_init_multiplier(self) -> float:
+        """Opt-in GPT-2/Mamba-2 ``1 / sqrt(2 * total_residual_depth)`` residual output-proj scale."""
+        if not self.residual_init_scale:
+            return 1.0
+        return 1.0 / math.sqrt(2.0 * float(self.total_residual_depth))
+
+    @property
     def effective_bptt_steps(self) -> int:
         return int(self.loop_depth) if self.bptt_steps is None else int(self.bptt_steps)
 
@@ -639,6 +701,52 @@ class LoopedHNetConfig:
         return _normalized_prior_weights(rr, style=self.ouro_prior_style, lam=self.ouro_prior_lambda)
 
     # ------------------------------------------------------------------
+    # Effective-Depth MXFP8 Hybrid Precision Policy
+    # ------------------------------------------------------------------
+
+    def stage_encoder_layer_uses_mxfp8(self, stage_idx: int, layer_idx: int) -> bool:
+        """Whether stage ``stage_idx`` encoder Mamba-2 layer ``layer_idx`` uses MXFP8 projections."""
+        if self.use_mxfp8_byte_proj:
+            return True
+        if self.precision_mode != "mxfp8_hybrid":
+            return False
+        enc_pos = sum(int(st.num_encoder_layers) for st in self.stages[: int(stage_idx)]) + int(layer_idx)
+        return enc_pos >= int(self.mxfp8_keep_first_k)
+
+    def stage_decoder_layer_uses_mxfp8(self, stage_idx: int, layer_idx: int) -> bool:
+        """Whether stage ``stage_idx`` decoder Mamba-2 layer ``layer_idx`` uses MXFP8 projections."""
+        if self.use_mxfp8_byte_proj:
+            return True
+        if self.precision_mode != "mxfp8_hybrid":
+            return False
+        n_dec = int(self.stages[int(stage_idx)].num_decoder_layers)
+        dec_from_end = sum(int(st.num_decoder_layers) for st in self.stages[: int(stage_idx)]) + (
+            n_dec - 1 - int(layer_idx)
+        )
+        return dec_from_end >= int(self.mxfp8_keep_last_k)
+
+    def core_block_uses_mxfp8(self, eff_idx: int, eff_depth: int | None = None) -> bool:
+        """Whether unrolled core Transformer block ``eff_idx`` uses ``ag.mxfp8_linear``.
+
+        For non-hierarchical models (BPE / Looped BPE), protects the first ``mxfp8_keep_first_k``
+        and last ``mxfp8_keep_last_k`` effective unrolled blocks in BF16.
+        For hierarchical models (H-Net / Looped H-Net), outer byte encoder/decoder Mamba-2 layers
+        absorb the model's first/last layers, so once ``total_enc >= keep_first_k`` and
+        ``total_dec >= keep_last_k``, every main Transformer core block executes in MXFP8.
+        """
+        if self.precision_mode != "mxfp8_hybrid":
+            return False
+        depth = int(self.effective_transformer_depth if eff_depth is None else eff_depth)
+        idx = int(eff_idx)
+        if self.is_hierarchical:
+            total_enc = sum(int(st.num_encoder_layers) for st in self.stages)
+            total_dec = sum(int(st.num_decoder_layers) for st in self.stages)
+            keep_first_core = max(0, int(self.mxfp8_keep_first_k) - total_enc)
+            keep_last_core = max(0, int(self.mxfp8_keep_last_k) - total_dec)
+            return keep_first_core <= idx < (depth - keep_last_core)
+        return int(self.mxfp8_keep_first_k) <= idx < (depth - int(self.mxfp8_keep_last_k))
+
+    # ------------------------------------------------------------------
     # Blackwell TMA 16-Byte Alignment Audit
     # ------------------------------------------------------------------
 
@@ -658,6 +766,17 @@ class LoopedHNetConfig:
                 issues.append(f"hidden_size ({self.hidden_size}) not divisible by 64 for scale={self.scale}")
             if self.head_dim not in (64, 128):
                 issues.append(f"head_dim ({self.head_dim}) must be 64 or 128 for scale={self.scale}")
+        if self.precision_mode == "mxfp8_hybrid":
+            eff_d = self.effective_transformer_depth
+            if any(self.core_block_uses_mxfp8(i, eff_d) for i in range(eff_d)):
+                if (self.hidden_size % 32) != 0:
+                    issues.append(f"hidden_size ({self.hidden_size}) not divisible by 32 for MXFP8")
+                if (self.intermediate_size % 32) != 0:
+                    issues.append(f"intermediate_size ({self.intermediate_size}) not divisible by 32 for MXFP8")
+                if ((self.num_key_value_heads * self.head_dim) % 32) != 0:
+                    issues.append(
+                        f"kv_proj width ({self.num_key_value_heads * self.head_dim}) not divisible by 32 for MXFP8"
+                    )
         for st in self.stages:
             if (st.d_model % 8) != 0:
                 issues.append(f"stage {st.stage_idx} d_model ({st.d_model}) not divisible by 8")
@@ -669,7 +788,14 @@ class LoopedHNetConfig:
                 issues.append(f"stage {st.stage_idx} d_in_proj ({st.d_in_proj}) not divisible by 8")
             if self.split_dt_proj and (st.d_in_proj_zxbc % 8) != 0:
                 issues.append(f"stage {st.stage_idx} d_in_proj_zxbc ({st.d_in_proj_zxbc}) not divisible by 8")
-            if self.use_mxfp8_byte_proj:
+            stage_has_mx8 = bool(self.use_mxfp8_byte_proj) or (
+                self.precision_mode == "mxfp8_hybrid"
+                and (
+                    any(self.stage_encoder_layer_uses_mxfp8(st.stage_idx, li) for li in range(st.num_encoder_layers))
+                    or any(self.stage_decoder_layer_uses_mxfp8(st.stage_idx, li) for li in range(st.num_decoder_layers))
+                )
+            )
+            if stage_has_mx8:
                 if (st.d_model % 32) != 0:
                     issues.append(f"stage {st.stage_idx} d_model ({st.d_model}) not divisible by 32 for MXFP8")
                 if (st.d_inner % 32) != 0:
@@ -692,7 +818,7 @@ class LoopedHNetConfig:
         attn = (hq_d * d) + 2 * (hkv_d * d) + (d * hq_d)
         qk = (2 * self.head_dim) if self.qk_norm else 0
         mlp = 3 * inter * d
-        norms = 2 * d
+        norms = (4 * d) if self.use_sandwich_norm else (2 * d)
         return attn + qk + mlp + norms
 
     def param_count_breakdown(self) -> dict[str, int]:
@@ -712,8 +838,12 @@ class LoopedHNetConfig:
         core_blocks = int(self.num_core_layers) * per_layer
         adapt_norm = d if self.has_input_injection else 0
         loopformer_scalars = (2 * self.effective_train_loop_depth) if self.has_loopformer_scalars else 0
-        main_final_norm = d if (self.is_hierarchical and self.add_main_final_norm) else 0
-        core = core_blocks + adapt_norm + loopformer_scalars + main_final_norm
+        step_embed = (self.effective_train_loop_depth * d) if self.use_step_embed else 0
+        main_final_norm_dim = (
+            int(self.stages[-1].d_model) if (self.is_hierarchical and self.core_norm_after_slice) else d
+        )
+        main_final_norm = main_final_norm_dim if (self.is_hierarchical and self.add_main_final_norm) else 0
+        core = core_blocks + adapt_norm + loopformer_scalars + step_embed + main_final_norm
 
         if self.has_ouro_causal_router_feats:
             exit_gate = d + 3  # w_gate[d] + b_gate[1] + w_p[1] + w_l[1]
@@ -947,8 +1077,10 @@ class LoopedHNetConfig:
     def with_overrides(self, **kwargs: Any) -> LoopedHNetConfig:
         """Return a copy with controlled overrides (1-variable-at-a-time ablation discipline).
 
-        Supports ``stage_ratio_loss_weight`` (scalar applied to ALL stages, or sequence matching
-        ``len(stages)``) and ``stage_ratio_loss_weights`` cleanly alongside dataclass fields.
+        Supports ``stage_ratio_loss_weight`` / ``stage_ratio_loss_weights`` and stage-level
+        Cartesia v4 broadcast flags (``use_dechunk_norm``, ``use_rmsnorm_gated``,
+        ``add_encoder_final_norm``, ``use_pad_dimension``, ``residual_proj_dtype``,
+        ``residual_proj_init``, ``ratio_loss_weight``) cleanly alongside dataclass fields.
         """
         kw = dict(kwargs)
         has_single = "stage_ratio_loss_weight" in kw
@@ -958,7 +1090,24 @@ class LoopedHNetConfig:
         stage_rlw = kw.pop("stage_ratio_loss_weight", None)
         if has_plural:
             stage_rlw = kw.pop("stage_ratio_loss_weights")
+
+        stage_broadcast_keys = (
+            "use_dechunk_norm",
+            "use_rmsnorm_gated",
+            "add_encoder_final_norm",
+            "use_pad_dimension",
+            "residual_proj_dtype",
+            "residual_proj_init",
+            "ratio_loss_weight",
+        )
+        stage_ov: dict[str, Any] = {}
+        for sk in stage_broadcast_keys:
+            if sk in kw:
+                stage_ov[sk] = kw.pop(sk)
+
         cfg = replace(self, **kw) if kw else self
+        if stage_ov and cfg.stages:
+            cfg = replace(cfg, stages=tuple(replace(st, **stage_ov) for st in cfg.stages))
         if has_single or has_plural:
             if stage_rlw is None:
                 raise ValueError("stage_ratio_loss_weight(s) cannot be None")
