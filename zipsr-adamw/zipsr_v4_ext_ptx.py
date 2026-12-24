@@ -1762,7 +1762,7 @@ def generate_fp32_master_adamw_mt_ptx(
             "    .param .f32 p_b2,",
             "    .param .f32 p_eps",
             ") {",
-            "    .reg .pred %p_l0, %p_loop, %p_valid<4>, %p_pbf16, %p_gbf16;",
+            "    .reg .pred %p_l0, %p_loop, %p_full, %p_align, %p_valid<4>, %p_pbf16, %p_gbf16;",
         ]
     )
     if use_cautious:
@@ -1770,10 +1770,12 @@ def generate_fp32_master_adamw_mt_ptx(
     lines.extend(
         [
             "    .reg .b16 %h_tmp;",
+            "    .reg .b32 %g01, %g23, %o01, %o23;",
             "    .reg .u32 %r_tid, %r_ctaid, %lane, %warp_local, %blk_start, %blk_end_w, %g_blk, %blk_id, %base, %idx0, %numel;",
             "    .reg .u32 %ntensors, %tot_blks, %bs_lo, %bs_hi, %bs_mid, %bs_val, %t_blk_start, %cur_t_end, %t_idx, %t_flags, %tmp_u<4>;",
             "    .reg .u64 %rd_desc, %rd_ends, %rd_p, %rd_g, %rd_w, %rd_m, %rd_v, %rd_sc, %rd_c, %tmp_rd0;",
             "    .reg .u64 %rd_w_l, %rd_m_l, %rd_v_l, %rd_p_l, %rd_g_l;",
+            "    .reg .b64 %v_w01, %v_w23, %v_m01, %v_m23, %v_v01, %v_v23, %v_g01, %v_g23, %v_k0, %v_k1;",
             "    .reg .f32 %lr, %lr_scale, %wd_scale, %lr_eff, %wd_eff, %inv_bc1, %inv_bc2, %s_inv_bc2, %clip_s;",
             "    .reg .f32 %wd, %b1, %b2, %one_m_b1_c, %one_m_b2_c2, %eps, %decay, %neg_lr_inv_bc1;",
             "    .reg .f32 %w<4>, %g<4>, %m<4>, %v<4>, %mupd<4>, %tmp_f<4>;",
@@ -1923,6 +1925,159 @@ def generate_fp32_master_adamw_mt_ptx(
             "    mul.wide.u32 %tmp_rd0, %idx0, 2;",
             "    add.u64 %rd_g_l, %rd_g, %tmp_rd0;",
             "LOAD_ELEMS:",
+            "    or.b64 %tmp_rd0, %rd_p, %rd_g;",
+            "    or.b64 %tmp_rd0, %tmp_rd0, %rd_w;",
+            "    or.b64 %tmp_rd0, %tmp_rd0, %rd_m;",
+            "    or.b64 %tmp_rd0, %tmp_rd0, %rd_v;",
+            "    cvt.u32.u64 %tmp_u0, %tmp_rd0;",
+            "    and.b32 %tmp_u0, %tmp_u0, 15;",
+            "    setp.eq.u32 %p_align, %tmp_u0, 0;",
+            "    add.u32 %tmp_u0, %base, 128;",
+            "    setp.le.u32 %p_full, %tmp_u0, %numel;",
+            "    and.pred %p_full, %p_full, %p_align;",
+            "    @!%p_full bra.uni TAIL_PATH;",
+            "",
+            "    // --- 16-byte-aligned interior fast path (v4.f32 / v2.u32 + .f32x2 SIMD + exact sqrt.rn/div.rn) ---",
+            "    ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%rd_w_l];",
+            "    ld.global.v4.f32 {%m0, %m1, %m2, %m3}, [%rd_m_l];",
+            "    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%rd_v_l];",
+            "    @%p_gbf16 bra.uni FAST_LOAD_GBF16;",
+            "    ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%rd_g_l];",
+            "    bra.uni FAST_COMPUTE;",
+            "FAST_LOAD_GBF16:",
+            "    ld.global.v2.u32 {%g01, %g23}, [%rd_g_l];",
+            "    shl.b32 %tmp_u0, %g01, 16;          mov.b32 %g0, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g01, 0xFFFF0000;  mov.b32 %g1, %tmp_u0;",
+            "    shl.b32 %tmp_u0, %g23, 16;          mov.b32 %g2, %tmp_u0;",
+            "    and.b32 %tmp_u0, %g23, 0xFFFF0000;  mov.b32 %g3, %tmp_u0;",
+            "FAST_COMPUTE:",
+            "    mov.b64 %v_m01, {%m0, %m1};",
+            "    mov.b64 %v_m23, {%m2, %m3};",
+            "    mov.b64 %v_g01, {%g0, %g1};",
+            "    mov.b64 %v_g23, {%g2, %g3};",
+            "    mov.b64 %v_k0, {%b1, %b1};",
+            "    mov.b64 %v_k1, {%one_m_b1_c, %one_m_b1_c};",
+            "    mul.rn.f32x2 %v_m01, %v_k0, %v_m01;",
+            "    mul.rn.f32x2 %v_m23, %v_k0, %v_m23;",
+            "    fma.rn.f32x2 %v_m01, %v_k1, %v_g01, %v_m01;",
+            "    fma.rn.f32x2 %v_m23, %v_k1, %v_g23, %v_m23;",
+            "    mov.b64 {%m0, %m1}, %v_m01;",
+            "    mov.b64 {%m2, %m3}, %v_m23;",
+            "    st.global.v4.f32 [%rd_m_l], {%m0, %m1, %m2, %m3};",
+        ]
+    )
+    if use_cautious:
+        lines.extend(
+            [
+                "    mul.rn.f32x2 %v_k0, %v_m01, %v_g01;",
+                "    mul.rn.f32x2 %v_k1, %v_m23, %v_g23;",
+                "    mov.b64 {%tmp_f0, %tmp_f1}, %v_k0;",
+                "    mov.b64 {%tmp_f2, %tmp_f3}, %v_k1;",
+                "    setp.gt.f32 %p_ca0, %tmp_f0, 0f00000000;",
+                "    setp.gt.f32 %p_ca1, %tmp_f1, 0f00000000;",
+                "    setp.gt.f32 %p_ca2, %tmp_f2, 0f00000000;",
+                "    setp.gt.f32 %p_ca3, %tmp_f3, 0f00000000;",
+            ]
+        )
+    lines.extend(
+        [
+            "    mul.rn.f32x2 %v_g01, %v_g01, %v_g01;",
+            "    mul.rn.f32x2 %v_g23, %v_g23, %v_g23;",
+            "    mov.b64 %v_v01, {%v0, %v1};",
+            "    mov.b64 %v_v23, {%v2, %v3};",
+            "    mov.b64 %v_k0, {%b2, %b2};",
+            "    mov.b64 %v_k1, {%one_m_b2_c2, %one_m_b2_c2};",
+            "    mul.rn.f32x2 %v_v01, %v_k0, %v_v01;",
+            "    mul.rn.f32x2 %v_v23, %v_k0, %v_v23;",
+            "    fma.rn.f32x2 %v_v01, %v_k1, %v_g01, %v_v01;",
+            "    fma.rn.f32x2 %v_v23, %v_k1, %v_g23, %v_v23;",
+            "    mov.b64 {%v0, %v1}, %v_v01;",
+            "    mov.b64 {%v2, %v3}, %v_v23;",
+            "    max.f32 %v0, %v0, 0f00000000;",
+            "    max.f32 %v1, %v1, 0f00000000;",
+            "    max.f32 %v2, %v2, 0f00000000;",
+            "    max.f32 %v3, %v3, 0f00000000;",
+            "    st.global.v4.f32 [%rd_v_l], {%v0, %v1, %v2, %v3};",
+        ]
+    )
+    if use_cautious:
+        if is_caut_blk:
+            lines.extend(
+                [
+                    "    selp.u32 %c_cnt, 1, 0, %p_ca0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca1; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca2; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    selp.u32 %tmp_u0, 1, 0, %p_ca3; add.u32 %c_cnt, %c_cnt, %tmp_u0;",
+                    "    redux.sync.add.u32 %c_cnt, %c_cnt, 0xffffffff;",
+                    "    setp.gt.u32 %p_b0, %c_cnt, 0;",
+                    "    max.u32 %tmp_u1, %c_cnt, 1;",
+                    "    cvt.rn.f32.u32 %tmp_f0, %tmp_u1;",
+                    "    rcp.approx.ftz.f32 %tmp_f0, %tmp_f0;",
+                    "    mul.f32 %tmp_f0, 0f43000000, %tmp_f0;",
+                    f"    min.f32 %tmp_f0, %tmp_f0, {cap4_hex};",
+                    "    selp.f32 %c_scale, %tmp_f0, 0f00000000, %p_b0;",
+                    "    and.b32 %tmp_u0, %t_flags, 1;",
+                    "    setp.ne.u32 %p_caut, %tmp_u0, 0;",
+                ]
+            )
+        lines.extend(
+            [
+                "    mov.b64 %v_k0, {%c_scale, %c_scale};",
+                "    mul.rn.f32x2 %v_k1, %v_m01, %v_k0;",
+                "    mov.b64 {%tmp_f0, %tmp_f1}, %v_k1;",
+                "    selp.f32 %tmp_f0, %tmp_f0, 0f00000000, %p_ca0;",
+                "    selp.f32 %mupd0, %tmp_f0, %m0, %p_caut;",
+                "    selp.f32 %tmp_f1, %tmp_f1, 0f00000000, %p_ca1;",
+                "    selp.f32 %mupd1, %tmp_f1, %m1, %p_caut;",
+                "    mul.rn.f32x2 %v_k1, %v_m23, %v_k0;",
+                "    mov.b64 {%tmp_f2, %tmp_f3}, %v_k1;",
+                "    selp.f32 %tmp_f2, %tmp_f2, 0f00000000, %p_ca2;",
+                "    selp.f32 %mupd2, %tmp_f2, %m2, %p_caut;",
+                "    selp.f32 %tmp_f3, %tmp_f3, 0f00000000, %p_ca3;",
+                "    selp.f32 %mupd3, %tmp_f3, %m3, %p_caut;",
+            ]
+        )
+    else:
+        for k in range(4):
+            lines.append(f"    mov.f32 %mupd{k}, %m{k};")
+    lines.extend(
+        [
+            "    sqrt.rn.f32 %tmp_f0, %v0;",
+            "    sqrt.rn.f32 %tmp_f1, %v1;",
+            "    sqrt.rn.f32 %tmp_f2, %v2;",
+            "    sqrt.rn.f32 %tmp_f3, %v3;",
+            "    mov.b64 %v_v01, {%tmp_f0, %tmp_f1};",
+            "    mov.b64 %v_v23, {%tmp_f2, %tmp_f3};",
+            "    mov.b64 %v_k0, {%s_inv_bc2, %s_inv_bc2};",
+            "    mov.b64 %v_k1, {%eps, %eps};",
+            "    fma.rn.f32x2 %v_v01, %v_v01, %v_k0, %v_k1;",
+            "    fma.rn.f32x2 %v_v23, %v_v23, %v_k0, %v_k1;",
+            "    mov.b64 {%tmp_f0, %tmp_f1}, %v_v01;",
+            "    mov.b64 {%tmp_f2, %tmp_f3}, %v_v23;",
+            "    div.rn.f32 %tmp_f0, %mupd0, %tmp_f0;",
+            "    div.rn.f32 %tmp_f1, %mupd1, %tmp_f1;",
+            "    div.rn.f32 %tmp_f2, %mupd2, %tmp_f2;",
+            "    div.rn.f32 %tmp_f3, %mupd3, %tmp_f3;",
+            "    mov.b64 %v_w01, {%w0, %w1};",
+            "    mov.b64 %v_w23, {%w2, %w3};",
+            "    mov.b64 %v_g01, {%tmp_f0, %tmp_f1};",
+            "    mov.b64 %v_g23, {%tmp_f2, %tmp_f3};",
+            "    mov.b64 %v_k0, {%decay, %decay};",
+            "    mov.b64 %v_k1, {%neg_lr_inv_bc1, %neg_lr_inv_bc1};",
+            "    mul.rn.f32x2 %v_w01, %v_w01, %v_k0;",
+            "    mul.rn.f32x2 %v_w23, %v_w23, %v_k0;",
+            "    fma.rn.f32x2 %v_w01, %v_g01, %v_k1, %v_w01;",
+            "    fma.rn.f32x2 %v_w23, %v_g23, %v_k1, %v_w23;",
+            "    mov.b64 {%w0, %w1}, %v_w01;",
+            "    mov.b64 {%w2, %w3}, %v_w23;",
+            "    st.global.v4.f32 [%rd_w_l], {%w0, %w1, %w2, %w3};",
+            "    @!%p_pbf16 bra.uni BLK_NEXT;",
+            "    cvt.rn.bf16x2.f32 %o01, %w1, %w0;",
+            "    cvt.rn.bf16x2.f32 %o23, %w3, %w2;",
+            "    st.global.v2.u32 [%rd_p_l], {%o01, %o23};",
+            "    bra.uni BLK_NEXT;",
+            "",
+            "TAIL_PATH:",
         ]
     )
     for k in range(4):
@@ -2016,6 +2171,7 @@ def generate_fp32_master_adamw_mt_ptx(
             ]
         )
 
+    lines.append("BLK_NEXT:")
     if int(blocks_per_warp) > 1:
         lines.extend(
             [
@@ -2079,6 +2235,54 @@ def generate_cast_bf16_to_f32_ptx(*, target: str) -> tuple[str, str]:
         "",
     ]
     return kname, "\n".join(lines)
+
+
+def generate_zero_u32_ptx(*, target: str, use_pdl: bool = True) -> tuple[str, str]:
+    """Minimal pure-PTX PDL-safe uint32 buffer zeroing kernel (for ParameterizedGraph Cautious count reset)."""
+    kname = f"sleek_zipsr_zero_u32_pdl{int(use_pdl)}"
+    lines = [
+        ".version 8.8",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dst,",
+        "    .param .u32 p_numel",
+        ") {",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %idx, %numel;",
+        "    .reg .u64 %rd_dst, %off4;",
+        "    mov.u32 %idx, %ctaid.x;",
+        "    shl.b32 %idx, %idx, 7;",
+        "    mov.u32 %numel, %tid.x;",
+        "    add.u32 %idx, %idx, %numel;",
+        "    ld.param.u32 %numel, [p_numel];",
+        "    setp.ge.u32 %p_oob, %idx, %numel;",
+        "    @%p_oob bra.uni EARLY_EXIT;",
+        "    ld.param.u64 %rd_dst, [p_dst];",
+        *(["    griddepcontrol.wait;"] if use_pdl else []),
+        "    mul.wide.u32 %off4, %idx, 4;",
+        "    add.u64 %rd_dst, %rd_dst, %off4;",
+        "    st.global.u32 [%rd_dst], 0;",
+        *(["    griddepcontrol.launch_dependents;"] if use_pdl else []),
+        "    ret;",
+        "EARLY_EXIT:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+@functools.lru_cache(maxsize=32)
+def compile_zero_u32_cubin(
+    target: str,
+    use_pdl: bool = True,
+    allow_spill: bool = False,
+) -> tuple[str, bytes, dict[str, int], str]:
+    kname, ptx = generate_zero_u32_ptx(target=target, use_pdl=use_pdl)
+    cubin, stats = sleek.compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill, lint=True)
+    return kname, cubin, stats, ptx
 
 
 @functools.lru_cache(maxsize=64)

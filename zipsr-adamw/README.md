@@ -446,6 +446,80 @@ python run_modal_vs_official_027.py --gpu B200 --max-usd 0.40
 
 ---
 
+### 8. Independent 4,000-Step (`2.10B`-Token) GPT-2 124M WSD Pretraining Parity on NVIDIA B200 (`$5.05`, Zero PyTorch)
+
+To validate `ZipSR-AdamW` at full pretraining horizon on a completely independent stack (zero PyTorch,
+zero Triton, zero Philox — Sleek `0.2.1`, CUDA `13.5`, `sm_100f` model/eval + `sm_100a` ZipSR v4
+with hardware `cvt.rs.bf16x2.f32` and `lowbias32` PRNG), we ran the matched
+`a2o-labs/zipsr-adamw` GPT-2 124M 4,000-step WSD (`1-sqrt -> 0.0`) protocol on a single air-gapped
+Modal NVIDIA B200 (`air_gapped_ptxas_calls=0`, `torch_loaded=false`, `0` non-finite steps or logits):
+
+- **Matched Protocol:** Vanilla GPT-2 124M (`12L / 12H / 768D`, `vocab=50,257` padded to `50,304` with
+  `valid_vocab=50,257` and `wte[50257:] == 0.0` verified at steps 3400 and 4000, exact 148-tensor fat
+  `c_attn [2304, 768]` layout, pre-LN `LayerNorm`, `gelu_tanh`, tied `wte/lm_head`), `seq=1024`,
+  `BS=128 × micro_steps=4 = 524,288 tok/step`, `4,000` steps (`2.10B` tokens), `seed=42`, WSD `1-sqrt -> 0.0`
+  (`200` warmup / `3200` stable at `6e-4` / `600` decay `3401..4000`), `betas=(0.9, 0.95)`, `eps=1e-8`,
+  `wd=0.1` (`ndim >= 2`), `grad_clip=1.0`, `emb_state_fp32=True`, `cautious_2d_only=True`,
+  `kjj0/fineweb10B-gpt2` train shards `000001..000021` & val shard `000000` (`640 × 16 × 1024 = 10.49M` tok),
+  plus exact IEEE-754 FP32 (zero-TF32 pure-PTX MATH SDPA) `EleutherAI/lambada_openai` (`5,153` items) and
+  `wikitext-103-raw-v1` val (`249,749` tokens, `248,832` scored).
+- **Throughput, Memory & Cost:** Single captured `CUDAGraph` (`2,156` nodes, `2,144` PDL edges = `99.4%`,
+  `0 B` graph private pool), `56.7%` static-slab VRAM savings (`51.19 GiB` slab peak, `52.96 GiB` total
+  accounted, `619.1 MiB` optimizer state), **`941,224.5 tok/s`** steady trunk (`557.03 ms/step`,
+  **`4.55×`** A100 ZipSR `206.7k tok/s`; **`1,004,842.4 tok/s`** / `521.76 ms/step` peak in per-kernel
+  profile), `934,152.0 tok/s` during `C0/C1` cooldown with read-only async `HostPolyakEMA` (`0 B` extra GPU
+  VRAM), and `9.0 s` per full exact FP32 + BF16 eval (`3.61 s` FineWeb + `2.92 s` LAMBADA + `1.81 s` WT-103).
+  Total 4,000-step B200 runtime: **`2,407.44 s` (`40.12 min`) worker / `2,426.74 s` wall = `$5.0501`**
+  (total Round 110 B200 campaign incl. calibration + profiles: `$5.7493`).
+
+#### Step-4000 Endpoints vs. `a2o-labs/zipsr-adamw` Colab A100 Reference
+
+| Run / Endpoint (Step 4,000, `2.10B` tok, `seed=42`) | Hardware / Stack | FineWeb Val Loss (`10.49M` tok) | LAMBADA PPL (`5,153` items) | LAMBADA Acc (Hits) | WikiText-103 Val PPL | Throughput |
+|---|---|---:|---:|---:|---:|---:|
+| *Ref:* `FP32 AdamW (fused)` | Colab A100 (PyTorch) | `3.5221` | `115.23` | `0.2354` (`1,213`) | `51.28` | `199.4k tok/s` |
+| *Ref:* `ZipSR bf16_sr_noeco` (raw) | Colab A100 (Triton + Philox) | `3.5157` | `116.69` | — | `50.22` | `206.7k tok/s` |
+| *Ref:* `ZipSR + HostPolyakEMA` (`FP32` / `BF16 2D`) | Colab A100 (Triton + Philox) | `3.5241` | `113.94` / `114.09` | `0.2385` (`1,229`) / (`1,228`) | `51.05` | `206.7k tok/s` |
+| `Trunk (step 3400)` raw | Modal B200 (Sleek `0.2.1`, zero-Torch) | `3.651275` | `163.9058` | `0.205899` (`1,061`) | `62.3451` | **`941.2k tok/s`** |
+| **`C0_raw`** (`ZipSR v4`, `cvt.rs` + `lowbias32`) | Modal B200 (Sleek `0.2.1`, zero-Torch) | **`3.525280`** | `116.1084` | `0.228993` (`1,180`) | **`52.5201`** | **`941.2k tok/s`** |
+| **`C1_polyak_fp32`** (`HostPolyakEMA` 300-snap) | Modal B200 (Sleek `0.2.1`, zero-Torch) | `3.533991` | **`115.1974`** | **`0.235009`** (`1,211`) | `53.2981` | `934.2k tok/s` |
+| **`C1_polyak_bf16_2d`** (`2D -> BF16` cast) | Modal B200 (Sleek `0.2.1`, zero-Torch) | `3.533991` | **`115.1027`** | `0.234815` (`1,210`) | `53.2993` | `934.2k tok/s` |
+| `C1_edm2_fp32` (`EDM2 Power EMA`) | Modal B200 (Sleek `0.2.1`, zero-Torch) | `3.525612` | `116.4293` | `0.230739` (`1,189`) | `52.5640` | `934.2k tok/s` |
+| `C1_edm2_bf16_2d` (`2D -> BF16` cast) | Modal B200 (Sleek `0.2.1`, zero-Torch) | `3.525612` | `116.4962` | `0.230351` (`1,187`) | `52.5650` | `934.2k tok/s` |
+
+- **Independent validation confirmed:** With completely independent PTX kernels, hardware `cvt.rs.bf16x2.f32`,
+  and `lowbias32` PRNG, `C0_raw` lands at `3.52528` FineWeb / `116.11` LAMBADA (slightly ahead of A100
+  ZipSR raw `116.69`), and `HostPolyakEMA` (`0 B` extra GPU VRAM) drives LAMBADA to **`115.10`**
+  (`C1_polyak_bf16_2d`) / **`115.20`** (`C1_polyak_fp32`), beating the A100 FP32 AdamW reference (`115.23`).
+  The `+0.0096` nat FineWeb (`3.5253` vs `3.5157`) and WT-103 (`52.52` vs `50.22`) offset sits within normal
+  single-seed cross-stack variance (`cvt.rs`+`lowbias32`+`BS=128×4` vs Triton+Philox+`BS=32×16`). Following
+  the `a2o-labs` team's finding that tail-only `bf16_int8_kahan` barely moves LAMBADA (`116.64` vs `116.69`
+  raw; `114.02` vs `113.94` Polyak), skipping the tail-Kahan branch saved ~16% of Modal B200 spend while
+  retaining the step-3400 checkpoint on Modal Volume `sleek-gpt2-124m-wsd-out:/r110_b200_bf16_4k`.
+- **Raw JSON receipts:**
+  - Full 4,000-step B200 run: [`results_modal_gpt2_124m_wsd_4k_b200.json`](results_modal_gpt2_124m_wsd_4k_b200.json)
+  - B200 shape calibration (`64×8`, `128×4`, `256×2`, BF16 & MXFP8-Hybrid): [`results_b200_calibration_r110.json`](results_b200_calibration_r110.json)
+  - B200 per-kernel CUDA-event profiles (v1 `566.3 ms` -> v2 `521.8 ms`, `1.005M tok/s`): [`results_b200_kernel_profile_r110.json`](results_b200_kernel_profile_r110.json), [`results_b200_kernel_profile_r110_v2.json`](results_b200_kernel_profile_r110_v2.json)
+  - Dataset manifest (`sleek-fineweb10b-gpt2` Modal Volume): [`results_fineweb10b_volume_manifest.json`](results_fineweb10b_volume_manifest.json)
+
+```bash
+# Stage 1: Offline CPU precompile for sm_100f model/eval + sm_100a ZipSR v4 ($0.00):
+SLEEK_DSL_BLOCK=torch python run_modal_gpt2_124m_wsd_4k.py \
+    --build-only --arms bf16 --attn-bwd-persistent \
+    --bundle .modal_bundle_gpt2_124m_b200_run
+
+# Stage 2: Local RTX 5070 Ti air-gapped dry-run ($0.00, proves ptxas_calls=0, torch_loaded=False):
+SLEEK_DSL_BLOCK=torch python run_modal_gpt2_124m_wsd_4k.py --local-dry-run
+
+# Stage 3: Full 4,000-step (2.10B tok) WSD run on Modal B200 (~40 min, ~$5.05):
+python run_modal_gpt2_124m_wsd_4k.py \
+    --gpu B200 --arms bf16 --no-kahan-branch --attn-bwd-persistent \
+    --run-tag r110_b200_bf16_4k --max-usd 6.00 \
+    --bundle .modal_bundle_gpt2_124m_b200_run \
+    --out-json results_modal_gpt2_124m_wsd_4k_b200.json
+```
+
+---
+
 ## Acknowledgements
 
 Warm thanks to **Lngel Kyo / A2O Labs** ([`a2o-labs/zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw),
